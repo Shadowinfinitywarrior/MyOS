@@ -7,6 +7,7 @@
 #include "term.h"
 #include "apps.h"
 #include "login.h"
+#include "widgets/widget.h"
 #include "browser.h"
 #include "logo.h"
 #include "../lib/string.h"
@@ -1132,71 +1133,151 @@ static void draw_dock(uint32_t *bb, int stride) {
     }
 }
 
-/* ---- Start menu ----------------------------------------------------- */
+/* ---- Start menu (toolkit: search + filtered rows + lock) ---------------- */
+
+#define MENU_W 380
+#define MENU_H 480
+#define MENU_PAD 8
+
+static surface_t *menu_surf;
+static wg_widget_t   menu_root;
+static wg_textfield_t menu_search;
+static wg_row_t      menu_rows[APP_COUNT];
+static wg_button_t   menu_lock_btn;
+static int           menu_visible[APP_COUNT];
+static int           menu_visible_count;
+static bool          menu_widgets_ready;
+
+static void menu_card_rect(rect_t *out) {
+    out->x = (scr_w - MENU_W) / 2;
+    out->y = dock_y - MENU_H - 12;
+    out->w = MENU_W;
+    out->h = MENU_H;
+}
+
+/* Icon delegate for a row: draw the app tile into the row surface. */
+static void menu_row_icon(surface_t *s, int x, int y, int size, int idx, void *user) {
+    (void)user;
+    if (idx < 0 || idx >= APP_COUNT) return;
+    draw_app_tile(s->pixels, s->pitch / 4, x, y, size, idx);
+}
+
+static bool str_ci_contains(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return true;
+    for (const char *p = hay; *p; p++) {
+        size_t k = 0;
+        while (needle[k] && p[k] &&
+               (p[k] == needle[k] || (p[k] | 0x20) == (needle[k] | 0x20))) k++;
+        if (!needle[k]) return true;
+    }
+    return false;
+}
+
+static void menu_filter_rebuild(void) {
+    const char *q = wg_textfield_text(&menu_search);
+    menu_visible_count = 0;
+    for (int i = 0; i < APP_COUNT; i++) {
+        bool match = !q[0] ||
+                     str_ci_contains(apps[i].name, q) ||
+                     str_ci_contains(apps[i].desc, q);
+        menu_rows[i].w.visible = match;
+        if (match) {
+            menu_visible[menu_visible_count] = i;
+            menu_visible_count++;
+        }
+    }
+    int y = 52;
+    for (int i = 0; i < APP_COUNT; i++) {
+        if (!menu_rows[i].w.visible) continue;
+        menu_rows[i].w.r.y = y;
+        y += 40;
+    }
+    if (menu_hot >= menu_visible_count) menu_hot = menu_visible_count - 1;
+    if (menu_hot < 0 && menu_visible_count > 0) menu_hot = 0;
+}
+
+static void menu_search_changed(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    menu_filter_rebuild();
+}
+
+static void menu_launch_app(wg_widget_t *w, void *user) {
+    (void)w;
+    int idx = (int)(intptr_t)user;
+    if (idx < 0 || idx >= APP_COUNT) return;
+    menu_open = false;
+    desktop_launch(apps[idx].name);
+}
+
+static void menu_lock_click(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    menu_open = false;
+    login_lock();
+}
+
+static void menu_build_widgets(void) {
+    if (menu_surf) { surface_destroy(menu_surf); menu_surf = NULL; }
+    menu_surf = surface_create(MENU_W, MENU_H);
+    if (!menu_surf) return;
+
+    wg_init(&menu_root, rect_make(0, 0, MENU_W, MENU_H));
+
+    wg_textfield_init(&menu_search,
+                      rect_make(MENU_PAD, MENU_PAD, MENU_W - 2 * MENU_PAD, 32),
+                      "Search apps...", menu_search_changed, NULL);
+    wg_add(&menu_root, &menu_search.w);
+    menu_search.w.focused = true;
+
+    for (int i = 0; i < APP_COUNT; i++) {
+        wg_row_init(&menu_rows[i], rect_make(MENU_PAD, 52 + i * 40,
+                                             MENU_W - 2 * MENU_PAD, 36),
+                    apps[i].name, apps[i].desc, i,
+                    menu_row_icon, NULL, menu_launch_app, (void *)(intptr_t)i);
+        wg_add(&menu_root, &menu_rows[i].w);
+    }
+
+    wg_button_init(&menu_lock_btn,
+                   rect_make(MENU_W - MENU_PAD - 64, MENU_H - MENU_PAD - 32, 64, 28),
+                   "Lock", menu_lock_click, NULL);
+    wg_add(&menu_root, &menu_lock_btn.w);
+
+    menu_widgets_ready = true;
+    menu_filter_rebuild();
+}
 
 static void draw_menu(uint32_t *bb, int stride) {
     if (!menu_open) return;
-    int mw = 310, mh = 380;
-    int mx = (scr_w - mw) / 2;
-    int my = dock_y - mh - 12;
-    rect_t card = { mx, my, mw, mh };
 
-    /* Drop shadow */
-    rect_t sh1 = { mx + 2, my + 6, mw, mh };
-    draw_round_rect(bb, stride, &sh1, 18, RGB(0, 0, 0), 130);
-    rect_t sh2 = { mx + 5, my + 10, mw - 6, mh - 4 };
-    draw_round_rect(bb, stride, &sh2, 16, RGB(0, 0, 0), 80);
+    rect_t card;
+    menu_card_rect(&card);
 
-    /* Opaque card */
-    draw_round_rect(bb, stride, &card, 16, RGB(18, 25, 42), 185);
-    draw_round_outline(bb, stride, &card, 16, RGB(180, 215, 255), 1, 105);
+    if (!menu_widgets_ready || !menu_surf) menu_build_widgets();
+    if (!menu_surf) return;
 
-    /* 1px top highlight */
-    rect_t shine = { mx + 16, my + 1, mw - 32, 1 };
-    draw_rect_aa(bb, stride, &shine, RGB(255, 255, 255), 140);
+    /* Opaque flat card */
+    ui_render_panel(bb, stride, &card);
 
-    /* Search field */
-    rect_t sbar = { mx + 14, my + 14, mw - 28, 34 };
-    draw_round_rect(bb, stride, &sbar, 8, RGB(14, 20, 34), 210);
-    draw_round_outline(bb, stride, &sbar, 8, RGB(65, 95, 145), 1, 210);
-    rect_t sb_shine = { mx + 20, my + 16, mw - 40, 1 };
-    draw_rect_aa(bb, stride, &sb_shine, RGB(255, 255, 255), 60);
-    draw_text_bb(bb, stride, font_ui(), mx + 26, my + 23, "Search apps & storage...", RGB(140, 170, 210));
+    /* Clear to the panel color first: widget visibility changes (search
+     * filtering) must not leave ghost pixels from the previous frame. */
+    rect_t full = { 0, 0, MENU_W, MENU_H };
+    surface_fill_rect(menu_surf, &full, ui_theme.surface);
 
-    /* App Items List */
-    for (int i = 0; i < APP_COUNT; i++) {
-        int iy = my + 58 + i * 46;
-        rect_t row = { mx + 10, iy, mw - 20, 42 };
-        if (menu_hot == i) {
-            draw_round_rect(bb, stride, &row, 8, RGB(42, 66, 108), 190);
-            draw_round_outline(bb, stride, &row, 8, RGB(110, 175, 255), 1, 210);
-            rect_t r_shine = { mx + 16, iy + 2, mw - 32, 1 };
-            draw_rect_aa(bb, stride, &r_shine, RGB(255, 255, 255), 100);
-        }
-        draw_app_tile(bb, stride, mx + 18, iy + 5, 32, i);
-        draw_text_bb(bb, stride, font_bold(), mx + 60, iy + 6, apps[i].name, TH_TEXT_PRIMARY);
-        draw_text_bb(bb, stride, font_ui(), mx + 60, iy + 22, apps[i].desc, TH_TEXT_DIM);
-    }
+    wg_paint(&menu_root, menu_surf);
 
-    /* Footer: user + lock button */
-    rect_t footer = { mx + 10, my + mh - 44, mw - 20, 36 };
-    draw_round_rect(bb, stride, &footer, 8, RGB(24, 34, 54), 200);
-    draw_round_outline(bb, stride, &footer, 8, RGB(60, 85, 130), 1, 180);
-    rect_t f_shine = { mx + 14, my + mh - 42, mw - 28, 1 };
-    draw_rect_aa(bb, stride, &f_shine, RGB(255, 255, 255), 80);
+    /* Card interior blit (inside the panel's 1px border) */
+    blit_copy_offset(bb, stride * 4, card.x + 1, card.y + 1,
+                     menu_surf->pixels, menu_surf->pitch,
+                     0, 0, MENU_W, MENU_H);
 
+    /* user badge on the footer's left */
     const char *cur_u = auth_get_current_user();
     char ubadge[AUTH_NAME_MAX + 2];
     ubadge[0] = '@';
     ui_strcpy(ubadge + 1, sizeof(ubadge) - 1, (cur_u && cur_u[0]) ? cur_u : "myos");
-    draw_text_bb(bb, stride, font_bold(), mx + 20, my + mh - 32, ubadge, RGB(130, 190, 255));
+    draw_text_bb(bb, stride, font_bold(), card.x + MENU_PAD + 4,
+                 card.y + MENU_H - MENU_PAD - 22, ubadge, TH_ACCENT_PRIMARY);
 
-    rect_t lock_btn = { mx + mw - 76, my + mh - 40, 58, 28 };
-    draw_round_rect(bb, stride, &lock_btn, 6, RGB(38, 56, 88), 240);
-    draw_round_outline(bb, stride, &lock_btn, 6, RGB(90, 135, 205), 1, 210);
-    rect_t lb_shine = { mx + mw - 72, my + mh - 38, 50, 1 };
-    draw_rect_aa(bb, stride, &lb_shine, RGB(255, 255, 255), 120);
-    draw_text_bb(bb, stride, font_ui(), mx + mw - 62, my + mh - 33, "Lock", RGB(230, 242, 255));
+    fb_add_damage(card.x - 4, card.y - 4, MENU_W + 8, MENU_H + 8);
 }
 
 /* ---- Desktop shortcuts ---------------------------------------------- */
@@ -1334,7 +1415,11 @@ static bool desktop_click(int x, int y) {
         /* Launcher button click toggles start menu flyout */
         if (x >= hit_launcher_x0 && x < hit_launcher_x1) {
             menu_open = !menu_open;
-            if (menu_open && menu_hot < 0) menu_hot = 0;
+            if (menu_open && menu_widgets_ready) {
+                wg_textfield_set(&menu_search, "");
+                menu_filter_rebuild();
+                menu_hot = 0;
+            }
             return true;
         }
         /* Lock / Power button click locks screen */
@@ -1482,11 +1567,32 @@ void desktop_tick(void) {
     gui_event_t ev;
     while (input_poll(&ev)) {
         if (ev.type == EV_MOUSE_MOVE) {
+            if (menu_open && menu_widgets_ready) {
+                rect_t card;
+                menu_card_rect(&card);
+                gui_event_t mev = ev;
+                mev.x = ev.x - card.x;
+                mev.y = ev.y - card.y;
+                wg_event(&menu_root, &mev);
+            }
             desktop_hover(ev.x, ev.y);
             wm_handle_event(&ev);
             continue;
         }
         if (ev.type == EV_MOUSE_DOWN) {
+            if (menu_open && menu_widgets_ready) {
+                rect_t card;
+                menu_card_rect(&card);
+                if (ev.x < card.x || ev.x >= card.x + card.w ||
+                    ev.y < card.y || ev.y >= card.y + card.h) {
+                    menu_open = false;   /* outside click dismisses */
+                } else {
+                    gui_event_t mev = ev;
+                    mev.x = ev.x - card.x;
+                    mev.y = ev.y - card.y;
+                    if (wg_event(&menu_root, &mev)) continue;
+                }
+            }
             if (desktop_click(ev.x, ev.y)) continue;
         }
         if (ev.type == EV_KEY_DOWN) {
@@ -1500,23 +1606,38 @@ void desktop_tick(void) {
             }
             if (menu_open) {
                 if (ev.keycode == KEY_DOWN) {
-                    menu_hot = (menu_hot + 1) % APP_COUNT;
+                    if (menu_visible_count > 0)
+                        menu_hot = (menu_hot + 1) % menu_visible_count;
                     continue;
                 }
                 if (ev.keycode == KEY_UP) {
-                    menu_hot = (menu_hot - 1 + APP_COUNT) % APP_COUNT;
+                    if (menu_visible_count > 0)
+                        menu_hot = (menu_hot - 1 + menu_visible_count) % menu_visible_count;
                     continue;
                 }
                 if (ev.keycode == KEY_ENTER) {
-                    if (menu_hot >= 0 && menu_hot < APP_COUNT) {
-                        const char *aname = apps[menu_hot].name;
+                    if (menu_hot >= 0 && menu_hot < menu_visible_count) {
+                        int idx = menu_visible[menu_hot];
                         menu_open = false;
-                        desktop_launch(aname);
+                        desktop_launch(apps[idx].name);
                     }
                     continue;
                 }
                 if (ev.keycode == KEY_ESCAPE) {
-                    menu_open = false;
+                    if (wg_textfield_text(&menu_search)[0]) {
+                        wg_textfield_set(&menu_search, "");
+                        menu_filter_rebuild();
+                    } else {
+                        menu_open = false;
+                    }
+                    continue;
+                }
+                /* Everything else (printable, backspace) goes to the search
+                 * field through the widget. */
+                if (ev.ascii == '\b' || (ev.ascii >= 32 && ev.ascii < 127)) {
+                    gui_event_t kev = ev;
+                    kev.x = 0; kev.y = 0;
+                    wg_event(&menu_root, &kev);
                     continue;
                 }
             }

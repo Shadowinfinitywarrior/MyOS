@@ -49,6 +49,7 @@ bool ui_theme_is_dark(void);
 #define TH_ACCENT_SECONDARY (ui_theme.accent)
 #define TH_TEXT_PRIMARY     (ui_theme.text)
 #define TH_TEXT_SECONDARY   (ui_theme.text_muted)
+#define TH_TEXT_MUTED       (ui_theme.text_muted)
 #define TH_TEXT_DIM         (ui_theme.text_muted)
 #define TH_BORDER           (ui_theme.border)
 #define TH_SURFACE_RAISED   (ui_theme.surface_alt)
@@ -66,6 +67,7 @@ bool ui_theme_is_dark(void);
 #define TH_TERM_WARN        (ui_theme.warning)
 #define TH_TERM_ERR         (ui_theme.danger)
 #define TH_SHADOW           RGB(0, 0, 0)
+#define TH_SELECTION        (ui_theme.selection)
 
 /* --- Corner radii (pixels) --- */
 
