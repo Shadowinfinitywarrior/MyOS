@@ -2006,6 +2006,21 @@ void desktop_tick(void) {
                 wm_minimize_all();
                 continue;
             }
+            /* Snap: Win+Left/Right half, Win+Up maximize, Win+Down minimize */
+            if ((ev.modifiers & KMOD_META) && wm_focused() &&
+                (ev.keycode == KEY_LEFT || ev.keycode == KEY_RIGHT ||
+                 ev.keycode == KEY_UP || ev.keycode == KEY_DOWN)) {
+                wm_window_t *fw = wm_focused();
+                if (ev.keycode == KEY_LEFT) { wm_snap_window(fw, EDGE_W); continue; }
+                if (ev.keycode == KEY_RIGHT) { wm_snap_window(fw, EDGE_E); continue; }
+                if (ev.keycode == KEY_UP) { wm_toggle_maximize(fw); continue; }
+                if (ev.keycode == KEY_DOWN) {
+                    if (fw->flags & WF_MAXIMIZED) { wm_toggle_maximize(fw); }
+                    else fw->flags |= WF_MINIMIZED;
+                    wm_invalidate_all();
+                    continue;
+                }
+            }
             /* Dock slots: Super+1..7 (activate/focus/minimize/restore) */
             if ((ev.modifiers & KMOD_META) &&
                 ev.keycode >= KEY_1 && ev.keycode <= KEY_7) {

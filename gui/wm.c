@@ -520,18 +520,18 @@ static void draw_decorations(wm_window_t *w) {
     rect_t r = { 0, 0, w->frame.w, w->frame.h };
     surface_rect_outline(s, &r, border, 1);
 
-    /* 1px bevel highlights on top and left inner edges */
+    /* 1px bevel highlights on top and left inner edges (theme tokens) */
     rect_t inner_top = { 1, 1, w->frame.w - 2, 1 };
-    surface_fill_rect(s, &inner_top, w->focused ? RGB(0x9E, 0xC6, 0xFF) : RGB(0x52, 0x6E, 0x98));
+    surface_fill_rect(s, &inner_top, w->focused ? TH_ACCENT_PRIMARY : TH_BORDER);
     rect_t inner_lft = { 1, 1, 1, w->frame.h - 2 };
-    surface_fill_rect(s, &inner_lft, w->focused ? RGB(0x72, 0x9E, 0xDB) : RGB(0x40, 0x56, 0x78));
+    surface_fill_rect(s, &inner_lft, w->focused ? TH_ACCENT_PRIMARY : TH_BORDER);
 
     if (w->flags & WF_NO_DECOR) return;
 
     /* Title bar: flat surface */
     rect_t tb = { 1, 1, w->frame.w - 2, WM_TITLEBAR_H };
-    color_t tb_top = w->focused ? RGB(0x28, 0x38, 0x58) : RGB(0x1D, 0x27, 0x3E);
-    color_t tb_bot = w->focused ? RGB(0x1B, 0x25, 0x3E) : RGB(0x15, 0x1D, 0x2E);
+    color_t tb_top = w->focused ? TH_SURFACE_ALT : TH_SURFACE;
+    color_t tb_bot = w->focused ? TH_SURFACE : TH_BORDER;
     surface_gradient_v(s, &tb, tb_top, tb_bot);
 
     /* 1px top highlight */

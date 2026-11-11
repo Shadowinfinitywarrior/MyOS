@@ -72,6 +72,15 @@
   ("1024x768"); corrected in the Phase 4 About rewrite (live fb_get_info()).
 
 ## Phase 3 — DESKTOP ENVIRONMENT: IN PROGRESS (2026-11-11)
+- 3.5 DONE: Win+Left/Win+Right snap to half screen, Win+Up maximize toggle,
+  Win+Down minimize (all verified in QEMU: p35b_snap.png left-half snap,
+  p35b_max.png maximize). Window decorations migrated fully to theme tokens
+  (titlebar surface/surface_alt, accent border when focused, muted when not)
+  so the Light palette also renders correctly. Alt+Tab cycling, min-size
+  clamping (WM_MIN_W/H) and screen clamping were already in wm.c and are now
+  reachable through the new key paths.
+- Fixed during this step: first wiring passed raw ints where wm_snap_window
+  expects the EDGE_* enum (EDGE_W == 4), so Win+Left silently did nothing.
 - 3.4 DONE: dock is now a real taskbar. Slots map to apps (Files, MyOS
   Terminal, Browser, Settings, Sound Studio + Start + Trash); clicking a slot
   runs the standard cycle launch -> focus -> minimize -> restore
