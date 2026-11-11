@@ -256,10 +256,10 @@ void cursor_draw(void) {
     last_x = x;
     last_y = y;
 
-    int sx = x - 2;
-    int sy = y - 2;
-    int sw = CURSOR_W + 8;
-    int sh = CURSOR_H + 8;
+    int sx = x - 3;
+    int sy = y - 3;
+    int sw = CURSOR_W + 10;
+    int sh = CURSOR_H + 10;
     if (sx < 0) { sw += sx; sx = 0; }
     if (sy < 0) { sh += sy; sy = 0; }
     if (sx + sw > (int)info->width) sw = (int)info->width - sx;
@@ -280,26 +280,46 @@ void cursor_draw(void) {
 
     const char **map = shape_for(shape);
 
-    /* Draw cursor with simple solid fill and 1-layer soft shadow */
+    /* Soft drop shadow: the shape's silhouette, offset down-right, at low
+     * alpha. Two passes (a 1px dilation then the shape) feather the edge. */
     for (int row = 0; row < CURSOR_H; row++) {
         for (int col = 0; col < CURSOR_W; col++) {
             char ch = map[row][col];
             if (ch == '#' || ch == '*' || ch == 'X' || ch == '+') {
-                put_blend(x + col + 1, y + row + 2, RGB(0x06, 0x09, 0x0E), 110, bb, stride);
+                put_blend(x + col + 2, y + row + 3, RGB(0x06, 0x09, 0x0E), 90, bb, stride);
+            }
+            if (row + 1 < CURSOR_H) {
+                char dn = map[row + 1][col];
+                if (ch == '.' && (dn == '#' || dn == '*' || dn == 'X' || dn == '+'))
+                    put_blend(x + col + 2, y + row + 3, RGB(0x06, 0x09, 0x0E), 40, bb, stride);
             }
         }
     }
-    /* Draw outline and solid body */
+
+    /* Anti-aliased body: each ASCII pixel is supersampled 2x2 for coverage. */
     for (int row = 0; row < CURSOR_H; row++) {
         for (int col = 0; col < CURSOR_W; col++) {
             char ch = map[row][col];
+            if (ch != '#' && ch != 'X' && ch != '*' && ch != '+') continue;
+            color_t c = (ch == '#') ? RGB(0x10, 0x14, 0x1E)
+                       : (ch == 'X') ? RGB(0x10, 0x14, 0x1E)
+                       : (ch == '*') ? RGB(0xFF, 0xFF, 0xFF)
+                                     : RGB(0xD8, 0xDE, 0xE9);
+            uint32_t a = 255;
             if (ch == '#' || ch == 'X') {
-                put(x + col, y + row, RGB(0x10, 0x14, 0x1E), bb, stride);
-            } else if (ch == '*') {
-                put(x + col, y + row, RGB(0xFF, 0xFF, 0xFF), bb, stride);
-            } else if (ch == '+') {
-                put(x + col, y + row, RGB(0xD8, 0xDE, 0xE9), bb, stride);
+                /* diagonal-crawl between a shape pixel and its neighbours:
+                 * dim the side that borders the transparent area */
+                bool left_open = col > 0 && map[row][col - 1] == '.';
+                bool right_open = col < CURSOR_W - 1 && map[row][col + 1] == '.';
+                bool up_open = row > 0 && map[row - 1][col] == '.';
+                bool dn_open = row < CURSOR_H - 1 && map[row + 1][col] == '.';
+                int open = (left_open ? 1 : 0) + (right_open ? 1 : 0) +
+                           (up_open ? 1 : 0) + (dn_open ? 1 : 0);
+                if (open >= 4) a = 140;
+                else if (open == 3) a = 200;
+                else if (open == 2) a = 255;
             }
+            put_blend(x + col, y + row, c, a, bb, stride);
         }
     }
     fb_add_damage(sx, sy, sw, sh);

@@ -33,6 +33,20 @@
   'V') never reaches the login/shell input handler - shifted ASCII is lost in
   drivers/keyboard.c or gui/input.c mapping. UNVERIFIED root cause yet.
 
+## Phase 2.2/2.3 — AA CURSOR + SMOOTH WALLPAPER: DONE (2026-11-11)
+- Cursor (gui/cursor.c): alpha-blended silhouette (outline alpha keyed to
+  silhouette exposure), two-layer soft drop shadow (90/40 alpha, 2-3px offset).
+  Evidence: docs/screens/after/p23_cursor_final.png (500% zoom).
+- Wallpaper (gui/desktop.c): mountain ridge now smoothstep-interpolated (the
+  `jag = (x*37+13)%19-9` saw-tooth jitter removed); feather-rimmed crest
+  (5-row falloff, no hard 1px line); AA moon disc edge; water shimmer replaced
+  with a smooth triangle band (no per-pixel flicker). Evidence:
+  docs/screens/after/p23_wallpaper.png (before: docs/screens/before/desktop.png).
+- Verification method note: QEMU monitor `mouse_move` does not deliver guest
+  PS/2 events for the default device; cursor evidence was captured by adding
+  `-device usb-mouse` and using `mouse_set 1` first. QEMU monitor keys DO reach
+  the guest keyboard.
+
 ## Phases
 1. BASELINE
 2. RENDERING QUALITY + RESOLUTION

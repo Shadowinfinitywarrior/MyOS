@@ -250,9 +250,11 @@ void desktop_set_theme(const char *name) {
     wm_invalidate_all();
 }
 
-/* Alpine mountain profile calculation */
+/* Alpine mountain profile calculation. Smoothstep between anchor heights:
+ * the old per-column modulo jitter made the ridge a saw-tooth that read as
+ * broken pixels against the sky gradient. */
 static int mountain_profile(int x) {
-    /* 12 anchor heights across 1024 width */
+    /* 12 anchor heights across the screen width */
     static const int anchors[13] = {
         370, 310, 350, 280, 340, 250, 320, 270, 330, 290, 350, 320, 360
     };
@@ -262,12 +264,13 @@ static int mountain_profile(int x) {
     int seg_w = scr_w / 12;
     if (seg_w <= 0) seg_w = 1;
     int rem = x - seg * seg_w;
+    if (rem < 0) rem = 0;
     int y0 = anchors[seg];
     int y1 = anchors[seg + 1];
-    int interp = y0 + ((y1 - y0) * rem) / seg_w;
-    /* High-frequency jagged granite detail */
-    int jag = ((x * 37 + 13) % 19) - 9;
-    return interp + jag;
+    /* smoothstep t = 3t^2 - 2t^3, *1024 fixed point */
+    int t1024 = (rem * 1024) / seg_w;
+    int ss = (3 * t1024 * t1024 - 2 * t1024 * t1024 * t1024 / 1024) / (1024 * 1024);
+    return y0 + ((y1 - y0) * ss) / 1024;
 }
 
 /* Blend one radial glow orb. Only the orb's bounding box is touched: pixels
@@ -359,12 +362,23 @@ static void draw_wallpaper(void) {
             if (x < 0 || x >= scr_w) continue;
             int d2 = dx * dx + dy * dy;
             if (d2 <= moon_rad2) {
-                /* Radiant Lunar disc */
-                int edge = moon_rad2 - d2;
-                if (edge < moon_rad * 3) {
-                    row[x] = RGB(225, 240, 255);
-                } else {
+                /* Radiant Lunar disc, AA edge: blend the outer ring */
+                int dist = 0;
+                for (int g = moon_rad; g > 0; g--) {
+                    if (g * g <= d2) { dist = g; break; }
+                    if (g == 1) { dist = 1; break; }
+                }
+                if (moon_rad - dist >= 1) {
                     row[x] = RGB(255, 255, 255);
+                } else {
+                    /* sub-pixel rim blend */
+                    uint32_t cur = row[x];
+                    uint32_t a = (uint32_t)((moon_rad - dist + 1) * 128);
+                    if (a > 255) a = 255;
+                    uint32_t rr = ((cur >> 16) & 0xFF) * (255 - a) + 255 * a;
+                    uint32_t rg = ((cur >> 8) & 0xFF) * (255 - a) + 240 * a;
+                    uint32_t rb = (cur & 0xFF) * (255 - a) + 255 * a;
+                    row[x] = (rr / 255 << 16) | (rg / 255 << 8) | (rb / 255);
                 }
             } else if (d2 <= aura_rad2) {
                 /* Atmospheric soft nebula glow */
@@ -409,14 +423,22 @@ static void draw_wallpaper(void) {
         int my = mountain_profile(x);
         if (my >= water_y) my = water_y - 1;
 
-        /* Crest rim highlight */
-        p[(size_t)my * (size_t)stride + x] = RGB(75, 170, 235);
-        if (my + 1 < water_y) {
-            p[(size_t)(my + 1) * (size_t)stride + x] = RGB(130, 95, 215);
+        /* Crest rim highlight, feathered one row into the sky */
+        for (int y = my - 2; y < my + 3; y++) {
+            if (y < 0 || y >= water_y) continue;
+            uint32_t a = (y == my) ? 255
+                       : (y == my - 1 || y == my + 1) ? 120 : 50;
+            color_t rim = (y == my) ? RGB(75, 170, 235) : RGB(130, 95, 215);
+            uint32_t cur = p[(size_t)y * (size_t)stride + x];
+            uint32_t rr = ((cur >> 16) & 0xFF) * (255 - a) + ((rim >> 16) & 0xFF) * a;
+            uint32_t rg = ((cur >> 8) & 0xFF) * (255 - a) + ((rim >> 8) & 0xFF) * a;
+            uint32_t rb = (cur & 0xFF) * (255 - a) + (rim & 0xFF) * a;
+            p[(size_t)y * (size_t)stride + x] =
+                ((rr / 255) << 16) | ((rg / 255) << 8) | (rb / 255);
         }
 
         /* Granite mountain body gradient down to water */
-        for (int y = my + 2; y < water_y; y++) {
+        for (int y = my + 3; y < water_y; y++) {
             uint32_t t = (uint32_t)((uint64_t)(y - my) * 255 / (uint64_t)(water_y - my));
             uint32_t mr = 8 + (6 * t) / 255;
             uint32_t mg = 12 + (8 * t) / 255;
@@ -431,7 +453,9 @@ static void draw_wallpaper(void) {
         int ref_y = water_y - 1 - (dy * 7) / 10;
         if (ref_y < 0) ref_y = 0;
 
-        int wave_dx = ((y * 13) % 9) - 4;
+        /* Smooth horizontal wave: one period per 160px, triangle wave. */
+        int wave_dx = (((y * 2) % 160) < 80) ? (((y * 2) % 160) / 20) - 2
+                                             : ((160 - ((y * 2) % 160)) / 20) - 2;
         uint32_t *row = p + (size_t)y * (size_t)stride;
         uint32_t *rrow = p + (size_t)ref_y * (size_t)stride;
         for (int x = 0; x < scr_w; x++) {
@@ -449,17 +473,17 @@ static void draw_wallpaper(void) {
             rg = (rg * 150) / 255 + 8;
             rb = (rb * 170) / 255 + 18;
 
-            /* Moon vertical shimmer column */
+            /* Moon vertical shimmer column: smooth triangle band, no
+             * per-pixel flicker. */
             int mdx = x - moon_cx;
             if (mdx < 0) mdx = -mdx;
             if (mdx < 42) {
-                int shim = (42 - mdx) * 255 / 42;
-                int wave_mod = ((y * 7 + x * 3) % 11 < 6) ? 1 : 0;
-                if (wave_mod) {
-                    rr += (shim * 70) / 255;
-                    rg += (shim * 95) / 255;
-                    rb += (shim * 130) / 255;
-                }
+                int ph = (x * 3 + y * 7) % 96;
+                int tri = (ph < 48) ? ph : (96 - ph);      /* 0..48..0 */
+                int shim = (42 - mdx) * tri / 48;
+                rr += (shim * 70) / 255;
+                rg += (shim * 95) / 255;
+                rb += (shim * 130) / 255;
             }
 
             if (rr > 255) rr = 255;
