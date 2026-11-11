@@ -80,6 +80,14 @@ static desktop_toast_t current_toast = { "", "", 0, 0, false };
 #define NC_ROW_H           46
 #define NC_VISIBLE         6
 
+/* The shared pixel/text helpers live further down in this file. */
+static void draw_round_rect(uint32_t *bb, int stride, const rect_t *r, int radius,
+                            color_t c, int alpha);
+static void draw_round_outline(uint32_t *bb, int stride, const rect_t *r, int radius,
+                               color_t c, int width, int alpha);
+static void draw_text_bb(uint32_t *bb, int stride, const baked_font_t *f, int x, int y,
+                         const char *str, color_t c);
+
 typedef struct {
     char     title[32];
     char     msg[64];
@@ -89,13 +97,6 @@ typedef struct {
 } notif_entry_t;
 
 static notif_entry_t notif_history[NOTIF_HISTORY_MAX];
-/* The shared pixel/text helpers live further down in this file. */
-static void draw_round_rect(uint32_t *bb, int stride, const rect_t *r, int radius,
-                            color_t c, int alpha);
-static void draw_round_outline(uint32_t *bb, int stride, const rect_t *r, int radius,
-                               color_t c, int width, int alpha);
-static void draw_text_bb(uint32_t *bb, int stride, const baked_font_t *f, int x, int y,
-                         const char *str, color_t c);
 static int  notif_count;               /* valid entries (<= NOTIF_HISTORY_MAX)  */
 static int  notif_head;                /* next write slot                      */
 static int  notif_scroll;              /* first visible row (0 = newest)       */
