@@ -6,6 +6,7 @@
  *   dbtime - frame timing statistics over the last DBG_SAMPLES frames
  *   dbgon  - print a dbtime line every 2s from the frame loop
  *   dbgoff - stop periodic frame logging
+ *   dbgunlock - dismiss the lock screen (auth bypass for automated tests)
  */
 #include "timer.h"
 #include "../include/dbgcmd.h"
@@ -14,6 +15,7 @@
 #include "../drivers/framebuffer.h"
 #include "../gui/wm.h"
 #include "../gui/desktop.h"
+#include "../gui/login.h"
 #include "../lib/printf.h"
 
 #define DBG_LINE_MAX 64
@@ -31,7 +33,7 @@ static uint32_t last_periodic_ms;
 
 static void cmd_help(void) {
     kprintf("[DBG] commands: dbfb framebuffer | dbwin windows | dbtime frame time |"
-            " dbgon/dbgoff periodic frame log | fbmode WxH switch display mode\n");
+            " dbgon/dbgoff periodic frame log | fbmode WxH switch display mode | dbgunlock\n");
 }
 
 /* Minimal "600x480" parser (no libc stdio in the freestanding kernel). */
@@ -117,6 +119,10 @@ static void dbg_exec(const char *cmd) {
     else if (strncmp(cmd, "fbmode ", 7) == 0) cmd_fbmode(cmd + 7);
     else if (strcmp(cmd, "dbgon") == 0)  { periodic = true;  last_periodic_ms = timer_get_ms(); kprintf("[DBG] periodic frame log on\n"); }
     else if (strcmp(cmd, "dbgoff") == 0) { periodic = false; kprintf("[DBG] periodic frame log off\n"); }
+    else if (strcmp(cmd, "dbgunlock") == 0) {
+        login_unlock();
+        kprintf("[DBG] lock screen dismissed\n");
+    }
     else if (strcmp(cmd, "help") == 0)   cmd_help();
     else if (cmd[0])                     kprintf("[DBG] unknown '%s' (try help)\n", cmd);
 }

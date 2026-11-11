@@ -2224,6 +2224,7 @@ static void desktop_hover(int x, int y) {
 
 void desktop_tick(void) {
     input_pump();
+    dbgcmd_poll();            /* debug console stays live even while locked */
     /* If system is locked, route all interaction to the login screen */
     if (login_is_locked()) {
         notif_center_open = false;   /* desktop overlay does not survive a lock */
@@ -2517,7 +2518,6 @@ void desktop_tick(void) {
     blit_wallpaper(bb, stride);
     if (wp_redraw) fb_add_damage(0, 0, scr_w, scr_h);
 
-    dbgcmd_poll();
     dbgcmd_frame_tick();
     wm_compose();
 

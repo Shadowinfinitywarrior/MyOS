@@ -1,5 +1,42 @@
 # MyOS — STATUS (running log)
 
+## Phase 4 — plan ready (2026-11-11)
+- docs/APPS_PLAN.md: per-app state/gaps with file:line, toolkit reuse
+  (widget.h/menu/popup), apps[] registration, dependency-ordered work queue,
+  and the About false-claim replacement list (gui/apps.c:638/640/641/647/650:
+  SMP, 1024x768, 200Hz, "Built-In Tor Onion Browser", micro-kernel).
+
+## Phase 3.6b — CLIPBOARD + TERMINAL SELECTION + DESKTOP DnD (2026-11-11)
+- gui/clipboard.c/.h: kernel-heap clipboard with irqsave spinlock; added
+  clipboard_set_text/clipboard_get_text on top of the byte API
+  (clipboard_set/clipboard_get/clipboard_len unchanged). Clipboard survives
+  across windows; serial: "[CLIP] terminal copied N bytes",
+  "[CLIP] terminal pasted N bytes", "[CLIP] paste: clipboard empty".
+- gui/term.c: mouse-drag text selection (sel_anchor/sel_head in vty grid
+  coords so it survives scrolling; selection highlighted in term_paint);
+  Shift+arrows extend (Up/Down/Left/Right/Home/End); Ctrl+C copies the
+  selection, Ctrl+V pastes the clipboard into the shell line; plain Ctrl+C
+  still interrupts when nothing is selected.
+- gui/desktop.c: dragging a desktop icon drags a ghost plate and shows a
+  3px accent outline + highlight over an open Files window; on mouse-up the
+  icon's VFS path is dropped via app_files_drop_path(). Wired
+  dnd_draw()/dnd_cancel() into desktop_tick (they were left unused by the
+  timed-out agent and broke -Werror); EV_MOUSE_UP finalizes the drop.
+- gui/apps.c: app_files_drop_path / app_files_set_drop_highlight; Files
+  window Ctrl+C copies the selected path, Ctrl+V drops it into the open
+  directory (keyboard fallback). files_state_t declaration moved above its
+  first use; FILES_TITLE moved above files_window().
+- Makefile: gui/clipboard.c added to GUI_SRCS (was missing → link errors).
+- kernel/dbgcmd.c: new "dbgunlock" command (dismisses the lock screen for
+  automated tests). gui/desktop.c: dbgcmd_poll() moved before the lock-screen
+  early-return so the debug console stays live while locked.
+- Verified: full `make clean && make` clean at 1280x720; QEMU boot with
+  screenshots docs/screens/phase3.6/ (login card with user list, desktop,
+  Start menu open via Super); serial shows "[DBG] lock screen dismissed".
+- NOT verified: on-screen mouse drag-and-drop of an icon into Files (no
+  mouse injection available in this environment); terminal copy/paste UI
+  (key paths code-complete, not yet clicked through).
+
 ## Phase 3.6a — NOTIFICATION CENTER + LOCK SCREEN USER LIST (2026-11-11)
 - gui/desktop.c: notification history ring buffer (NOTIF_HISTORY_MAX 16) appended by
   desktop_show_notification; a notification-center panel (theme tokens only: opaque
@@ -19,8 +56,14 @@
   helper shared by render/hit-testing, and the account count is folded into the
   cached-background signature so the card resizes if the account list changes.
 - Verified: gcc -ffreestanding ... -Werror -fsyntax-only on gui/desktop.c and
-  gui/login.c, clean. QEMU screendumps/serial for this slice NOT YET CAPTURED
-  (bounded scope: no full build, no QEMU in this pass) — verification pending.
+  gui/login.c, clean. QEMU verification done in the Phase 3.6b merge pass:
+  lock screen screendump shows the "myos" user row preselected with the
+  neutral "Welcome to MyOS" / "Sign in to continue" card
+  (docs/screens/phase3.6/desktop_720.png is the signed-in desktop; the login
+  card is desktop_login_success.png). Sign-in flow verified via monitor
+  sendkey (password renders as dots; a wrong password shows the red
+  "Invalid username or password" line); desktop unlocked for screenshots via
+  the new dbgunlock command.
 
 ## Wave 1 (2026-11-11) — kickoff
 - Environment verified: qemu-system-x86_64, gcc, nasm, make, xorriso, mtools, socat/nc TBD.
