@@ -599,6 +599,20 @@ static void about_build_menus(void) {
     about_view_menu.items[0].checkmark = false;
 }
 
+/* Live framebuffer description, e.g. "1280x720 32bpp (BGA, configurable)". */
+static void fb_mode_string(char *out, int cap) {
+    fb_info_t *fb = fb_get_info();
+    if (!fb || !fb->width || !fb->height) {
+        ui_strcpy(out, cap, "text console (no BGA)");
+        return;
+    }
+    char w[16], h[16], b[16];
+    ui_utoa(fb->width,  w, sizeof(w));
+    ui_utoa(fb->height, h, sizeof(h));
+    ui_utoa(fb->bpp ? fb->bpp : 32, b, sizeof(b));
+    snprintf(out, cap, "%sx%s %sbpp (BGA, configurable)", w, h, b);
+}
+
 static void about_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     (void)w;
     surface_fill_rect(s, c, TH_SURFACE);
@@ -635,19 +649,21 @@ static void about_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     rect_t p1 = { c->x + 16, y, c->w - 32, 134 };
     panel(s, &p1, "System Architecture");
     y = p1.y + 36;
-    y = kv_line(s, y, "Architecture", "x86-64 Long Mode (SMP)", p1.x + 14, p1.w - 28);
+    char fb_mode[48];
+    fb_mode_string(fb_mode, sizeof(fb_mode));
+    y = kv_line(s, y, "Architecture", "x86-64 Long Mode (UP)", p1.x + 14, p1.w - 28);
     y = kv_line(s, y, "Memory & Paging", "Higher-Half Paged COW", p1.x + 14, p1.w - 28);
-    y = kv_line(s, y, "Display Engine", "1024x768 32bpp Anti-Aliased", p1.x + 14, p1.w - 28);
-    y = kv_line(s, y, "Mouse Engine", "200Hz Ultra-Smooth Polling", p1.x + 14, p1.w - 28);
+    y = kv_line(s, y, "Display Engine", fb_mode, p1.x + 14, p1.w - 28);
+    y = kv_line(s, y, "Mouse Engine", "PS/2 200Hz Sample Rate", p1.x + 14, p1.w - 28);
 
     y = p1.y + p1.h + 12;
     rect_t p2 = { c->x + 16, y, c->w - 32, 126 };
     panel(s, &p2, "Core Pillars (Reference Design)");
     y = p2.y + 36;
-    y = kv_line(s, y, "Privacy First", "Built-In Tor Onion Browser", p2.x + 14, p2.w - 28);
+    y = kv_line(s, y, "Privacy First", "NetSurf Browser (open web, no Tor)", p2.x + 14, p2.w - 28);
     y = kv_line(s, y, "Secure By Design", "Multi-User & Screen Lock", p2.x + 14, p2.w - 28);
     y = kv_line(s, y, "Persistent Storage", "Auto-Sync & Portable Media", p2.x + 14, p2.w - 28);
-    y = kv_line(s, y, "Lightweight & Fast", "Custom Ring-0 Micro-Kernel", p2.x + 14, p2.w - 28);
+    y = kv_line(s, y, "Lightweight & Fast", "MyOS Monolithic Kernel", p2.x + 14, p2.w - 28);
 }
 
 void app_open_about(void) {
@@ -1518,11 +1534,77 @@ typedef struct {
     int  tab; /* 0: Display & DPI, 1: Audio, 2: Mouse & Input, 3: Storage */
     int  hover_btn;
     char msg[64];
+    /* Appearance section (tab 0) — toolkit widgets in card space. */
+    wg_widget_t appear_root;
+    wg_label_t   mode_label;      /* "Theme Mode: Dark" / "Theme Mode: Light" */
+    wg_button_t  theme_btn;       /* toggles the palette                     */
+    wg_row_t     wallpaper_row;   /* wallpaper choices                       */
+    wg_label_t   fb_label;        /* live video mode                         */
+    char mode_text[24];
+    char btn_text[32];
+    char fb_text[64];
 } settings_state_t;
+
+/* theme toggle: theme_toggle_mode() is not in this tree's theme.h, so use the
+ * same ui_theme_set_dark(!ui_theme_is_dark()) the rest of the GUI uses. */
+static void settings_theme_click(wg_widget_t *w, void *user) {
+    (void)w;
+    settings_state_t *st = (settings_state_t *)user;
+    if (!st) return;
+    ui_theme_set_dark(!ui_theme_is_dark());
+    ui_strcpy(st->msg, sizeof(st->msg),
+              ui_theme_is_dark() ? "Dark theme enabled" : "Light theme enabled");
+}
+
+/* gui/desktop.c exposes no wallpaper selection API (only the internal
+ * gradient background), so the single built-in entry only reports itself. */
+static void settings_wallpaper_click(wg_widget_t *w, void *user) {
+    (void)w;
+    settings_state_t *st = (settings_state_t *)user;
+    if (!st) return;
+    ui_strcpy(st->msg, sizeof(st->msg), "Wallpaper: Gradient Mountains (default)");
+}
+
+/* Place the appearance widgets inside `card` (window-surface coordinates).
+ * Live strings are refreshed here so labels never go stale. */
+static void settings_layout_appearance(settings_state_t *st, const rect_t *card, int y) {
+    ui_strcpy(st->mode_text, sizeof(st->mode_text),
+              ui_theme_is_dark() ? "Theme Mode: Dark" : "Theme Mode: Light");
+    st->mode_label.text = st->mode_text;
+
+    ui_strcpy(st->btn_text, sizeof(st->btn_text),
+              ui_theme_is_dark() ? "Switch to Light Theme" : "Switch to Dark Theme");
+    st->theme_btn.label = st->btn_text;
+    st->theme_btn.active = ui_theme_is_dark();
+
+    ui_strcpy(st->fb_text, sizeof(st->fb_text), "Video Mode: ");
+    char mode[48];
+    fb_mode_string(mode, sizeof(mode));
+    ui_cat(st->fb_text, sizeof(st->fb_text), mode);
+    st->fb_label.text = st->fb_text;
+
+    rect_t r;
+    r = rect_make(card->x + 20, y + 6, 160, 16);        st->mode_label.w.r = r;
+    r = rect_make(card->x + 190, y, 190, 30);           st->theme_btn.w.r = r;
+    r = rect_make(card->x + 20, y + 42, card->w - 40, 38); st->wallpaper_row.w.r = r;
+    r = rect_make(card->x + 20, y + 92, card->w - 40, 16); st->fb_label.w.r = r;
+    st->appear_root.r = *card;
+}
 
 static void settings_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     settings_state_t *st = (settings_state_t *)w->user;
     surface_fill_rect(s, c, RGB(0x13, 0x17, 0x22));
+
+    /* Appearance widgets live on the first tab only. */
+    bool appear = (st->tab == 0);
+    st->mode_label.w.visible    = appear;
+    st->theme_btn.w.visible     = appear;
+    st->wallpaper_row.w.visible = appear;
+    st->fb_label.w.visible      = appear;
+    if (!appear) {
+        st->theme_btn.w.hovered = false;
+        st->wallpaper_row.w.hovered = false;
+    }
 
     /* Top Tab Strip */
     rect_t tab_bar = { c->x, c->y, c->w, 38 };
@@ -1577,14 +1659,11 @@ static void settings_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
         text_draw(s, font_bold(), card.x + 20, y, "Appearance", TH_ACCENT_PRIMARY);
         y += 24;
 
-        rect_t b_dark = { card.x + 20, y, 170, 30 };
-        bool dark_on = ui_theme_is_dark();
+        /* Theme mode, wallpaper choice and live video mode. */
+        settings_layout_appearance(st, &card, y);
+        wg_paint(&st->appear_root, s);
+        y += 128;
 
-        surface_rounded_fill(s, &b_dark, 6, dark_on ? RGB(0x1F, 0x6F, 0xEB) : RGB(0x2C, 0x36, 0x48));
-        surface_rounded_outline(s, &b_dark, 6, dark_on ? RGB(0x65, 0xD9, 0xFF) : RGB(0x45, 0x54, 0x6E), 1);
-        text_draw(s, font_bold(), b_dark.x + 16, b_dark.y + 7, dark_on ? "Dark Theme: ON" : "Dark Theme: OFF", TH_TEXT_PRIMARY);
-
-        y += 44;
         text_draw(s, font_bold(), card.x + 20, y, "Rendering Quality & Smoothness", TH_ACCENT_PRIMARY);
         y += 20;
         text_draw(s, font_ui(), card.x + 20, y, "- 60 FPS Compositor frame pacing enabled", TH_TEXT_SECONDARY);
@@ -1707,13 +1786,18 @@ static bool settings_event(wm_window_t *w, const gui_event_t *e) {
                 return true;
             }
 
-            rect_t b_dark = { card.x + 20, y + 72, 170, 30 };
-            if (rect_contains_point(&b_dark, e->x, e->y)) {
-                ui_theme_set_dark(!ui_theme_is_dark());
-                ui_strcpy(st->msg, sizeof(st->msg), ui_theme_is_dark() ? "Dark theme enabled" : "Light theme enabled");
+            /* Appearance widgets (rects are in window-surface space). */
+            rect_t scard = { WM_BORDER_W + 16, WM_BORDER_W + WM_TITLEBAR_H + 54,
+                             c.w - 32, c.h - 70 };
+            settings_layout_appearance(st, &scard, scard.y + 148);
+            gui_event_t ev = *e;
+            ev.x = e->x - c.x + WM_BORDER_W;
+            ev.y = e->y - c.y + WM_BORDER_W + WM_TITLEBAR_H;
+            if (wg_event(&st->appear_root, &ev)) {
                 sound_play_click();
                 desktop_invalidate();
                 wm_invalidate_all();
+                wm_invalidate(w);
                 return true;
             }
         } else if (st->tab == 1) {
@@ -1746,6 +1830,21 @@ static bool settings_event(wm_window_t *w, const gui_event_t *e) {
         }
     }
 
+    if (e->type == EV_MOUSE_MOVE && st->tab == 0) {
+        /* Keep toolkit hover state fresh; repaint only on real changes. */
+        rect_t scard = { WM_BORDER_W + 16, WM_BORDER_W + WM_TITLEBAR_H + 54,
+                         c.w - 32, c.h - 70 };
+        settings_layout_appearance(st, &scard, scard.y + 148);
+        bool hot = st->theme_btn.w.hovered || st->wallpaper_row.w.hovered;
+        gui_event_t ev = *e;
+        ev.x = e->x - c.x + WM_BORDER_W;
+        ev.y = e->y - c.y + WM_BORDER_W + WM_TITLEBAR_H;
+        wg_event(&st->appear_root, &ev);
+        if (hot != (st->theme_btn.w.hovered || st->wallpaper_row.w.hovered))
+            wm_invalidate(w);
+        return false;
+    }
+
     if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
         wm_destroy(w);
         return true;
@@ -1755,7 +1854,7 @@ static bool settings_event(wm_window_t *w, const gui_event_t *e) {
 }
 
 void app_open_settings(void) {
-    wm_window_t *w = wm_create("Settings & Control Center", 160, 80, 520, 420);
+    wm_window_t *w = wm_create("Settings & Control Center", 160, 80, 520, 490);
     if (!w) return;
     settings_state_t *st = (settings_state_t *)kmalloc(sizeof(settings_state_t));
     if (!st) return;
@@ -1763,6 +1862,23 @@ void app_open_settings(void) {
     w->user = st;
     w->paint = settings_paint;
     w->event = settings_event;
+
+    wg_init(&st->appear_root, rect_make(0, 0, 1, 1));
+    wg_label_init(&st->mode_label, rect_make(0, 0, 1, 1), st->mode_text, TH_TEXT_PRIMARY);
+    wg_button_init(&st->theme_btn, rect_make(0, 0, 1, 1), st->btn_text,
+                   settings_theme_click, st);
+    wg_row_init(&st->wallpaper_row, rect_make(0, 0, 1, 1),
+                "Gradient Mountains", "Desktop background (default)", 0,
+                NULL, NULL, settings_wallpaper_click, st);
+    wg_label_init(&st->fb_label, rect_make(0, 0, 1, 1), st->fb_text, TH_TEXT_SECONDARY);
+    wg_add(&st->appear_root, &st->mode_label.w);
+    wg_add(&st->appear_root, &st->theme_btn.w);
+    wg_add(&st->appear_root, &st->wallpaper_row.w);
+    wg_add(&st->appear_root, &st->fb_label.w);
+    st->mode_label.w.visible    = false;
+    st->theme_btn.w.visible     = false;
+    st->wallpaper_row.w.visible = false;
+    st->fb_label.w.visible      = false;
 }
 
 /* ---- Calendar App ------------------------------------------------------- */

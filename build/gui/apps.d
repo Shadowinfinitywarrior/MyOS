@@ -1,6 +1,6 @@
 build/gui/apps.o: gui/apps.c gui/apps.h gui/wm.h gui/surface.h gui/blit.h \
  gui/rect.h gui/../include/types.h gui/text.h gui/input.h gui/logo.h \
- gui/theme.h gui/term.h gui/../kernel/vtty.h \
+ gui/theme.h gui/clipboard.h gui/term.h gui/../kernel/vtty.h \
  gui/../kernel/../include/types.h gui/../kernel/../include/wait_queue.h \
  gui/../kernel/../include/types.h gui/../kernel/../include/spinlock.h \
  gui/../kernel/../include/system.h gui/util.h gui/../lib/string.h \
@@ -16,8 +16,8 @@ build/gui/apps.o: gui/apps.c gui/apps.h gui/wm.h gui/surface.h gui/blit.h \
  gui/../drivers/virtio_blk.h gui/../drivers/driver.h \
  gui/../drivers/../include/myosinfo.h \
  gui/../drivers/../include/spinlock.h gui/../kernel/power_net.h \
- gui/desktop.h gui/widgets/widget.h gui/rect.h gui/surface.h gui/text.h \
- gui/widgets/../input.h
+ gui/../drivers/keyboard.h gui/desktop.h gui/widgets/widget.h gui/rect.h \
+ gui/surface.h gui/text.h gui/widgets/../input.h
 gui/apps.h:
 gui/wm.h:
 gui/surface.h:
@@ -28,6 +28,7 @@ gui/text.h:
 gui/input.h:
 gui/logo.h:
 gui/theme.h:
+gui/clipboard.h:
 gui/term.h:
 gui/../kernel/vtty.h:
 gui/../kernel/../include/types.h:
@@ -64,6 +65,7 @@ gui/../drivers/driver.h:
 gui/../drivers/../include/myosinfo.h:
 gui/../drivers/../include/spinlock.h:
 gui/../kernel/power_net.h:
+gui/../drivers/keyboard.h:
 gui/desktop.h:
 gui/widgets/widget.h:
 gui/rect.h:
