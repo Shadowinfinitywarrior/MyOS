@@ -13,6 +13,8 @@ bool ac97_is_available(void);
 
 /* Unified OS sound synthesis layer (routes to AC'97 / PC Speaker) */
 void sound_play_tone(uint32_t freq, uint32_t duration_ms);
+void sound_set_volume(int v);
+int  sound_get_volume(void);
 void sound_play_click(void);
 void sound_play_chime(void);
 

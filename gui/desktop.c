@@ -8,6 +8,7 @@
 #include "apps.h"
 #include "login.h"
 #include "widgets/widget.h"
+#include "widgets/popup.h"
 #include "browser.h"
 #include "logo.h"
 #include "../lib/string.h"
@@ -15,6 +16,8 @@
 #include "../kernel/timer.h"
 #include "../kernel/vtty.h"
 #include "../include/dbgcmd.h"
+#include "../drivers/ac97.h"
+#include "../drivers/rtc.h"
 #include "../kernel/process.h"
 #include "../kernel/storage.h"
 #include "../drivers/framebuffer.h"
@@ -54,6 +57,9 @@ static int         hit_clock_x0 = 0, hit_clock_x1 = 0;
 static int         hit_batt_x0 = 0, hit_batt_x1 = 0;
 static int         hit_net_x0 = 0, hit_net_x1 = 0;
 static int         hit_bell_x0 = 0, hit_bell_x1 = 0;
+static int         hit_vol_x0 = 0, hit_vol_x1 = 0;
+static bool        meta_held;
+static bool        meta_consumed;
 static int         hit_lock_x0 = 0, hit_lock_x1 = 0;
 
 /* Notification toast state */
@@ -844,6 +850,36 @@ static void draw_top_bar(uint32_t *bb, int stride) {
     draw_rect_aa(bb, stride, &u_shine, RGB(255, 255, 255), 110);
     draw_text_bb(bb, stride, font_bold(), cur_rx + 6, bar_y + 8, ubadge, RGB(140, 195, 255));
 
+    /* Volume icon (speaker) */
+    cur_rx -= 26;
+    hit_vol_x0 = cur_rx;
+    hit_vol_x1 = cur_rx + 22;
+    {
+        int vx = cur_rx + 6, vy = bar_y + 10;
+        color_t vc = RGB(180, 200, 230);
+        rect_t spk = { vx, vy, 5, 9 };
+        draw_round_rect(bb, stride, &spk, 1, vc, 255);
+        for (int d = 0; d < 3; d++) {
+            px(bb, stride, vx + 6 + d * 2, vy + 1 + d * 2, vc);
+            px(bb, stride, vx + 6 + d * 2, vy + 7 - d * 2, vc);
+        }
+        px(bb, stride, vx + 12, vy + 2, vc);
+        px(bb, stride, vx + 12, vy + 6, vc);
+        px(bb, stride, vx + 13, vy + 3, vc);
+        px(bb, stride, vx + 13, vy + 5, vc);
+        if (sound_get_volume() == 0) {
+            /* muted: small x */
+            color_t mc = RGB(255, 110, 120);
+            px(bb, stride, vx + 3, vy + 3, mc);
+            px(bb, stride, vx + 4, vy + 4, mc);
+            px(bb, stride, vx + 5, vy + 5, mc);
+            px(bb, stride, vx + 5, vy + 3, mc);
+            px(bb, stride, vx + 4, vy + 5, mc);
+            px(bb, stride, vx + 3, vy + 5, mc);
+            px(bb, stride, vx + 5, vy + 3, mc);
+        }
+    }
+
     /* 3. Notification Bell Icon */
     cur_rx -= 22;
     hit_bell_x0 = cur_rx;
@@ -1314,21 +1350,207 @@ void desktop_set_menu_bar(void *win, void *bar) {
     if (bar) wg_menubar_activate((wg_menubar_t *)bar);
 }
 
-static void draw_menu_bar(uint32_t *bb, int stride) {
-    (void)stride;
+static void draw_menu_bar_bb(uint32_t *bb, int stride, surface_t *s) {
+    (void)bb; (void)stride;
     if (!g_menu_bar_win || !g_menu_bar) return;
     wm_window_t *w = g_menu_bar_win;
     if (!w->visible || (w->flags & WF_MINIMIZED)) return;
     /* menu bar sits at the top of the client area, screen coordinates */
     rect_t r = { w->client.x, w->client.y, w->client.w, WM_MENUBAR_H };
     if (r.w <= 0 || r.h <= 0) return;
-    surface_t fake;  /* widgets paint via surface_t; build a thin one */
-    fake.pixels = bb;
-    fake.w = scr_w;
-    fake.h = scr_h;
-    fake.pitch = fb_get_stride() * 4;
     g_menu_bar->w.r = r;
-    wg_menubar_paint(g_menu_bar, &fake);
+    wg_menubar_paint(g_menu_bar, s);
+    fb_add_damage(r.x, r.y, r.w, r.h);
+}
+
+
+/* ---- Tray popups (volume / network / battery / calendar) ---------------- */
+
+static wg_popup_t tray_vol, tray_net, tray_batt, tray_cal;
+static bool tray_popups_built;
+
+static void popup_done(wg_popup_t *p, void *user) { (void)user; wg_popup_close(p); }
+
+static void vol_changed(wg_popup_t *p, void *user) {
+    (void)user;
+    sound_set_volume(p->slider_val);
+}
+static void vol_open_settings(wg_popup_t *p, void *user) {
+    (void)p; (void)user;
+    wg_popup_close(&tray_vol);
+    launch_settings();
+}
+
+static void net_wifi_toggle(wg_popup_t *p, void *user) {
+    (void)p; (void)user;
+    net_toggle_wifi();
+    wg_popup_close(&tray_net);
+}
+static void net_open_settings(wg_popup_t *p, void *user) {
+    (void)p; (void)user;
+    wg_popup_close(&tray_net);
+    app_open_network();
+}
+
+static void batt_lock(wg_popup_t *p, void *user) {
+    (void)p; (void)user;
+    wg_popup_close(&tray_batt);
+    login_lock();
+}
+static void batt_restart(wg_popup_t *p, void *user) {
+    (void)p; (void)user;
+    wg_popup_close(&tray_batt);
+    acpi_reboot();
+}
+static void batt_shutdown(wg_popup_t *p, void *user) {
+    (void)p; (void)user;
+    wg_popup_close(&tray_batt);
+    acpi_shutdown();
+}
+static void batt_logout(wg_popup_t *p, void *user) {
+    (void)p; (void)user;
+    wg_popup_close(&tray_batt);
+    login_lock();
+}
+
+static int cal_year = 2026, cal_month = 11;   /* November 2026 */
+
+/* Month grid inside the calendar popup (Zeller day-of-week, proleptic). */
+static void tray_paint_calendar(surface_t *s, wg_popup_t *p) {
+    if (!wg_popup_is_open(p)) return;
+    datetime_t now;
+    rtc_get_time(&now);
+    int gr_x = p->x + 12, gr_y = p->y + 54;
+    int gr_w = p->w - 24;
+    const char dow = "SMTWTFS"[0];
+    (void)dow;
+    /* month + year header row */
+    static const char *mnames[12] = { "January","February","March","April",
+        "May","June","July","August","September","October","November","December" };
+    text_draw(s, font_bold(), p->x + 44, p->y + 28, mnames[cal_month - 1],
+              TH_TEXT_PRIMARY);
+    {
+        char yr[5]; int vi = 0;
+        char tmp[5]; int ni = 0;
+        int v = cal_year;
+        if (v == 0) tmp[ni++] = '0';
+        while (v > 0) { tmp[ni++] = (char)('0' + v % 10); v /= 10; }
+        for (int q = 0; q < ni; q++) yr[q] = tmp[ni - 1 - q];
+        yr[ni] = '\0';
+        (void)vi;
+        text_draw(s, font_ui(),
+                  p->x + 44 + text_width(font_bold(), mnames[cal_month - 1]) + 8,
+                  p->y + 30, yr, TH_TEXT_MUTED);
+    }
+    const char *names[7] = { "Su","Mo","Tu","We","Th","Fr","Sa" };
+    int cw = gr_w / 7;
+    for (int d = 0; d < 7; d++)
+        text_draw(s, font_bold(), gr_x + d * cw, gr_y, names[d], TH_TEXT_MUTED);
+    int m = cal_month, y = cal_year;
+    if (m < 3) { m += 12; y--; }
+    int k = y % 100, j = y / 100;
+    int h = (1 + (13 * (m + 1)) / 5 + k + k / 4 + j / 4 + 5 * j) % 7;
+    int wd = (h + 6) % 7;
+    int days[12] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
+    int dim = days[cal_month - 1];
+    if (cal_month == 2 && ((cal_year % 4 == 0 && cal_year % 100 != 0) || cal_year % 400 == 0)) dim = 29;
+    for (int d = 1; d <= dim; d++) {
+        int cell = wd + d - 1;
+        int cx = gr_x + (cell % 7) * cw + 2;
+        int cy = gr_y + 18 + (cell / 7) * 16;
+        char num[4]; int ni = 0;
+        int v = d;
+        if (v == 0) num[ni++] = '0';
+        while (v > 0) { num[ni++] = (char)('0' + v % 10); v /= 10; }
+        for (int q = 0; q < ni / 2; q++) { char t = num[q]; num[q] = num[ni-1-q]; num[ni-1-q] = t; }
+        num[ni] = 0;
+        bool today = (d == (int)now.day && cal_month == (int)now.month &&
+                      cal_year == (int)now.year);
+        text_draw(s, font_ui(), cx, cy, num,
+                  today ? TH_ACCENT_PRIMARY : TH_TEXT_PRIMARY);
+    }
+}
+static void cal_prev(wg_popup_t *p, void *user) {
+    (void)p; (void)user;
+    if (--cal_month < 1) { cal_month = 12; cal_year--; }
+}
+static void cal_next(wg_popup_t *p, void *user) {
+    (void)p; (void)user;
+    if (++cal_month > 12) { cal_month = 1; cal_year++; }
+}
+
+static void tray_build_popups(void) {
+    wg_popup_init(&tray_vol, "Volume");
+    wg_popup_set_slider(&tray_vol, true, sound_get_volume(), vol_changed, NULL);
+    wg_popup_add_row(&tray_vol, "Sound settings", vol_open_settings, NULL);
+    wg_popup_add_row(&tray_vol, "Close", popup_done, NULL);
+
+    wg_popup_init(&tray_net, "Network");
+    wg_popup_set_line(&tray_net, 0, "Wi-Fi: toggle below");
+    wg_popup_set_line(&tray_net, 1, "Ethernet: virtio-net");
+    wg_popup_add_row(&tray_net, "Toggle Wi-Fi", net_wifi_toggle, NULL);
+    wg_popup_add_row(&tray_net, "Network settings", net_open_settings, NULL);
+    wg_popup_add_row(&tray_net, "Close", popup_done, NULL);
+
+    wg_popup_init(&tray_batt, "Power");
+    wg_popup_set_line(&tray_batt, 0, "Battery: AC power");
+    wg_popup_add_row(&tray_batt, "Lock", batt_lock, NULL);
+    wg_popup_add_row(&tray_batt, "Log out", batt_logout, NULL);
+    wg_popup_add_row(&tray_batt, "Restart", batt_restart, NULL);
+    wg_popup_add_row(&tray_batt, "Shut down", batt_shutdown, NULL);
+    wg_popup_add_row(&tray_batt, "Close", popup_done, NULL);
+
+    wg_popup_init(&tray_cal, "Calendar");
+    wg_popup_set_arrows(&tray_cal, true, true, cal_prev, cal_next, NULL);
+    wg_popup_set_extra_height(&tray_cal, 128);   /* month title + 6 week rows */
+    wg_popup_add_row(&tray_cal, "Open calendar", popup_done, NULL);
+
+    tray_popups_built = true;
+}
+
+static void tray_close_all(void) {
+    wg_popup_close(&tray_vol);
+    wg_popup_close(&tray_net);
+    wg_popup_close(&tray_batt);
+    wg_popup_close(&tray_cal);
+}
+
+static wg_popup_t *tray_open(int which, int x, int y) {
+    if (!tray_popups_built) tray_build_popups();
+    tray_close_all();
+    wg_popup_t *p = NULL;
+    if (which == 0) p = &tray_vol;
+    else if (which == 1) p = &tray_net;
+    else if (which == 2) p = &tray_batt;
+    else p = &tray_cal;
+    if (p == &tray_batt) {
+        power_state_t ps;
+        power_get_state(&ps);
+        static char b1[48], b2[48];
+        /* build status lines without libc sprintf: use ui_strcpy + numbers */
+        b1[0] = 'B'; b1[1] = 'a'; b1[2] = 't'; b1[3] = 't'; b1[4] = 'e'; b1[5] = 'r';
+        b1[6] = 'y'; b1[7] = ':'; b1[8] = ' ';
+        b1[9] = '\0';
+        int pc = (int)ps.battery_percent;
+        char n[4]; int ni = 0;
+        if (pc == 0) n[ni++] = '0';
+        while (pc > 0) { n[ni++] = (char)('0' + pc % 10); pc /= 10; }
+        for (int k = 0; k < ni; k++) b1[9 + k] = n[ni - 1 - k];
+        b1[9 + ni] = '%'; b1[9 + ni + 1] = '\0';
+        if (ps.is_charging) {
+            const char *ac = "AC power";
+            for (int i = 0; ac[i]; i++) b2[i] = ac[i];
+            b2[8] = '\0';
+        } else {
+            const char *bt = "On battery";
+            for (int i = 0; bt[i]; i++) b2[i] = bt[i];
+            b2[10] = '\0';
+        }
+        wg_popup_set_line(&tray_batt, 0, b1);
+        wg_popup_set_line(&tray_batt, 1, b2);
+    }
+    wg_popup_open(p, x, y);
+    return p;
 }
 
 /* ---- init & lifecycle ---------------------------------------------------- */
@@ -1607,6 +1829,13 @@ void desktop_tick(void) {
             wm_handle_event(&ev);
             continue;
         }
+        if (tray_popups_built) {
+            wg_popup_t *pops[4] = { &tray_vol, &tray_net, &tray_batt, &tray_cal };
+            for (int i = 3; i >= 0; i--) {
+                if (!wg_popup_is_open(pops[i])) continue;
+                if (wg_popup_event(pops[i], &ev)) continue;
+            }
+        }
         if (ev.type == EV_KEY_DOWN || ev.type == EV_MOUSE_MOVE ||
             ev.type == EV_MOUSE_DOWN) {
             if (g_menu_bar && g_menu_bar_win && g_menu_bar_win->visible &&
@@ -1629,9 +1858,16 @@ void desktop_tick(void) {
             if (desktop_click(ev.x, ev.y)) continue;
         }
         if (ev.type == EV_KEY_DOWN) {
-            /* Global shortcuts: Super/Win key, Super+Space, or F1 toggles Start Menu */
-            if (ev.keycode == KEY_LEFT_META || ev.keycode == KEY_RIGHT_META ||
-                ((ev.modifiers & KMOD_META) && ev.keycode == KEY_SPACE) ||
+            kprintf("[KEY] kc=0x%x mod=0x%x ascii=%d\n", ev.keycode, ev.modifiers, (int)ev.ascii);
+            /* Super/Win: toggle the Start menu on release, unless another key
+             * was pressed while it was held (i.e. it was a shortcut). */
+            if (ev.keycode == KEY_LEFT_META || ev.keycode == KEY_RIGHT_META) {
+                meta_held = true;
+                meta_consumed = false;
+                continue;
+            }
+            if (meta_held) meta_consumed = true;
+            if (((ev.modifiers & KMOD_META) && ev.keycode == KEY_SPACE) ||
                 ev.keycode == KEY_F1) {
                 menu_open = !menu_open;
                 if (menu_open && menu_hot < 0) menu_hot = 0;
@@ -1678,6 +1914,17 @@ void desktop_tick(void) {
                 wm_minimize_all();
                 continue;
             }
+            /* Tray popups: Super+V/N/B/C */
+            if ((ev.modifiers & KMOD_META) &&
+                (ev.keycode == KEY_V || ev.keycode == KEY_N ||
+                 ev.keycode == KEY_B || ev.keycode == KEY_C)) {
+                int which = ev.keycode == KEY_V ? 0 :
+                            ev.keycode == KEY_N ? 1 :
+                            ev.keycode == KEY_B ? 2 : 3;
+                tray_open(which, fb_get_info()->width - WG_POPUP_W - 10,
+                          topbar_h + 8);
+                continue;
+            }
             if ((ev.modifiers & KMOD_ALT) && ev.keycode == KEY_TAB) {
                 if (ev.modifiers & KMOD_SHIFT) wm_cycle_prev();
                 else wm_cycle_next();
@@ -1690,6 +1937,18 @@ void desktop_tick(void) {
             }
         }
         if (ev.type == EV_KEY_UP) {
+            if (ev.keycode == KEY_LEFT_META || ev.keycode == KEY_RIGHT_META) {
+                if (!meta_consumed) {
+                    menu_open = !menu_open;
+                    if (menu_open && menu_widgets_ready) {
+                        wg_textfield_set(&menu_search, "");
+                        menu_filter_rebuild();
+                        menu_hot = 0;
+                    }
+                }
+                meta_held = false;
+                meta_consumed = false;
+            }
             if (ev.keycode == KEY_LEFT_ALT || ev.keycode == KEY_RIGHT_ALT) {
                 wm_alt_tab_end();
             }
@@ -1739,6 +1998,26 @@ void desktop_tick(void) {
     draw_dock(bb, stride);
     draw_menu(bb, stride);
     draw_notifications(bb, stride);
+
+    /* Screen-space overlays (tray popups, menu bar) draw through one surface
+     * that wraps the back buffer so menu-bar/popup internals never clip. */
+    surface_t full_surf;
+    full_surf.pixels = bb;
+    full_surf.w = scr_w;
+    full_surf.h = scr_h;
+    full_surf.pitch = fb_get_stride() * 4;
+
+    draw_menu_bar_bb(bb, stride, &full_surf);
+    if (tray_popups_built) {
+        wg_popup_t *pops[4] = { &tray_vol, &tray_net, &tray_batt, &tray_cal };
+        for (int i = 0; i < 4; i++) {
+            if (!wg_popup_is_open(pops[i])) continue;
+            wg_popup_paint(pops[i], &full_surf);
+            fb_add_damage(pops[i]->x - 2, pops[i]->y - 2,
+                          pops[i]->w + 4, pops[i]->h + 4);
+        }
+        tray_paint_calendar(&full_surf, &tray_cal);
+    }
 
     /* Track component hover damages */
     static int prev_dock_hot = -1;
@@ -1792,7 +2071,6 @@ void desktop_tick(void) {
         fb_add_damage(card.x - 4, card.y - 4, card.w + 8, card.h + 8);
     }
 
-    draw_menu_bar(bb, stride);
     cursor_draw();
 
     static int frame_no = 0;

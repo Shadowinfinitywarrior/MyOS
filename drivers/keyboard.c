@@ -38,7 +38,7 @@ static volatile int keyboard_queue_tail = 0;
 static volatile uint8_t keyboard_modifiers = 0;
 
 /* Key state tracking for repeat */
-#define MAX_KEYS_TRACKED        128
+#define MAX_KEYS_TRACKED        256
 static volatile bool key_pressed[MAX_KEYS_TRACKED];
 static volatile uint32_t key_press_time[MAX_KEYS_TRACKED];
 static volatile bool key_repeat_sent[MAX_KEYS_TRACKED];
@@ -365,7 +365,8 @@ static void keyboard_update_leds(void) {
 
 /* Handle key press */
 static void keyboard_handle_key_down(uint16_t keycode, bool extended) {
-    if (keycode >= MAX_KEYS_TRACKED) return;
+    kprintf("[KBD] down kc=0x%x ext=%d\n", keycode, extended);
+    if (keycode >= MAX_KEYS_TRACKED) { kprintf("[KBD] dropped (over max)\n"); return; }
     
     if (!key_pressed[keycode]) {
         key_pressed[keycode] = true;
@@ -482,6 +483,7 @@ static void keyboard_callback(registers_t *regs) {
     if (!(status & KBD_STATUS_OBF)) return;
     
     uint8_t scancode = inb(KBD_DATA_PORT);
+    kprintf("[KBD] sc 0x%02x\n", scancode);
     
     /* Handle pause key sequence (E1 1D 45 E1 9D C5) */
     if (pause_sequence > 0) {

@@ -113,7 +113,18 @@ void ac97_beep(uint32_t freq, uint32_t duration_ms) {
     sound_play_tone(freq, duration_ms);
 }
 
+static int g_sound_volume = 80;   /* system volume, 0..100 */
+
+void sound_set_volume(int v) {
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    g_sound_volume = v;
+}
+
+int sound_get_volume(void) { return g_sound_volume; }
+
 void sound_play_tone(uint32_t freq, uint32_t duration_ms) {
+    if (g_sound_volume <= 0) return;
     if (freq == 0 || duration_ms == 0) return;
     playing = true;
     speaker_beep_async(freq, duration_ms);

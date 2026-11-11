@@ -72,6 +72,23 @@
   ("1024x768"); corrected in the Phase 4 About rewrite (live fb_get_info()).
 
 ## Phase 3 — DESKTOP ENVIRONMENT: IN PROGRESS (2026-11-11)
+- 3.2 DONE: tray popups (gui/widgets/popup.c): clamped screen-space overlay
+  panels with status lines, slider, action rows, prev/next arrows; Esc/Up/Down/
+  Enter keyboard control; outside-click dismiss; topmost z-order with damage
+  tracking. Users: Volume (slider drives the new system volume that gates
+  sound effects; rows: Sound settings/Close), Power (live battery % + AC state;
+  Lock/Log out/Restart/Shut down via real acpi_reboot/acpi_shutdown/login_lock),
+  Calendar (Zeller month grid, today highlighted, < > arrows, month+year header),
+  Network (Wi-Fi toggle + settings). Volume icon added to the top bar.
+  Shortcuts: Super+V/N/B/C. Evidence: docs/screens/after/p3n_cal.png (calendar
+  zoomed), p3j_volume.png, p3j_power.png.
+- Kernel/input bug found + FIXED: KEY_LEFT_META (0xE3) exceeded
+  MAX_KEYS_TRACKED (128) in drivers/keyboard.c, so every Win/Super keypress was
+  dropped - all Super shortcuts were dead. Arrays now 256 entries. Also fixed
+  Super semantics: menu toggles on Super RELEASE only when no other key was
+  pressed while held, so Super+V style shortcuts don't flash the menu.
+- QEMU note for future sessions: sendkey's meta name is invalid in QEMU 6.2;
+  the working name is `meta_l` (also `super`, `win`).
 - 3.1b DONE: dropdown menu system (gui/widgets/menu.c + widget.h): menu bar
   with tabs; transient menu stack (submenus); items with labels, shortcut text,
   checkmarks (vector check), separators, disabled state, submenu arrows
