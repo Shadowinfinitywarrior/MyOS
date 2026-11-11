@@ -102,6 +102,7 @@ wm_window_t *wm_window_at(int index);
 /* The i-th window in creation order (stable); wm_window_at() is z-order. */
 wm_window_t *wm_window_by_creation(int index);
 wm_window_t *wm_find(const char *title);
+wm_window_t *wm_find_prefix(const char *prefix);
 wm_window_t *wm_focused(void);
 
 /* True while a window is being dragged or resized, i.e. the WM is holding an

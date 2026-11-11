@@ -1079,6 +1079,8 @@ static void draw_left_nav(uint32_t *bb, int stride) {
 
 /* ---- Bottom dock ---------------------------------------------------- */
 
+static wm_window_t *dock_window_for(int slot);
+
 static void draw_dock(uint32_t *bb, int stride) {
     rect_t dock = { dock_x, dock_y, dock_w, dock_h };
 
@@ -1152,12 +1154,11 @@ static void draw_dock(uint32_t *bb, int stride) {
 
         /* Running-app indicator dot */
         bool is_running = false;
-        if (i == 0 && menu_open) is_running = true;
-        else if (i == 1 && wm_find("Files — Storage & Package Manager")) is_running = true;
-        else if (i == 2 && wm_find("Terminal")) is_running = true;
-        else if (i == 3 && wm_find("Browser")) is_running = true;
-        else if (i == 4 && (wm_find("Settings") || wm_find("System Monitor"))) is_running = true;
-        else if (i == 5 && wm_find("Music")) is_running = true;
+        if (i == 0) is_running = menu_open;
+        else {
+            wm_window_t *rw = dock_window_for(i);
+            is_running = (rw != NULL);   /* running, even when minimized */
+        }
 
         if (is_running) {
             rect_t dot = { cx - 3, dock_y + dock_h - 6, 6, 3 };
@@ -1613,6 +1614,95 @@ static bool in_dock(int x, int y, int *slot) {
     return false;
 }
 
+/* ---- Dock: running apps, focus/minimize/restore, right-click menu -------- */
+
+static const char *dock_apps[7] = {
+    NULL,                    /* 0: Start */
+    "Files",                 /* 1 */
+    "MyOS Terminal",         /* 2 */
+    "Browser",               /* 3 */
+    "Settings",              /* 4 */
+    "Sound Studio",          /* 5 */
+    NULL                     /* 6: Trash */
+};
+
+static wg_menu_t dock_ctx_menu;
+static int dock_ctx_slot = -1;
+
+static wm_window_t *dock_window_for(int slot) {
+    const char *app = dock_apps[slot];
+    if (!app) return NULL;
+    return wm_find_prefix(app);
+}
+
+static void dock_close_action(wg_widget_t *w, void *user) {
+    (void)w;
+    int slot = (int)(intptr_t)user;
+    wm_window_t *win = dock_window_for(slot);
+    if (win) wm_destroy(win);
+    wg_menu_close_all();
+}
+
+static void dock_pin_action(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    /* all seven slots are pinned launchers in this build */
+    wg_menu_close_all();
+}
+
+static void dock_open_ctx(int slot, int x, int y) {
+    dock_ctx_slot = slot;
+    wg_menu_t *m = &dock_ctx_menu;
+    m->title = "App"; m->item_count = 0;
+    static char close_label[48];
+    const char *app = dock_apps[slot] ? dock_apps[slot] : "App";
+    int i = 0;
+    close_label[i++] = 'C'; close_label[i++] = 'l'; close_label[i++] = 'o';
+    close_label[i++] = 's'; close_label[i++] = 'e'; close_label[i++] = ' ';
+    for (int k = 0; app[k] && i < 40; k++) close_label[i++] = app[k];
+    close_label[i] = '\0';
+    m->items[m->item_count++] = (wg_menu_item_t){ close_label, NULL, false, false, true, NULL, dock_close_action, (void *)(intptr_t)slot };
+    m->items[m->item_count++] = (wg_menu_item_t){ "", NULL, true, false, true, NULL, NULL, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Pin", NULL, false, true, true, NULL, dock_pin_action, NULL };
+    wg_menubar_activate(NULL);
+    wg_menu_open(m, x, y);
+}
+
+/* Click / shortcut behaviour for one dock slot: launch, focus, minimize,
+ * restore - the standard taskbar cycle. */
+static void dock_activate(int slot) {
+    if (slot < 0 || slot >= 7) return;
+    if (slot == 0) {
+        menu_open = !menu_open;
+        if (menu_open && menu_widgets_ready) {
+            wg_textfield_set(&menu_search, "");
+            menu_filter_rebuild();
+            menu_hot = 0;
+        }
+        return;
+    }
+    if (slot == 6) return;   /* Trash: opens Files in a later pass */
+    wm_window_t *win = dock_window_for(slot);
+    if (!win) {
+        desktop_launch(dock_apps[slot]);
+        return;
+    }
+    if (win->flags & WF_MINIMIZED) {
+        win->flags &= ~WF_MINIMIZED;
+        wm_focus(win);
+        wm_invalidate_all();
+        return;
+    }
+    wm_window_t *foc = wm_focused();
+    if (foc == win) {
+        win->flags |= WF_MINIMIZED;
+        wm_invalidate_all();
+        return;
+    }
+    wm_focus(win);
+}
+
+/* ---- Left navigation bar clicks ----------------------------------------- */
+
 static bool in_left_nav(int x, int y, int *slot) {
     if (x >= lnav_x && x < lnav_x + lnav_w && y >= lnav_y && y < lnav_y + lnav_h) {
         if (slot) *slot = (y - lnav_y) * 6 / lnav_h;
@@ -1728,17 +1818,10 @@ static bool desktop_click(int x, int y) {
     /* Bottom dock clicks */
     int dslot;
     if (in_dock(x, y, &dslot)) {
-        switch (dslot) {
-            case 0: menu_open = !menu_open; break;
-            case 1: launch_files(); break;
-            case 2: launch_terminal(); break;
-            case 3: launch_browser(); break;
-            case 4: launch_sysinfo(); break;
-            case 5: launch_about(); break;
-            case 6: launch_help(); break;
-        }
+        dock_activate(dslot);
         return true;
     }
+    (void)0;
 
     /* Desktop icon double-click or click opens the app */
     for (int i = 0; i < icon_count; i++) {
@@ -1841,6 +1924,15 @@ void desktop_tick(void) {
             if (g_menu_bar && g_menu_bar_win && g_menu_bar_win->visible &&
                 wg_menubar_event(g_menu_bar, &ev)) continue;
         }
+        if (ev.type == EV_MOUSE_DOWN && ev.button == 1) {
+            int rslot;
+            if (in_dock(ev.x, ev.y, &rslot) && rslot != 0 && rslot != 6) {
+                int slot_w = dock_w / 7;
+                int sx = dock_x + rslot * slot_w;
+                dock_open_ctx(rslot, sx, dock_y - 140);
+                continue;
+            }
+        }
         if (ev.type == EV_MOUSE_DOWN) {
             if (menu_open && menu_widgets_ready) {
                 rect_t card;
@@ -1912,6 +2004,12 @@ void desktop_tick(void) {
             }
             if ((ev.modifiers & KMOD_META) && ev.keycode == KEY_D) {
                 wm_minimize_all();
+                continue;
+            }
+            /* Dock slots: Super+1..7 (activate/focus/minimize/restore) */
+            if ((ev.modifiers & KMOD_META) &&
+                ev.keycode >= KEY_1 && ev.keycode <= KEY_7) {
+                dock_activate(ev.keycode - KEY_1);
                 continue;
             }
             /* Tray popups: Super+V/N/B/C */

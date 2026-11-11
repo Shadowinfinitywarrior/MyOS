@@ -212,6 +212,18 @@ wm_window_t *wm_find(const char *title) {
     return NULL;
 }
 
+/* Find by title PREFIX. Window titles carry app suffixes ("Files — Storage &
+ * Package Manager"), so taskbar/dock matching must not depend on the exact
+ * full string: exact matching silently made dock clicks relaunch apps. */
+wm_window_t *wm_find_prefix(const char *prefix) {
+    if (!prefix || !prefix[0]) return NULL;
+    size_t n = strlen(prefix);
+    for (int i = 0; i < win_count; i++) {
+        if (strncmp(windows[i]->title, prefix, n) == 0) return windows[i];
+    }
+    return NULL;
+}
+
 wm_window_t *wm_focused(void) { return focus; }
 
 bool wm_capture_active(void) {

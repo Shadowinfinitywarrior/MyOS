@@ -72,6 +72,21 @@
   ("1024x768"); corrected in the Phase 4 About rewrite (live fb_get_info()).
 
 ## Phase 3 — DESKTOP ENVIRONMENT: IN PROGRESS (2026-11-11)
+- 3.4 DONE: dock is now a real taskbar. Slots map to apps (Files, MyOS
+  Terminal, Browser, Settings, Sound Studio + Start + Trash); clicking a slot
+  runs the standard cycle launch -> focus -> minimize -> restore
+  (wm_find_prefix matching; verified via Super+1..7 keyboard activation:
+  launch, minimize, restore all confirmed in serial + screendump). Running-app
+  indicator dots now persist while minimized. Right-click on a slot opens a
+  Close/Pin context menu (code-complete; UNVERIFIED - QEMU monitor cannot
+  inject mouse clicks in this environment).
+- Bug found + FIXED (this one is important): window lookup used exact titles
+  ("Files") while windows are titled "Files — Storage & Package Manager", so
+  every dock/relaunch silently spawned a SECOND window - this was also the
+  root cause of the Phase 0 duplicate-terminal mystery. Added
+  wm_find_prefix(); dock table now uses real title prefixes. Browser window
+  retitled from "Tor Browser — Onion Network" to "Browser".
+- Evidence: docs/screens/after/p34d_min.png (minimized), p34c_restore.png.
 - 3.2 DONE: tray popups (gui/widgets/popup.c): clamped screen-space overlay
   panels with status lines, slider, action rows, prev/next arrows; Esc/Up/Down/
   Enter keyboard control; outside-click dismiss; topmost z-order with damage

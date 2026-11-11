@@ -580,7 +580,7 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
 }
 
 void app_open_browser(void) {
-    wm_window_t *w = wm_create("Tor Browser — Onion Network", 130, 80, 680, 510);
+    wm_window_t *w = wm_create("Browser", 130, 80, 680, 510);
     if (!w) return;
     browser_state_t *st = kzalloc(sizeof(browser_state_t));
     if (!st) { wm_destroy(w); return; }
