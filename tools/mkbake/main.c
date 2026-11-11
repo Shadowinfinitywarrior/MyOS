@@ -34,7 +34,7 @@ static void emit(int byte) {
 
 int main(int argc, char **argv) {
     if (argc < 7) {
-        fprintf(stderr, "usage: %s font.ttf out.h NAME px first_cp last_cp\n", argv[0]);
+        fprintf(stderr, "usage: %s font.ttf out.h NAME px first_cp last_cp [threshold]\n", argv[0]);
         return 1;
     }
     const char *ttf_path = argv[1];
@@ -45,6 +45,7 @@ int main(int argc, char **argv) {
      * (U+2580..U+259F) is far past anything reachable by decimal. */
     int      first_cp    = (int)strtol(argv[5], NULL, 0);
     int      last_cp     = (int)strtol(argv[6], NULL, 0);
+    int      threshold   = (argc >= 8) ? atoi(argv[7]) : 128;
 
     FILE *f = fopen(ttf_path, "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", ttf_path); return 1; }
@@ -168,7 +169,7 @@ int main(int argc, char **argv) {
                         const unsigned char *srow = src + (size_t)sy * bw;
                         for (int sx = 0; sx < SS; sx++) sum += srow[px * SS + sx];
                     }
-                    if (sum >= (unsigned)(128 * SS * SS)) byte |= (unsigned char)(1 << b);
+                    if (sum >= (unsigned)(threshold * SS * SS)) byte |= (unsigned char)(1 << b);
                 }
                 out[k] = byte;
             }

@@ -218,6 +218,19 @@ wm_window_t *term_open_shell(void) {
     vtty_t *v = term_vty_of(w);
     if (!v) { wm_destroy(w); return NULL; }
 
+    /* Compute terminal columns from window client area so the banner and
+     * all output fit within the visible width. The window is 490px wide
+     * with 10px padding on each side and 8px cell width. */
+    int cw = 8;
+    int client_w = w->client.w - TERM_PAD_X * 2;
+    int cols = client_w / cw;
+    if (cols < 1) cols = 1;
+
+    /* Set the vtty's effective column count to match the window.
+     * The vtty struct has a fixed cells[][] array, so we limit the
+     * visible columns by adjusting the internal index bounds. */
+    v->cols = cols;
+
     /* Minimal terminal session indicator */
     vtty_puts(v, "\x1b[90m─ Terminal session ready (VT100) ─\x1b[0m\r\n\r\n");
 

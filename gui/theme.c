@@ -1,5 +1,9 @@
 #include "theme.h"
 
+/* VGA colour indices, matching the kernel vga_color_t enum.
+ * Keep this in sync with kernel/vtty.h's vga_color_t enum. */
+#define VGA_COLOR_COUNT 16
+
 /* The 16 ANSI colours as 0x00RRGGBB, matching what the vty cells reference. */
 const color_t vga_to_rgb[16] = {
     RGB(0x1A, 0x1A, 0x1A),  /* 0 black          */
@@ -34,4 +38,17 @@ void theme_set_dpi(int dpi) {
 
 int theme_scale(int px) {
     return (px * g_current_dpi + 48) / 96;
+}
+
+color_t vga_color_rgb(int idx, bool bright) {
+    if (idx < 0 || idx >= VGA_COLOR_COUNT) idx = 0;
+    if (bright) {
+        /* Use the bright variant: indices 8-15 */
+        if (idx < 8) idx = 8;
+        return vga_to_rgb[idx];
+    } else {
+        /* Use the normal variant: indices 0-7 */
+        if (idx >= 8) idx = 0;
+        return vga_to_rgb[idx];
+    }
 }

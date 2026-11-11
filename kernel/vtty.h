@@ -56,6 +56,7 @@ typedef struct vtty {
     int           cx, cy;
     uint8_t       fg, bg, attr;
     bool          cursor_visible;
+    int           cols;        /* effective columns for this vtty instance */
 
     /* Incremental UTF-8 decoder, so a sequence split across two writes (the
      * write syscall moves at most 256 bytes at a time) still lands as one

@@ -55,7 +55,7 @@ gui/fonts/ui.h: $(MKBAKE)
 
 gui/fonts/mono.h: $(MKBAKE)
 	@mkdir -p $(dir $@)
-	$(MKBAKE) $(FONT_TTF_DIR)/DejaVuSansMono.ttf $@ MONO $(FONT_PX) $(FONT_FIRST) $(FONT_LAST)
+	$(MKBAKE) $(FONT_TTF_DIR)/DejaVuSansMono.ttf $@ MONO $(FONT_PX) $(FONT_FIRST) $(FONT_LAST) 75
 
 gui/fonts/ubold.h: $(MKBAKE)
 	@mkdir -p $(dir $@)

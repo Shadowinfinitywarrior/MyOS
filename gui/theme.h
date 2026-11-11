@@ -103,13 +103,9 @@
 #define DPI_HIGH    144
 
 /* --- vga_color_rgb for VGA mode compatibility ---
- * Maps VGA color indices to RGB, matching the old vga_to_rgb palette.
+ * Maps VGA color indices to RGB, using the vga_to_rgb palette from theme.c.
  * Used by the text terminal when rendering VGA colour cells. */
-static inline color_t vga_color_rgb(int idx, bool bright) {
-    (void)idx;
-    (void)bright;
-    return RGB(0x1A, 0x1A, 0x1A);
-}
+color_t vga_color_rgb(int idx, bool bright);
 
 /* Note: The full implementation uses the vga_to_rgb table defined in theme.c.
  * This inline fallback prevents implicit-function-declaration errors when
