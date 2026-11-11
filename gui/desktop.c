@@ -13,6 +13,7 @@
 #include "../lib/printf.h"
 #include "../kernel/timer.h"
 #include "../kernel/vtty.h"
+#include "../include/dbgcmd.h"
 #include "../kernel/process.h"
 #include "../kernel/storage.h"
 #include "../drivers/framebuffer.h"
@@ -1562,6 +1563,8 @@ void desktop_tick(void) {
     blit_wallpaper(bb, stride);
     if (wp_redraw) fb_add_damage(0, 0, scr_w, scr_h);
 
+    dbgcmd_poll();
+    dbgcmd_frame_tick();
     wm_compose();
 
     /* Render Rust GUI windows on top of C windows */

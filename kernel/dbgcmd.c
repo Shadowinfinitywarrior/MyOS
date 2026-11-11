@@ -1,0 +1,129 @@
+/* kernel/dbgcmd.c - poll-driven debug serial console (Phase 0).
+ *
+ * Commands:
+ *   dbfb   - framebuffer mode (geometry, pitch, back buffer, damage count)
+ *   dbwin  - every WM window: frame and client rects, z, flags, focus
+ *   dbtime - frame timing statistics over the last DBG_SAMPLES frames
+ *   dbgon  - print a dbtime line every 2s from the frame loop
+ *   dbgoff - stop periodic frame logging
+ */
+#include "timer.h"
+#include "../include/dbgcmd.h"
+#include "../lib/string.h"
+#include "../drivers/serial.h"
+#include "../drivers/framebuffer.h"
+#include "../gui/wm.h"
+#include "../lib/printf.h"
+
+#define DBG_LINE_MAX 64
+#define DBG_SAMPLES  32
+
+static char     line[DBG_LINE_MAX];
+static int      line_len;
+static bool     periodic;
+static uint64_t frame_count;
+static uint32_t sample_ms[DBG_SAMPLES];
+static int      sample_head;
+static int      sample_count;
+static uint32_t last_frame_ms;
+static uint32_t last_periodic_ms;
+
+static void cmd_help(void) {
+    kprintf("[DBG] commands: dbfb framebuffer | dbwin windows | dbtime frame time |"
+            " dbgon/dbgoff periodic frame log\n");
+}
+
+static void cmd_dbfb(void) {
+    fb_info_t *fb = fb_get_info();
+    uint32_t  *bb = fb_get_backbuffer();
+    kprintf("[DBG][FB] %ux%ux%u pitch=%u depth=%u refresh=%uHz back=%s damage=%u vsync_frames=%u\n",
+            fb->width, fb->height, fb->bpp, fb->pitch, fb->depth, fb->refresh_rate,
+            bb ? "sw" : "none", fb_damage_count(), fb->frame_count);
+}
+
+static void cmd_dbwin(void) {
+    int n = wm_window_count();
+    kprintf("[DBG][WIN] count=%d\n", n);
+    for (int i = 0; i < n; i++) {
+        wm_window_t *w = wm_window_at(i);
+        if (!w) continue;
+        kprintf("[DBG][WIN] %d '%s' frame=%d,%d %dx%d client=%d,%d %dx%d z=%d flags=0x%x%s%s%s\n",
+                i, w->title, w->frame.x, w->frame.y, w->frame.w, w->frame.h,
+                w->client.x, w->client.y, w->client.w, w->client.h,
+                w->z, w->flags,
+                w->focused ? " focused" : "",
+                (w->flags & WF_MINIMIZED) ? " minimized" : "",
+                (w->flags & WF_MAXIMIZED) ? " maximized" : "");
+    }
+}
+
+static void cmd_dbtime(void) {
+    if (sample_count == 0) {
+        kprintf("[DBG][TIME] frames=%llu (no deltas yet)\n", frame_count);
+        return;
+    }
+    uint32_t mn = 0xffffffffu, mx = 0, sum = 0;
+    for (int i = 0; i < sample_count; i++) {
+        uint32_t d = sample_ms[i];
+        if (d < mn) mn = d;
+        if (d > mx) mx = d;
+        sum += d;
+    }
+    uint32_t last = sample_ms[(sample_head - 1 + DBG_SAMPLES) % DBG_SAMPLES];
+    kprintf("[DBG][TIME] frames=%llu last=%ums min=%ums avg=%ums max=%ums n=%d\n",
+            frame_count, last, mn, sum / (uint32_t)sample_count, mx, sample_count);
+}
+
+static void dbg_exec(const char *cmd) {
+    if (strcmp(cmd, "dbfb") == 0)        cmd_dbfb();
+    else if (strcmp(cmd, "dbwin") == 0)  cmd_dbwin();
+    else if (strcmp(cmd, "dbtime") == 0) cmd_dbtime();
+    else if (strcmp(cmd, "dbgon") == 0)  { periodic = true;  last_periodic_ms = timer_get_ms(); kprintf("[DBG] periodic frame log on\n"); }
+    else if (strcmp(cmd, "dbgoff") == 0) { periodic = false; kprintf("[DBG] periodic frame log off\n"); }
+    else if (strcmp(cmd, "help") == 0)   cmd_help();
+    else if (cmd[0])                     kprintf("[DBG] unknown '%s' (try help)\n", cmd);
+}
+
+void dbgcmd_poll(void) {
+    int c;
+    while ((c = serial_read()) >= 0) {
+        if (c == '\r' || c == '\n') {
+            serial_write('\n');
+            line[line_len] = '\0';
+            dbg_exec(line);
+            line_len = 0;
+        } else if (c == '\b' || c == 127) {
+            if (line_len > 0) {
+                line_len--;
+                serial_write('\b');
+                serial_write(' ');
+                serial_write('\b');
+            }
+        } else if (c >= 32 && c < 127) {
+            if (line_len < DBG_LINE_MAX - 1) {
+                line[line_len++] = (char)c;
+                serial_write((char)c);
+            }
+        }
+    }
+}
+
+void dbgcmd_frame_tick(void) {
+    static bool announced;
+    if (!announced) {
+        announced = true;
+        kprintf("[DBG] serial console ready (type 'help')\n");
+    }
+    uint32_t now = timer_get_ms();
+    frame_count++;
+    if (last_frame_ms != 0 && now != last_frame_ms) {
+        sample_ms[sample_head] = now - last_frame_ms;
+        sample_head = (sample_head + 1) % DBG_SAMPLES;
+        if (sample_count < DBG_SAMPLES) sample_count++;
+    }
+    last_frame_ms = now;
+    if (periodic && now - last_periodic_ms >= 2000) {
+        last_periodic_ms = now;
+        cmd_dbtime();
+    }
+}

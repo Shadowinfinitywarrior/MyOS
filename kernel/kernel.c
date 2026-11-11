@@ -10,6 +10,7 @@
 #include "idt.h"
 #include "timer.h"
 #include "gdt.h"
+#include "../include/dbgcmd.h"
 #include "tss.h"
 #include "paging.h"
 #include "pmm.h"
