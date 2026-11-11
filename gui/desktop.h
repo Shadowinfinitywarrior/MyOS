@@ -15,6 +15,7 @@ typedef struct app_entry {
     const char   *desc;
     app_launch_fn launch;
     const uint8_t *icon;   /* 16x16 1bpp, row-stride 2 bytes */
+    const char   *path;    /* VFS file the icon stands for (drag-and-drop source) */
 } app_entry_t;
 
 #define DESKTOP_MAX_ICONS 16

@@ -18,4 +18,12 @@ void app_open_calendar(void);   /* interactive RTC calendar & date */
 void app_open_network(void);    /* WiFi, Bluetooth & Ethernet manager */
 void app_open_power(void);      /* Battery, charging & standby manager */
 
+/* Drag-and-drop target (gui/desktop.c drop hook): copy the file at the VFS
+ * path `src` into the directory the Files window has open. If no Files window
+ * exists one is opened on /nova first, so a desktop drop always lands. */
+void app_files_drop_path(const char *src);
+
+/* Drop-highlight feedback while a drag hovers over the Files window. */
+void app_files_set_drop_highlight(bool on);
+
 #endif

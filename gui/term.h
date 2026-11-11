@@ -19,6 +19,14 @@ typedef struct term_window {
     uint32_t     blink_tick;
     bool         cursor_on;
     int          scroll_top;   /* first visible row (for scrollback) */
+
+    /* Text selection. Anchor is where the drag/Shift started, head is the
+     * moving end; both are vty grid coordinates so the selection survives
+     * scrolling. sel_on is cleared whenever a key is not a selection key. */
+    bool         sel_on;
+    bool         sel_drag;
+    int          sel_ar, sel_ac;
+    int          sel_hr, sel_hc;
 } term_window_t;
 
 wm_window_t *term_open(const char *title);

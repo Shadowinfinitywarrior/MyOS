@@ -5,6 +5,7 @@
 #include "input.h"
 #include "cursor.h"
 #include "term.h"
+#include "clipboard.h"
 #include "apps.h"
 #include "login.h"
 #include "widgets/widget.h"
@@ -44,6 +45,14 @@ typedef struct icon_slot {
 
 static icon_slot_t icons[DESKTOP_MAX_ICONS];
 static int         icon_count;
+
+/* Drag-and-drop: dragging a desktop icon over an open Files window copies the
+ * file that icon stands for into the directory the window has open. */
+static bool dnd_dragging;      /* past the move threshold, a drag is live */
+static int  dnd_icon = -1;     /* icon under the pointer at mouse-down  */
+static int  dnd_px, dnd_py;    /* press origin                        */
+static int  dnd_x, dnd_y;      /* current pointer position            */
+static bool dnd_over_files;    /* hovering the Files drop target      */
 static bool        menu_open;
 static int         menu_hot = -1;
 static int         dock_hot = -1;
@@ -151,16 +160,16 @@ static const uint8_t icon_about[32] = {
 };
 
 static app_entry_t apps[] = {
-    { "Terminal",   "Interactive shell",          launch_terminal,   icon_terminal },
-    { "Browser",    "Browser",         launch_browser,    icon_browser },
-    { "Files",      "Disk & storage manager",     launch_files,      icon_files },
-    { "Editor",     "Text editor & notepad",      launch_editor,     icon_editor },
-    { "Calculator", "Interactive calculator",    launch_calculator, icon_calculator },
-    { "Music",      "Sound studio & player",      launch_player,     icon_player },
-    { "Settings",   "Display, DPI & control",     launch_settings,   icon_settings },
-    { "System",     "Processes & memory",         launch_sysinfo,    icon_monitor },
-    { "Help",       "Shortcuts & guidance",      launch_help,       icon_help },
-    { "About",      "MyOS architecture",         launch_about,      icon_about },
+    { "Terminal",   "Interactive shell",          launch_terminal,   icon_terminal,   "/bin/sh" },
+    { "Browser",    "Browser",         launch_browser,    icon_browser,    NULL },
+    { "Files",      "Disk & storage manager",     launch_files,      icon_files,      NULL },
+    { "Editor",     "Text editor & notepad",      launch_editor,     icon_editor,     NULL },
+    { "Calculator", "Interactive calculator",    launch_calculator, icon_calculator, NULL },
+    { "Music",      "Sound studio & player",      launch_player,     icon_player,     NULL },
+    { "Settings",   "Display, DPI & control",     launch_settings,   icon_settings,   NULL },
+    { "System",     "Processes & memory",         launch_sysinfo,    icon_monitor,    "/bin/ps" },
+    { "Help",       "Shortcuts & guidance",      launch_help,       icon_help,       "/bin/help" },
+    { "About",      "MyOS architecture",         launch_about,      icon_about,      NULL },
 };
 
 #define APP_COUNT ((int)ARRAY_SIZE(apps))
@@ -1319,9 +1328,71 @@ static void draw_menu(uint32_t *bb, int stride) {
 
 /* ---- Desktop shortcuts ---------------------------------------------- */
 
+#define ICON_W 88
+#define ICON_H 86
+
+static int icon_at(int x, int y) {
+    for (int i = 0; i < icon_count; i++) {
+        rect_t r = { icons[i].x, icons[i].y, ICON_W, ICON_H };
+        if (rect_contains_point(&r, x, y)) return i;
+    }
+    return -1;
+}
+
+static bool dnd_over_files_window(int x, int y) {
+    wm_window_t *w = wm_find_prefix("Files");
+    if (!w || !w->visible || (w->flags & WF_MINIMIZED)) return false;
+    rect_t r;
+    wm_client_screen_rect(w, &r);
+    return rect_contains_point(&r, x, y);
+}
+
+/* Ghost of the dragged icon plus the drop-target highlight. */
+static void dnd_draw(uint32_t *bb, int stride) {
+    if (!dnd_dragging || dnd_icon < 0 || dnd_icon >= icon_count) return;
+    const app_entry_t *app = icons[dnd_icon].app;
+
+    if (dnd_over_files) {
+        wm_window_t *fw = wm_find_prefix("Files");
+        if (fw) {
+            rect_t r;
+            wm_client_screen_rect(fw, &r);
+            rect_t hl = { r.x - 3, r.y - 3, r.w + 6, r.h + 6 };
+            draw_round_outline(bb, stride, &hl, 6, TH_ACCENT_PRIMARY, 3, 235);
+            fb_add_damage(hl.x, hl.y, hl.w, hl.h);
+        }
+    }
+
+    rect_t plate = { dnd_x, dnd_y, ICON_W, ICON_H };
+    draw_round_rect(bb, stride, &plate, 12, TH_SURFACE, 215);
+    draw_round_outline(bb, stride, &plate, 12, TH_ACCENT_PRIMARY, 2, 235);
+    draw_app_tile(bb, stride, dnd_x + 24, dnd_y + 4, 40, dnd_icon);
+    const char *nm = app->name;
+    int tw = text_width(font_bold(), nm);
+    draw_text_bb(bb, stride, font_bold(), dnd_x + (ICON_W - tw) / 2, dnd_y + 50,
+                 nm, TH_TEXT_PRIMARY);
+    const char *p = app->path;
+    if (p && p[0]) {
+        int pw = text_width(font_ui(), p);
+        int px = dnd_x + 4;
+        if (px + pw > scr_w - 4) px = scr_w - 4 - pw;
+        if (px < 4) px = 4;
+        draw_text_bb(bb, stride, font_ui(), px, dnd_y + 64, p, TH_ACCENT_PRIMARY);
+    }
+    fb_add_damage(dnd_x - 6, dnd_y - 6, ICON_W + 12, ICON_H + 12);
+}
+
+static void dnd_cancel(void) {
+    if (dnd_dragging || dnd_over_files) app_files_set_drop_highlight(false);
+    dnd_dragging = false;
+    dnd_over_files = false;
+    dnd_icon = -1;
+}
+
 static void draw_desktop_icons(uint32_t *bb, int stride) {
     for (int i = 0; i < icon_count; i++) {
         icon_slot_t *s = &icons[i];
+        if (dnd_dragging && i == dnd_icon) continue;   /* the ghost shows it */
         rect_t plate = { s->x, s->y, 88, 86 };
         if (s->hot) {
             draw_round_rect(bb, stride, &plate, 12, RGB(40, 65, 110), 170);
@@ -1590,6 +1661,22 @@ void desktop_init(int w, int h) {
     wallpaper_done = false;
     icon_count = 0;
 
+    /* Desktop shortcuts: two columns on the right, five rows each. */
+    for (int i = 0; i < APP_COUNT && icon_count < DESKTOP_MAX_ICONS; i++) {
+        int col = icon_count / 5;
+        int row = icon_count % 5;
+        icons[icon_count].app = &apps[i];
+        icons[icon_count].x = scr_w - 100 - col * 100;
+        icons[icon_count].y = 44 + row * 92;
+        icons[icon_count].hot = false;
+        icon_count++;
+    }
+
+    dnd_dragging = false;
+    dnd_icon = -1;
+    dnd_over_files = false;
+    clipboard_init();
+
     auth_init();
     term_register_service();
     desktop_format_clock(clock_buf, sizeof(clock_buf), false);
@@ -1823,13 +1910,11 @@ static bool desktop_click(int x, int y) {
     }
     (void)0;
 
-    /* Desktop icon double-click or click opens the app */
-    for (int i = 0; i < icon_count; i++) {
-        rect_t r = { icons[i].x, icons[i].y, 88, 86 };
-        if (rect_contains_point(&r, x, y)) {
-            desktop_launch(icons[i].app->name);
-            return true;
-        }
+    /* Desktop icon click opens the app */
+    int ic = icon_at(x, y);
+    if (ic >= 0) {
+        desktop_launch(icons[ic].app->name);
+        return true;
     }
     return false;
 }
@@ -1841,7 +1926,7 @@ static void desktop_hover(int x, int y) {
     lnav_hot = in_left_nav(x, y, &ls) ? ls : -1;
     menu_hot = menu_index_at(x, y);
     for (int i = 0; i < icon_count; i++) {
-        rect_t r = { icons[i].x, icons[i].y, 88, 86 };
+        rect_t r = { icons[i].x, icons[i].y, ICON_W, ICON_H };
         icons[i].hot = rect_contains_point(&r, x, y);
     }
 }
@@ -1899,7 +1984,45 @@ void desktop_tick(void) {
 
     gui_event_t ev;
     while (input_poll(&ev)) {
+        if (ev.type == EV_MOUSE_UP && ev.button == 0) {
+            /* Drop on Files window happens here; highlight already set on hover.
+             * If not over Files, the ghost just disappears. */
+            if (dnd_dragging && dnd_icon >= 0 && dnd_over_files) {
+                const app_entry_t *app = icons[dnd_icon].app;
+                app_files_drop_path(app->path);
+            }
+            dnd_cancel();
+        }
+        if (ev.type == EV_MOUSE_DOWN && ev.button == 0) {
+            dnd_px = ev.x;
+            dnd_py = ev.y;
+            dnd_x = ev.x;
+            dnd_y = ev.y;
+            dnd_icon = icon_at(ev.x, ev.y);
+            dnd_dragging = false;
+            if (dnd_icon >= 0 && icons[dnd_icon].app->path)
+                clipboard_set_text(icons[dnd_icon].app->path);
+        }
         if (ev.type == EV_MOUSE_MOVE) {
+            if (dnd_icon >= 0 && icons[dnd_icon].app->path) {
+                int dx = ev.x - dnd_px;
+                int dy = ev.y - dnd_py;
+                dnd_x = ev.x;
+                dnd_y = ev.y;
+                if (!dnd_dragging && dx * dx + dy * dy >= 25)
+                    dnd_dragging = true;
+                if (dnd_dragging) {
+                    desktop_hover(ev.x, ev.y);
+                    bool over = dnd_over_files_window(ev.x, ev.y);
+                    if (over != dnd_over_files) {
+                        dnd_over_files = over;
+                        app_files_set_drop_highlight(over);
+                        fb_add_damage(0, 0, scr_w, scr_h);
+                    }
+                    fb_add_damage(dnd_x - 8, dnd_y - 8, ICON_W + 16, ICON_H + 16);
+                    continue;
+                }
+            }
             if (menu_open && menu_widgets_ready) {
                 rect_t card;
                 menu_card_rect(&card);
@@ -2106,6 +2229,7 @@ void desktop_tick(void) {
     rust_gui_render_frame();
 
     draw_desktop_icons(bb, stride);
+    if (dnd_dragging) dnd_draw(bb, stride);
     draw_top_bar(bb, stride);
     draw_left_nav(bb, stride);
     draw_dock(bb, stride);

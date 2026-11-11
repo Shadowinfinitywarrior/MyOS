@@ -1,6 +1,7 @@
 #include "apps.h"
 #include "logo.h"
 #include "theme.h"
+#include "clipboard.h"
 #include "text.h"
 #include "term.h"
 #include "util.h"
@@ -22,8 +23,23 @@
 #include "../drivers/virtio_blk.h"
 #include "../drivers/driver.h"
 #include "../kernel/power_net.h"
+#include "../drivers/keyboard.h"
 #include "desktop.h"
 #include "widgets/widget.h"
+/***** file copy state *****/
+typedef struct files_state {
+    char        path[128];
+    vfs_node_t *node;
+    int         sel;
+    int         sidebar_sel;
+    uint32_t    last_click_time;
+    int         last_click_row;
+    char        status_msg[96];
+    char        selected_filename[64];
+    bool        selected_is_deb;
+    bool        drop_highlight;   /* a drag-and-drop is hovering over us */
+} files_state_t;
+/* *****/
 
 
 /* A titled card panel inside a window */
@@ -46,11 +62,123 @@ static void path_join(char *out, int cap, const char *dir, const char *name) {
     out[n] = 0;
 }
 
-/* ---- Modern File Manager (NovaFS & Debian Package Integration) --------- */
+/* ---- file copy (drag-and-drop / clipboard paste) ------------------------- */
+
+/* Pick a destination name that does not collide with an existing entry. */
+static void files_unique_name(vfs_node_t *dir, const char *base,
+                              char *out, size_t cap) {
+    if (cap == 0) return;
+    if (!dir->finddir || !dir->finddir(dir, base)) {
+        strncpy(out, base, cap - 1);
+        out[cap - 1] = '\0';
+        return;
+    }
+    char stem[48];
+    size_t n = 0;
+    while (base[n] && n + 1 < sizeof(stem)) { stem[n] = base[n]; n++; }
+    stem[n] = '\0';
+    for (int suffix = 1; suffix < 100; suffix++) {
+        snprintf(out, cap, "%s.copy%d", stem, suffix);
+        if (out[0] && (!dir->finddir || !dir->finddir(dir, out))) return;
+    }
+    snprintf(out, cap, "%s.copy", stem);
+}
+
+/* Copy the contents of `src` into a fresh entry in `dir`. */
+static bool files_copy_into(vfs_node_t *dir, const char *name, vfs_node_t *src) {
+    if (!dir || !name || !src || !(src->flags & VFS_FILE)) return false;
+    if (src->length > 8u * 1024u * 1024u) return false;
+
+    vfs_node_t *dst = NULL;
+    if (dir->create) {
+        if (dir->create(dir, name, 0) != 0) return false;
+        if (dir->finddir) dst = dir->finddir(dir, name);
+    } else {
+        /* ramfs directories expose no create hook; use its helper directly. */
+        dst = ramfs_create_file(dir, name);
+    }
+    if (!dst) return false;
+
+    uint8_t buf[512];
+    uint32_t off = 0;
+    while (off < src->length) {
+        uint32_t chunk = src->length - off;
+        if (chunk > sizeof(buf)) chunk = sizeof(buf);
+        int got = vfs_read(src, off, chunk, buf);
+        if (got <= 0) return false;
+        if (vfs_write(dst, off, (uint32_t)got, buf) != got) return false;
+        off += (uint32_t)got;
+        if ((uint32_t)got < chunk) break;
+    }
+    return true;
+}
 
 extern int pkg_install_deb_file(const char *filepath);
 
-typedef struct {
+/* Window title prefix, so the desktop drop hook can find the window. */
+#define FILES_TITLE "Files"
+
+static wm_window_t *files_window(void) {
+    return wm_find_prefix(FILES_TITLE);
+}
+
+/* Copy the file at the VFS path `src` into the open Files directory. */
+void app_files_drop_path(const char *src) {
+    if (!src || !src[0]) return;
+
+    wm_window_t *w = files_window();
+    if (!w) {
+        app_open_files();                 /* open one so the drop always lands */
+        w = files_window();
+        if (!w) return;
+    }
+    files_state_t *st = (files_state_t *)w->user;
+    if (!st) return;
+
+    vfs_node_t *node = vfs_resolve_path(src);
+    if (!node) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Drop failed: %s not found", src);
+        wm_invalidate(w);
+        return;
+    }
+    if (node->flags & VFS_DIRECTORY) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Drop: %s is a folder", src);
+        wm_invalidate(w);
+        return;
+    }
+
+    const char *base = strrchr(src, '/');
+    base = base ? base + 1 : src;
+    char dstname[64];
+    files_unique_name(st->node, base, dstname, sizeof(dstname));
+
+    if (files_copy_into(st->node, dstname, node)) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Copied %s to %s", dstname, st->path);
+        st->sel = 0;
+        st->drop_highlight = false;
+        wm_invalidate(w);
+    } else {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Copy failed: %s", dstname);
+        wm_invalidate(w);
+    }
+}
+
+void app_files_set_drop_highlight(bool on) {
+    wm_window_t *w = files_window();
+    if (!w) return;
+    files_state_t *st = (files_state_t *)w->user;
+    if (!st || st->drop_highlight == on) return;
+    st->drop_highlight = on;
+    wm_invalidate(w);
+}
+
+
+/* ---- Modern File Manager (NovaFS & Debian Package Integration) --------- */
+
+/* Window title prefix, so the desktop drop hook can find the window. */
+#define FILES_TITLE "Files"
+
+typedef struct file_place {
     const char *name;
     const char *path;
     const char *badge;
@@ -67,24 +195,18 @@ static const file_place_t file_places[] = {
 };
 #define FILE_PLACES_COUNT 6
 
-typedef struct files_state {
-    char        path[128];
-    vfs_node_t *node;
-    int         sel;
-    int         sidebar_sel;
-    uint32_t    last_click_time;
-    int         last_click_row;
-    char        status_msg[96];
-    char        selected_filename[64];
-    bool        selected_is_deb;
-} files_state_t;
-
 static void files_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     files_state_t *st = (files_state_t *)w->user;
     if (!st) return;
 
     /* Base Window Background */
     surface_fill_rect(s, c, RGB(0x13, 0x16, 0x20));
+
+    /* Drop highlight while a drag-and-drop hovers over this window. */
+    if (st->drop_highlight) {
+        rect_t hl = { c->x + 2, c->y + 2, c->w - 4, c->h - 4 };
+        surface_rounded_outline(s, &hl, 6, TH_ACCENT_PRIMARY, 2);
+    }
 
     /* 1. Header & Navigation Toolbar (y: 0 to 36) */
     rect_t hdr = { c->x, c->y, c->w, 36 };
@@ -366,6 +488,36 @@ static bool files_event(wm_window_t *w, const gui_event_t *e) {
                     return true;
                 }
             }
+        }
+    }
+
+    /* Keyboard clipboard support: Ctrl+C copies the selected file's path and
+     * Ctrl+V pastes it into the open directory (the keyboard fallback for a
+     * drop, since a copy of a file needs no mouse). */
+    if (e->type == EV_KEY_DOWN && (e->modifiers & KMOD_CTRL)) {
+        if (e->keycode == KEY_C) {
+            if (st->selected_filename[0] == '\0') {
+                snprintf(st->status_msg, sizeof(st->status_msg), "Nothing selected");
+                wm_invalidate(w);
+                return true;
+            }
+            char full[160];
+            path_join(full, sizeof(full), st->path, st->selected_filename);
+            clipboard_set_text(full);
+            snprintf(st->status_msg, sizeof(st->status_msg), "Copied path: %s", full);
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->keycode == KEY_V) {
+            const char *clip = clipboard_get_text();
+            if (clip && clip[0] && vfs_resolve_path(clip) &&
+                !(vfs_resolve_path(clip)->flags & VFS_DIRECTORY)) {
+                app_files_drop_path(clip);
+                return true;
+            }
+            snprintf(st->status_msg, sizeof(st->status_msg), "No file in clipboard");
+            wm_invalidate(w);
+            return true;
         }
     }
 
