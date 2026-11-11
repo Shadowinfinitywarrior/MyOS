@@ -72,6 +72,22 @@
   ("1024x768"); corrected in the Phase 4 About rewrite (live fb_get_info()).
 
 ## Phase 3 — DESKTOP ENVIRONMENT: IN PROGRESS (2026-11-11)
+- 3.1b DONE: dropdown menu system (gui/widgets/menu.c + widget.h): menu bar
+  with tabs; transient menu stack (submenus); items with labels, shortcut text,
+  checkmarks (vector check), separators, disabled state, submenu arrows
+  (vector triangle); screen clamping + flip; F10 opens, arrows navigate, Enter
+  activates, Esc closes topmost, Left/Right switch tabs while open; outside
+  click dismisses; topmost z-order (painted on the back buffer after windows,
+  so it is never clipped by its parent window). First user: About window
+  (File/View/Help menus; Show Grid checkmark toggles a grid; Exit Session
+  closes the window; Shortcuts opens the View menu as a submenu).
+  Evidence: docs/screens/after/p3e_file.png (File open, Ctrl+W shortcut,
+  separator), p3e_submenu.png (Help open, submenu arrow), p3e_closed.png
+  (Exit Session executed). Keyboard-tested end to end.
+- TEST-HARNESS LIMITATION (not a guest bug): QEMU monitor `mouse_button`
+  never reaches the guest PS/2 input stack in this environment, so mouse
+  clicks cannot be injected; menu bar clicks/hover-switch are code-complete
+  but only keyboard-verified. Mouse *moves* do work (cursor evidence in 2.2).
 - 3.1a DONE: gui/widgets/ toolkit (wg_widget_t base + containers, label,
   button, single-line UTF-8 text field, list row with icon delegate; Tab focus,
   hover, per-widget event routing; theme tokens for paint). Start menu rebuilt

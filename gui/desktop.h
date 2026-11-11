@@ -21,6 +21,8 @@ typedef struct app_entry {
 
 void desktop_init(int w, int h);
 void desktop_set_screen(int w, int h);
+void desktop_set_menu_bar(void *win, void *bar);
+#define WM_MENUBAR_H 24
 void desktop_shutdown(void);
 
 /* One iteration: pump input, let the shell react, composite, flush. */

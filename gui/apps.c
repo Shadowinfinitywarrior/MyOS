@@ -23,6 +23,7 @@
 #include "../drivers/driver.h"
 #include "../kernel/power_net.h"
 #include "desktop.h"
+#include "widgets/widget.h"
 
 
 /* A titled card panel inside a window */
@@ -389,24 +390,96 @@ void app_open_files(void) {
 
 /* ---- About --------------------------------------------------------------- */
 
+/* ---- About: menu bar demo ---------------------------------------------- */
+
+static wm_window_t    *about_win;
+static wg_menubar_t    about_bar;
+static wg_menu_t       about_file_menu;
+static wg_menu_t       about_view_menu;
+static wg_menu_t       about_help_menu;
+static bool            about_grid_on;
+
+static void about_close_action(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    if (about_win) wm_destroy(about_win);
+    about_win = NULL;
+    desktop_set_menu_bar(NULL, NULL);
+}
+
+static void about_grid_action(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    about_grid_on = !about_grid_on;
+    for (int i = 0; i < about_view_menu.item_count; i++)
+        if (strcmp(about_view_menu.items[i].label, "Show Grid") == 0)
+            about_view_menu.items[i].checkmark = about_grid_on;
+    if (about_win) wm_invalidate(about_win);
+}
+
+static void about_about_action(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    desktop_show_notification("MyOS", "MyOS Modern Edition - flat theme build", TH_ACCENT_PRIMARY);
+}
+
+static void about_build_menus(void) {
+    wg_menubar_init(&about_bar, rect_make(0, 0, 1, WM_MENUBAR_H));
+
+    wg_menu_t *m = &about_file_menu;
+    m->title = "File"; m->item_count = 0;
+    m->items[m->item_count++] = (wg_menu_item_t){ "Close", "Ctrl+W", false, false, true, NULL, about_close_action, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){ "", NULL, true, false, true, NULL, NULL, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Exit Session", NULL, false, false, true, NULL, about_close_action, NULL };
+    wg_menubar_add(&about_bar, "File", m);
+
+    m = &about_view_menu;
+    m->title = "View"; m->item_count = 0;
+    m->items[m->item_count++] = (wg_menu_item_t){ "Show Grid", NULL, false, false, true, NULL, about_grid_action, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){ "", NULL, true, false, true, NULL, NULL, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Zoom In", "Ctrl+=", false, false, true, NULL, NULL, NULL };
+    wg_menubar_add(&about_bar, "View", m);
+
+    m = &about_help_menu;
+    m->title = "Help"; m->item_count = 0;
+    m->items[m->item_count++] = (wg_menu_item_t){ "About MyOS", "F1", false, false, true, NULL, about_about_action, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Shortcuts", NULL, false, false, true, &about_view_menu, NULL, NULL };
+    wg_menubar_add(&about_bar, "Help", m);
+
+    about_grid_on = false;
+    about_view_menu.items[0].checkmark = false;
+}
+
 static void about_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     (void)w;
     surface_fill_rect(s, c, TH_SURFACE);
 
+    /* client area content starts below the menu bar */
+    rect_t cbar = { c->x, c->y, c->w, WM_MENUBAR_H };
+    rect_t body = *c;
+    body.y = c->y + WM_MENUBAR_H;
+    body.h = c->h - WM_MENUBAR_H;
+    rect_t cb = body;
+    surface_fill_rect(s, &cbar, TH_SURFACE_ALT);
+    surface_fill_rect(s, &(rect_t){ c->x, c->y + WM_MENUBAR_H - 1, c->w, 1 }, TH_BORDER);
+    if (about_grid_on) {
+        for (int gx = cb.x + 16; gx < cb.x + cb.w; gx += 16)
+            surface_fill_rect(s, &(rect_t){ gx, cb.y, 1, cb.h }, TH_SURFACE_ALT);
+        for (int gy = cb.y + 16; gy < cb.y + cb.h; gy += 16)
+            surface_fill_rect(s, &(rect_t){ cb.x, gy, cb.w, 1 }, TH_SURFACE_ALT);
+    }
+
     /* Header band with product name and glowing badge */
-    rect_t band = { c->x, c->y, c->w, 92 };
+    rect_t band = { body.x, body.y, body.w, 92 };
     surface_gradient_v(s, &band, RGB(0x1E, 0x2A, 0x44), RGB(0x10, 0x16, 0x22));
     rect_t band_line = { c->x, c->y + 91, c->w, 1 };
     surface_fill_rect(s, &band_line, RGB(0x2E, 0x38, 0x4A));
 
     /* Planetary Orbital Ribbon 'M' Logo */
-    logo_draw_surface(s, c->x + 44, c->y + 46, 56);
+    logo_draw_surface(s, body.x + 44, body.y + 46, 56);
 
-    text_draw(s, font_bold(), c->x + 82, c->y + 20, "MyOS Modern Edition", RGB(0xFF, 0xFF, 0xFF));
-    text_draw(s, font_ui(), c->x + 82, c->y + 42, "FREEDOM • PRIVACY • PERFORMANCE", RGB(0x00, 0xD2, 0xFF));
-    text_draw(s, font_ui(), c->x + 82, c->y + 62, "A Cleaner, Smarter, Faster Operating System", RGB(0x8A, 0x9B, 0xB5));
+    text_draw(s, font_bold(), body.x + 82, body.y + 20, "MyOS Modern Edition", RGB(0xFF, 0xFF, 0xFF));
+    text_draw(s, font_ui(), body.x + 82, body.y + 42, "FREEDOM • PRIVACY • PERFORMANCE", RGB(0x00, 0xD2, 0xFF));
+    text_draw(s, font_ui(), body.x + 82, body.y + 62, "A Cleaner, Smarter, Faster Operating System", RGB(0x8A, 0x9B, 0xB5));
 
-    int y = c->y + 104;
+    int y = body.y + 104;
     rect_t p1 = { c->x + 16, y, c->w - 32, 134 };
     panel(s, &p1, "System Architecture");
     y = p1.y + 36;
@@ -426,9 +499,12 @@ static void about_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
 }
 
 void app_open_about(void) {
-    wm_window_t *w = wm_create("About MyOS", 602, 45, 416, 480);
+    wm_window_t *w = wm_create("About MyOS", 560, 36, 440, 500);
     if (!w) return;
     w->paint = about_paint;
+    about_win = w;
+    about_build_menus();
+    desktop_set_menu_bar(w, &about_bar);
 }
 
 /* ---- Help ---------------------------------------------------------------- */

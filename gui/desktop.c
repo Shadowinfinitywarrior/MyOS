@@ -1303,6 +1303,34 @@ static void draw_desktop_icons(uint32_t *bb, int stride) {
     }
 }
 
+/* ---- active window menu bar --------------------------------------------- */
+
+static wm_window_t *g_menu_bar_win;
+static wg_menubar_t *g_menu_bar;
+
+void desktop_set_menu_bar(void *win, void *bar) {
+    g_menu_bar_win = (wm_window_t *)win;
+    g_menu_bar = (wg_menubar_t *)bar;
+    if (bar) wg_menubar_activate((wg_menubar_t *)bar);
+}
+
+static void draw_menu_bar(uint32_t *bb, int stride) {
+    (void)stride;
+    if (!g_menu_bar_win || !g_menu_bar) return;
+    wm_window_t *w = g_menu_bar_win;
+    if (!w->visible || (w->flags & WF_MINIMIZED)) return;
+    /* menu bar sits at the top of the client area, screen coordinates */
+    rect_t r = { w->client.x, w->client.y, w->client.w, WM_MENUBAR_H };
+    if (r.w <= 0 || r.h <= 0) return;
+    surface_t fake;  /* widgets paint via surface_t; build a thin one */
+    fake.pixels = bb;
+    fake.w = scr_w;
+    fake.h = scr_h;
+    fake.pitch = fb_get_stride() * 4;
+    g_menu_bar->w.r = r;
+    wg_menubar_paint(g_menu_bar, &fake);
+}
+
 /* ---- init & lifecycle ---------------------------------------------------- */
 
 void desktop_set_screen(int w, int h) {
@@ -1579,6 +1607,11 @@ void desktop_tick(void) {
             wm_handle_event(&ev);
             continue;
         }
+        if (ev.type == EV_KEY_DOWN || ev.type == EV_MOUSE_MOVE ||
+            ev.type == EV_MOUSE_DOWN) {
+            if (g_menu_bar && g_menu_bar_win && g_menu_bar_win->visible &&
+                wg_menubar_event(g_menu_bar, &ev)) continue;
+        }
         if (ev.type == EV_MOUSE_DOWN) {
             if (menu_open && menu_widgets_ready) {
                 rect_t card;
@@ -1759,6 +1792,7 @@ void desktop_tick(void) {
         fb_add_damage(card.x - 4, card.y - 4, card.w + 8, card.h + 8);
     }
 
+    draw_menu_bar(bb, stride);
     cursor_draw();
 
     static int frame_no = 0;

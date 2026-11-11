@@ -90,4 +90,67 @@ void wg_row_init(wg_row_t *row, rect_t r, const char *title, const char *desc,
                  int tag, wg_icon_fn icon, void *icon_user,
                  wg_action_fn on_click, void *user);
 
+/* ---- Menu bar + dropdowns ----------------------------------------------
+ *
+ * A menu is a transient popup clamped to the screen, owned by a small static
+ * stack: opening a submenu pushes, Esc/outside-click pops. Items may carry a
+ * shortcut string, a checkmark, or a nested submenu. Menu bars anchor the
+ * top-level menus; applications create them in their chrome. */
+
+#define WG_MENU_MAX_ITEMS 12
+#define WG_MENU_MAX_DEPTH 4
+
+typedef struct wg_menu wg_menu_t;
+
+typedef struct {
+    const char *label;
+    const char *shortcut;      /* right-aligned hint text, may be NULL  */
+    bool        separator;     /* renders a 1px rule instead of a row   */
+    bool        checkmark;     /* renders a leading check mark          */
+    bool        enabled;
+    wg_menu_t  *submenu;       /* NULL unless this item opens a submenu */
+    wg_action_fn on_click;
+    void       *user;
+} wg_menu_item_t;
+
+struct wg_menu {
+    const char       *title;
+    wg_menu_item_t    items[WG_MENU_MAX_ITEMS];
+    int               item_count;
+    bool              open;
+    int               hot;         /* hover/selection index, -1 none    */
+    int               x, y;        /* popup origin (screen coords)      */
+    wg_menu_t        *parent;
+};
+
+/* Menu-bar tab: one title in a window's menu bar. */
+typedef struct {
+    const char *title;
+    wg_menu_t  *menu;
+} wg_menubar_item_t;
+
+typedef struct {
+    wg_widget_t w;
+    wg_menubar_item_t tabs[8];
+    int tab_count;
+    int active_tab;             /* -1 when the bar is idle             */
+} wg_menubar_t;
+
+void wg_menubar_init(wg_menubar_t *bar, rect_t r);
+void wg_menubar_activate(wg_menubar_t *bar);
+bool wg_menubar_add(wg_menubar_t *bar, const char *title, wg_menu_t *menu);
+
+/* Menu lifecycle. `x,y` is the popup origin (usually below the tab). */
+void wg_menu_open(wg_menu_t *m, int x, int y);
+void wg_menu_close(wg_menu_t *m);
+void wg_menu_close_all(void);
+bool wg_menu_any_open(void);
+
+/* Route one event to the open menu stack + the menu bar. Returns true when
+ * consumed. Menus paint and work in screen coordinates. */
+bool wg_menubar_event(wg_menubar_t *bar, const gui_event_t *e);
+
+/* Paint the bar and any open menu stack onto a back buffer (screen space). */
+void wg_menubar_paint(wg_menubar_t *bar, surface_t *s);
+
 #endif
