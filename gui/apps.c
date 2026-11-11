@@ -4540,3 +4540,333 @@ void app_open_diskusage(void) {
     w->event = du_event;
 }
 
+/* ---- Package Manager ----------------------------------------------------- */
+
+/* The package database in kernel/pkg.c is a fixed repository table that the
+ * app can enumerate: pkg_count()/pkg_get() hand back every entry with its
+ * status, so the installed set is simply the PKG_STATUS_INSTALLED rows.
+ * Installs reuse the paths the Files app already drives: pkg_install_deb_file
+ * for a .deb on the VFS and pkg_install for a bare repository name.
+ *
+ * The window is a singleton (wm_find guard) and its state is static: the
+ * title-bar X and Alt+F4 call wm_destroy() directly, which runs no on_close
+ * hook, so a per-open allocation could not be released on those paths. The
+ * About app keeps static state for the same reason. */
+#include "../kernel/pkg.h"
+
+#define PKG_UI_MAX  PKG_MAX_COUNT   /* repository table size */
+#define PKG_ROW_H   40
+
+typedef struct {
+    wg_widget_t    root;
+    wg_textfield_t field;
+    wg_button_t    btn_install;
+    wg_row_t       rows[PKG_UI_MAX];
+    wg_button_t    btn_remove[PKG_UI_MAX];
+
+    const char *names[PKG_UI_MAX];      /* point into the pkg table */
+    const char *versions[PKG_UI_MAX];
+    const char *descs[PKG_UI_MAX];
+    int   count;
+    int   shown;        /* rows that fit in the current window */
+    int   sel;
+    char  status[128];
+} pkg_state_t;
+
+static pkg_state_t pkg_st;
+
+static void pkg_refresh(pkg_state_t *st) {
+    st->count = 0;
+    int total = pkg_count();
+    for (int i = 0; i < total && st->count < PKG_UI_MAX; i++) {
+        deb_package_t *p = pkg_get(i);
+        if (!p || p->status != PKG_STATUS_INSTALLED) continue;
+        int slot = st->count++;
+        st->names[slot]    = p->name;
+        st->versions[slot] = p->version;
+        st->descs[slot]    = p->description;
+        st->rows[slot].title = st->names[slot];
+        st->rows[slot].desc  = st->versions[slot];
+    }
+    for (int i = st->count; i < PKG_UI_MAX; i++) {
+        st->rows[i].title = "";
+        st->rows[i].desc = "";
+    }
+    if (st->sel >= st->count) st->sel = st->count - 1;
+}
+
+/* "/var/cache/apt/archives/htop_3.2.2-1_amd64.deb" -> "htop": basename with
+ * the version and ".deb" suffix stripped, matching how pkg_install_deb_file
+ * derives the package name from the same file name. */
+static void pkg_deb_name(const char *path, char *out, int cap) {
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    int n = 0;
+    while (base[n] && n < cap - 1 && base[n] != '_') {
+        out[n] = base[n];
+        n++;
+    }
+    out[n] = '\0';
+    char *dot = strstr(out, ".deb");
+    if (dot) *dot = '\0';
+}
+
+static void pkg_path_changed(wg_widget_t *w, void *user) {
+    (void)w;
+    (void)user;
+}
+
+static void pkg_row_click(wg_widget_t *w, void *user) {
+    wg_row_t *row = (wg_row_t *)w;
+    pkg_state_t *st = (pkg_state_t *)user;
+    st->sel = row->tag;
+    if (st->sel >= 0 && st->sel < st->count) {
+        snprintf(st->status, sizeof(st->status), "%s %s - %s",
+                 st->names[st->sel], st->versions[st->sel],
+                 st->descs[st->sel] ? st->descs[st->sel] : "");
+    }
+}
+
+static void pkg_install_click(wg_widget_t *w, void *user) {
+    (void)w;
+    pkg_state_t *st = (pkg_state_t *)user;
+    const char *p = wg_textfield_text(&st->field);
+    if (!p || !p[0]) {
+        ui_strcpy(st->status, sizeof(st->status),
+                  "Enter a .deb path or a package name");
+        sound_play_click();
+        return;
+    }
+
+    char name[WG_TEXT_MAX];
+    if (p[0] == '/') {
+        pkg_deb_name(p, name, sizeof(name));
+        if (!name[0]) {
+            ui_strcpy(st->status, sizeof(st->status), "Not a .deb path");
+            sound_play_click();
+            return;
+        }
+        deb_package_t *pkg = pkg_find(name);
+        if (pkg && pkg->status == PKG_STATUS_INSTALLED) {
+            snprintf(st->status, sizeof(st->status),
+                     "%s %s is already installed", pkg->name, pkg->version);
+            sound_play_click();
+            return;
+        }
+        if (pkg_install_deb_file(p) == 0) {
+            deb_package_t *now = pkg_find(name);
+            snprintf(st->status, sizeof(st->status), "Installed %s %s",
+                     now ? now->name : name, now ? now->version : "");
+        } else {
+            snprintf(st->status, sizeof(st->status), "Install failed: %s", p);
+        }
+    } else {
+        ui_strcpy(name, sizeof(name), p);
+        deb_package_t *pkg = pkg_find(name);
+        if (!pkg) {
+            snprintf(st->status, sizeof(st->status), "No package named %s", name);
+            sound_play_click();
+            return;
+        }
+        if (pkg->status == PKG_STATUS_INSTALLED) {
+            snprintf(st->status, sizeof(st->status),
+                     "%s %s is already installed", pkg->name, pkg->version);
+            sound_play_click();
+            return;
+        }
+        if (pkg_install(pkg->name) == 0) {
+            snprintf(st->status, sizeof(st->status), "Installed %s %s",
+                     pkg->name, pkg->version);
+        } else {
+            snprintf(st->status, sizeof(st->status),
+                     "Install failed: %s", pkg->name);
+        }
+    }
+
+    pkg_refresh(st);
+    sound_play_chime();
+}
+
+/* One Remove button per row: the clicked widget identifies its row, since
+ * wg_button_t carries no tag of its own. */
+static void pkg_remove_click(wg_widget_t *w, void *user) {
+    pkg_state_t *st = (pkg_state_t *)user;
+    int idx = -1;
+    for (int i = 0; i < PKG_UI_MAX; i++) {
+        if (&st->btn_remove[i].w == w) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0 || idx >= st->count) return;
+
+    char name[PKG_NAME_MAX];
+    ui_strcpy(name, sizeof(name), st->names[idx]);
+    if (pkg_remove(name) == 0) {
+        snprintf(st->status, sizeof(st->status), "Removed %s", name);
+    } else {
+        snprintf(st->status, sizeof(st->status), "Cannot remove %s", name);
+    }
+    pkg_refresh(st);
+    sound_play_click();
+}
+
+static rect_t pkg_card_rect(const rect_t *c) {
+    rect_t r = { c->x + 12, c->y + 46, c->w - 24, c->h - 46 - 30 };
+    return r;
+}
+
+static void pkg_layout(pkg_state_t *st, const rect_t *c) {
+    int ox = c->x, oy = c->y;
+    st->root.r = rect_make(ox, oy, c->w, c->h);
+    st->field.w.r = rect_make(ox + 60, oy + 8, c->w - 60 - 90, 26);
+    st->btn_install.w.r = rect_make(ox + c->w - 12 - 76, oy + 8, 76, 26);
+
+    rect_t card = pkg_card_rect(c);
+    int row_w = card.w - 20 - 70;
+    if (row_w < 40) row_w = 40;
+    int fit = (card.h - 30 - 8) / PKG_ROW_H;
+    if (fit < 0) fit = 0;
+    if (fit > PKG_UI_MAX) fit = PKG_UI_MAX;
+    st->shown = (st->count < fit) ? st->count : fit;
+
+    int ly = card.y + 30;
+    for (int i = 0; i < PKG_UI_MAX; i++) {
+        bool vis = (i < st->shown);
+        st->rows[i].w.visible = vis;
+        st->btn_remove[i].w.visible = vis;
+        st->rows[i].w.r = rect_make(card.x + 10, ly, row_w, 38);
+        st->btn_remove[i].w.r = rect_make(card.x + card.w - 10 - 62, ly + 7, 62, 24);
+        ly += PKG_ROW_H;
+    }
+}
+
+static void pkg_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
+    pkg_state_t *st = (pkg_state_t *)w->user;
+    surface_fill_rect(s, c, TH_BG_LOW);
+    pkg_layout(st, c);
+
+    text_draw(s, font_ui(), c->x + 12, c->y + 14, "Install", TH_TEXT_SECONDARY);
+
+    rect_t card = pkg_card_rect(c);
+    surface_rounded_fill(s, &card, RADIUS_CARD, TH_SURFACE);
+    surface_rounded_outline(s, &card, RADIUS_CARD, TH_BORDER, 1);
+    text_draw(s, font_bold(), card.x + 12, card.y + 10, "INSTALLED PACKAGES", TH_TEXT_MUTED);
+
+    char count[32];
+    snprintf(count, sizeof(count), "%d package(s)", st->count);
+    text_draw(s, font_ui(), card.x + card.w - 12 - text_width(font_ui(), count),
+              card.y + 10, count, TH_TEXT_SECONDARY);
+
+    if (st->count == 0) {
+        text_draw(s, font_ui(), card.x + 12, card.y + 40,
+                  "(no packages installed)", TH_TEXT_MUTED);
+        text_draw(s, font_ui(), card.x + 12, card.y + 60,
+                  "Type a .deb path or a package name above,", TH_TEXT_MUTED);
+        text_draw(s, font_ui(), card.x + 12, card.y + 78,
+                  "then press Install.", TH_TEXT_MUTED);
+    }
+
+    wg_paint(&st->root, s);
+
+    if (st->sel >= 0 && st->sel < st->shown) {
+        rect_t sel = st->rows[st->sel].w.r;
+        surface_rounded_outline(s, &sel, RADIUS_CARD, TH_ACCENT_PRIMARY, 1);
+    }
+
+    int bottom = card.y + 30 + st->shown * PKG_ROW_H;
+    if (st->count > st->shown) {
+        char more[56];
+        snprintf(more, sizeof(more), "... and %d more (enlarge the window)",
+                 st->count - st->shown);
+        text_draw(s, font_ui(), card.x + 12, bottom + 4, more, TH_TEXT_MUTED);
+    }
+
+    rect_t bar = { c->x, c->y + c->h - 28, c->w, 28 };
+    surface_fill_rect(s, &bar, TH_SURFACE);
+    rect_t rule = { c->x, c->y + c->h - 28, c->w, 1 };
+    surface_fill_rect(s, &rule, TH_BORDER);
+    text_draw(s, font_ui(), bar.x + 12, bar.y + 8, st->status, TH_ACCENT_PRIMARY);
+}
+
+static bool pkg_event(wm_window_t *w, const gui_event_t *e) {
+    pkg_state_t *st = (pkg_state_t *)w->user;
+    if (!st) return false;
+    rect_t c;
+    wm_client_screen_rect(w, &c);
+
+    /* Widget rects live in window-surface space. */
+    gui_event_t sev = *e;
+    sev.x = e->x - c.x + WM_BORDER_W;
+    sev.y = e->y - c.y + WM_BORDER_W + WM_TITLEBAR_H;
+    if (wg_event(&st->root, &sev)) {
+        wm_invalidate(w);
+        return true;
+    }
+
+    /* Enter in the path field installs, the same way the Install button does. */
+    if (e->type == EV_KEY_DOWN && st->field.w.focused &&
+        (e->ascii == '\r' || e->keycode == GUIKEY_ENTER)) {
+        pkg_install_click(NULL, st);
+        wm_invalidate(w);
+        return true;
+    }
+
+    if (e->type == EV_MOUSE_DOWN) {
+        /* A click on bare background drops the path field's keyboard focus. */
+        st->field.w.focused = false;
+        wm_invalidate(w);
+        return true;
+    }
+
+    if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
+        if (st->field.w.focused) {
+            st->field.w.focused = false;
+            wm_invalidate(w);
+            return true;
+        }
+        wm_destroy(w);
+        return true;
+    }
+    return false;
+}
+
+void app_open_packagemanager(void) {
+    wm_window_t *existing = wm_find("Packages");
+    if (existing) {
+        wm_focus(existing);
+        return;
+    }
+    wm_window_t *w = wm_create("Packages", 240, 120, 520, 440);
+    if (!w) return;
+
+    pkg_state_t *st = &pkg_st;
+    memset(st, 0, sizeof(*st));
+    st->sel = -1;
+    ui_strcpy(st->status, sizeof(st->status),
+              "Ready - select a package, or install from a path");
+
+    wg_init(&st->root, rect_make(0, 0, 1, 1));
+    wg_textfield_init(&st->field, rect_make(0, 0, 1, 1),
+                      "/var/cache/apt/archives/htop_3.2.2-1_amd64.deb",
+                      pkg_path_changed, st);
+    wg_button_init(&st->btn_install, rect_make(0, 0, 76, 26), "Install",
+                   pkg_install_click, st);
+    wg_add(&st->root, &st->field.w);
+    wg_add(&st->root, &st->btn_install.w);
+
+    for (int i = 0; i < PKG_UI_MAX; i++) {
+        wg_row_init(&st->rows[i], rect_make(0, 0, 1, 1), "", "", i, NULL, NULL,
+                    pkg_row_click, st);
+        wg_add(&st->root, &st->rows[i].w);
+        wg_button_init(&st->btn_remove[i], rect_make(0, 0, 62, 24), "Remove",
+                       pkg_remove_click, st);
+        wg_add(&st->root, &st->btn_remove[i].w);
+    }
+
+    pkg_refresh(st);
+    w->user = st;
+    w->paint = pkg_paint;
+    w->event = pkg_event;
+}
+
