@@ -1029,79 +1029,706 @@ void app_open_calculator(void) {
 
 /* ---- Text Editor / Notepad ----------------------------------------------- */
 
+#define ED_UNDO_MAX  64
+#define ED_TEXT_MAX  4096
+#define ED_LINE_H    18
+#define ED_GUTTER_W  36
+
 typedef struct {
-    char text[4096];
-    int  len;
-    int  cursor;
-    char path[64];
-    bool dirty;
-    char status[64];
-    int  hover_action; /* 0: none, 1: new, 2: save, 3: clear */
+    char   text[ED_TEXT_MAX];
+    int    len;
+    int    cursor;
+    char   path[64];
+    bool   dirty;
+    char   status[96];
+    int    hover_action;   /* 0 none, 1 new, 2 open, 3 save, 4 save as, 5 clear, 6 undo, 7 redo */
+    bool   sel_active;     /* shift+arrows selection is live                     */
+    int    sel_anchor;     /* selection start (caret may be either end)          */
+    wg_textfield_t path_field;
+    wm_window_t   *win;
+    /* Undo / redo rings: lazily allocated text snapshots. */
+    char  *undo_text[ED_UNDO_MAX];
+    int    undo_len[ED_UNDO_MAX];
+    int    undo_cursor[ED_UNDO_MAX];
+    int    undo_head, undo_count;
+    char  *redo_text[ED_UNDO_MAX];
+    int    redo_len[ED_UNDO_MAX];
+    int    redo_cursor[ED_UNDO_MAX];
+    int    redo_head, redo_count;
 } editor_state_t;
 
-static void editor_save(editor_state_t *st) {
-    vfs_node_t *root = vfs_resolve_path("/");
-    if (root) {
-        vfs_node_t *f = ramfs_create_file(root, "notes.txt");
-        if (f) {
-            ramfs_write(f, 0, (uint32_t)st->len, (const uint8_t *)st->text);
-            st->dirty = false;
-            ui_strcpy(st->status, sizeof(st->status), "Successfully saved to /notes.txt");
-            sound_play_chime();
-            return;
-        }
+/* Menu bar owned by the desktop (same static pattern as About). */
+static wm_window_t *editor_win;
+static wg_menubar_t editor_bar;
+static wg_menu_t    editor_file_menu;
+static wg_menu_t    editor_edit_menu;
+
+/* Window chrome layout, client-relative (origin 0,0 = client top-left). */
+typedef struct {
+    rect_t r_new, r_open, r_save, r_saveas, r_clear, r_undo, r_redo;
+    rect_t r_path, r_gutter, r_body, r_status;
+} editor_layout_t;
+
+static void editor_layout(editor_layout_t *L, int w, int h) {
+    int y0 = WM_MENUBAR_H;
+    int by = y0 + 6;
+    int bh = h - y0 - 100;
+    if (bh < 16) bh = 16;
+
+    L->r_new    = rect_make(12, by, 52, 28);
+    L->r_open   = rect_make(72, by, 52, 28);
+    L->r_save   = rect_make(132, by, 52, 28);
+    L->r_saveas = rect_make(192, by, 68, 28);
+    L->r_clear  = rect_make(268, by, 52, 28);
+    L->r_undo   = rect_make(w - 124, by, 52, 28);
+    L->r_redo   = rect_make(w - 64, by, 52, 28);
+    if (L->r_undo.x < L->r_clear.x + L->r_clear.w + 8)
+        L->r_undo.x = L->r_clear.x + L->r_clear.w + 8;
+    L->r_redo.x = L->r_undo.x + 60;
+    L->r_path   = rect_make(56, y0 + 42, w - 68, 26);
+    L->r_gutter = rect_make(0, y0 + 76, ED_GUTTER_W, bh);
+    L->r_body   = rect_make(ED_GUTTER_W, y0 + 76, w - ED_GUTTER_W, bh);
+    L->r_status = rect_make(0, h - 24, w, 24);
+}
+
+static rect_t editor_at(rect_t r, int dx, int dy) {
+    r.x += dx;
+    r.y += dy;
+    return r;
+}
+
+static int editor_button_at(const editor_layout_t *L, int x, int y) {
+    if (rect_contains_point(&L->r_new, x, y)) return 1;
+    if (rect_contains_point(&L->r_open, x, y)) return 2;
+    if (rect_contains_point(&L->r_save, x, y)) return 3;
+    if (rect_contains_point(&L->r_saveas, x, y)) return 4;
+    if (rect_contains_point(&L->r_clear, x, y)) return 5;
+    if (rect_contains_point(&L->r_undo, x, y)) return 6;
+    if (rect_contains_point(&L->r_redo, x, y)) return 7;
+    return 0;
+}
+
+/* ---- undo / redo ring buffers -------------------------------------------- */
+
+static void editor_snap_push(char *texts[ED_UNDO_MAX], int *lens, int *cursors,
+                             int *head, int *count,
+                             const char *buf, int len, int cursor) {
+    char *copy = (char *)kmalloc((size_t)len + 1);
+    if (!copy) return;
+    int idx = *head;
+    if (*count == ED_UNDO_MAX) {
+        if (texts[idx]) kfree(texts[idx]);
+    } else {
+        (*count)++;
     }
-    ui_strcpy(st->status, sizeof(st->status), "Saved to memory buffer");
-    st->dirty = false;
+    memcpy(copy, buf, (size_t)len);
+    copy[len] = '\0';
+    texts[idx] = copy;
+    lens[idx] = len;
+    cursors[idx] = cursor;
+    *head = (idx + 1) % ED_UNDO_MAX;
+}
+
+static bool editor_snap_pop(char *texts[ED_UNDO_MAX], int *lens, int *cursors,
+                            int *head, int *count, editor_state_t *st) {
+    if (*count <= 0) return false;
+    int idx = (*head - 1 + ED_UNDO_MAX) % ED_UNDO_MAX;
+    char *buf = texts[idx];
+    if (!buf) {
+        *head = idx;
+        (*count)--;
+        return false;
+    }
+    int len = lens[idx];
+    if (len > (int)sizeof(st->text) - 1) len = (int)sizeof(st->text) - 1;
+    memcpy(st->text, buf, (size_t)len);
+    st->text[len] = '\0';
+    st->len = len;
+    st->cursor = cursors[idx];
+    if (st->cursor > st->len) st->cursor = st->len;
+    if (st->cursor < 0) st->cursor = 0;
+    kfree(buf);
+    texts[idx] = NULL;
+    *head = idx;
+    (*count)--;
+    return true;
+}
+
+static void editor_snap_discard_all(char *texts[ED_UNDO_MAX], int *count, int *head) {
+    for (int i = 0; i < ED_UNDO_MAX; i++)
+        if (texts[i]) { kfree(texts[i]); texts[i] = NULL; }
+    *count = 0;
+    *head = 0;
+}
+
+/* Snapshot before an edit boundary and drop the redo future. */
+static void editor_snapshot(editor_state_t *st) {
+    editor_snap_push(st->undo_text, st->undo_len, st->undo_cursor,
+                     &st->undo_head, &st->undo_count, st->text, st->len, st->cursor);
+    editor_snap_discard_all(st->redo_text, &st->redo_count, &st->redo_head);
+}
+
+static void editor_undo(editor_state_t *st) {
+    if (st->undo_count <= 0) {
+        ui_strcpy(st->status, sizeof(st->status), "Nothing to undo");
+        sound_play_click();
+        return;
+    }
+    editor_snap_push(st->redo_text, st->redo_len, st->redo_cursor,
+                     &st->redo_head, &st->redo_count, st->text, st->len, st->cursor);
+    if (!editor_snap_pop(st->undo_text, st->undo_len, st->undo_cursor,
+                         &st->undo_head, &st->undo_count, st))
+        return;
+    st->sel_active = false;
+    ui_strcpy(st->status, sizeof(st->status), "Undo");
     sound_play_click();
 }
 
+static void editor_redo(editor_state_t *st) {
+    if (st->redo_count <= 0) {
+        ui_strcpy(st->status, sizeof(st->status), "Nothing to redo");
+        sound_play_click();
+        return;
+    }
+    editor_snap_push(st->undo_text, st->undo_len, st->undo_cursor,
+                     &st->undo_head, &st->undo_count, st->text, st->len, st->cursor);
+    if (!editor_snap_pop(st->redo_text, st->redo_len, st->redo_cursor,
+                         &st->redo_head, &st->redo_count, st))
+        return;
+    st->sel_active = false;
+    ui_strcpy(st->status, sizeof(st->status), "Redo");
+    sound_play_click();
+}
+
+/* ---- selection / clipboard ------------------------------------------------ */
+
+static void editor_sel_range(const editor_state_t *st, int *lo, int *hi) {
+    if (!st->sel_active || st->sel_anchor == st->cursor) {
+        *lo = *hi = st->cursor;
+        return;
+    }
+    if (st->sel_anchor < st->cursor) {
+        *lo = st->sel_anchor;
+        *hi = st->cursor;
+    } else {
+        *lo = st->cursor;
+        *hi = st->sel_anchor;
+    }
+}
+
+/* Remove the selected span; call editor_snapshot() first. */
+static void editor_sel_delete(editor_state_t *st) {
+    int lo, hi;
+    editor_sel_range(st, &lo, &hi);
+    st->sel_active = false;
+    if (lo >= hi) return;
+    int span = hi - lo;
+    for (int i = lo; i + span <= st->len; i++) st->text[i] = st->text[i + span];
+    st->len -= span;
+    st->text[st->len] = '\0';
+    st->cursor = lo;
+    st->dirty = true;
+}
+
+static bool editor_word_char(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9') || ch == '_';
+}
+
+/* Word under the caret (used when there is no active selection). */
+static void editor_word_at(editor_state_t *st, int *lo, int *hi) {
+    int i = st->cursor;
+    if (i > st->len) i = st->len;
+    int s = i, e = i;
+    while (s > 0 && editor_word_char(st->text[s - 1])) s--;
+    while (e < st->len && editor_word_char(st->text[e])) e++;
+    if (s == e) s = e = i;
+    *lo = s;
+    *hi = e;
+}
+
+static void editor_insert(editor_state_t *st, char ch) {
+    if (st->len >= (int)sizeof(st->text) - 2) return;
+    for (int i = st->len; i >= st->cursor; i--) st->text[i + 1] = st->text[i];
+    st->text[st->cursor++] = ch;
+    st->len++;
+    st->dirty = true;
+}
+
+static void editor_copy(editor_state_t *st) {
+    int lo, hi;
+    if (st->sel_active) editor_sel_range(st, &lo, &hi);
+    else editor_word_at(st, &lo, &hi);
+    if (hi <= lo) {
+        ui_strcpy(st->status, sizeof(st->status), "Nothing to copy");
+        sound_play_click();
+        return;
+    }
+    int n = hi - lo;
+    char *buf = (char *)kmalloc((size_t)n + 1);
+    if (!buf) {
+        ui_strcpy(st->status, sizeof(st->status), "Out of memory");
+        return;
+    }
+    memcpy(buf, st->text + lo, (size_t)n);
+    buf[n] = '\0';
+    clipboard_set(buf, (size_t)n);
+    kfree(buf);
+    snprintf(st->status, sizeof(st->status), "Copied %d chars", n);
+    sound_play_click();
+}
+
+static void editor_cut(editor_state_t *st) {
+    int lo, hi;
+    if (st->sel_active) editor_sel_range(st, &lo, &hi);
+    else editor_word_at(st, &lo, &hi);
+    if (hi <= lo) {
+        ui_strcpy(st->status, sizeof(st->status), "Nothing to cut");
+        sound_play_click();
+        return;
+    }
+    int n = hi - lo;
+    char *buf = (char *)kmalloc((size_t)n + 1);
+    if (!buf) {
+        ui_strcpy(st->status, sizeof(st->status), "Out of memory");
+        return;
+    }
+    memcpy(buf, st->text + lo, (size_t)n);
+    buf[n] = '\0';
+    clipboard_set(buf, (size_t)n);
+    kfree(buf);
+    editor_snapshot(st);
+    st->sel_active = true;
+    st->sel_anchor = lo;
+    st->cursor = hi;
+    editor_sel_delete(st);
+    snprintf(st->status, sizeof(st->status), "Cut %d chars", n);
+    sound_play_click();
+}
+
+static void editor_paste(editor_state_t *st) {
+    const char *clip = clipboard_get_text();
+    if (!clip || !*clip) {
+        ui_strcpy(st->status, sizeof(st->status), "Clipboard is empty");
+        sound_play_click();
+        return;
+    }
+    editor_snapshot(st);
+    if (st->sel_active) editor_sel_delete(st);
+    int pasted = 0;
+    for (const char *p = clip; *p; p++) {
+        char ch = *p;
+        if (ch == '\r') {
+            if (p[1] == '\n') continue;
+            ch = '\n';
+        }
+        if (st->len < (int)sizeof(st->text) - 2) {
+            editor_insert(st, ch);
+            pasted++;
+        }
+    }
+    snprintf(st->status, sizeof(st->status), "Pasted %d chars", pasted);
+    sound_play_click();
+}
+
+static void editor_select_all(editor_state_t *st) {
+    st->sel_active = true;
+    st->sel_anchor = 0;
+    st->cursor = st->len;
+    ui_strcpy(st->status, sizeof(st->status), "Selected all");
+    sound_play_click();
+}
+
+/* ---- caret movement ------------------------------------------------------ */
+
+static int editor_line_start(const editor_state_t *st, int pos) {
+    while (pos > 0 && st->text[pos - 1] != '\n') pos--;
+    return pos;
+}
+
+static int editor_line_end(const editor_state_t *st, int pos) {
+    while (pos < st->len && st->text[pos] != '\n') pos++;
+    return pos;
+}
+
+static int editor_col(const editor_state_t *st, int pos) {
+    return pos - editor_line_start(st, pos);
+}
+
+static int editor_caret_up(editor_state_t *st) {
+    int col = editor_col(st, st->cursor);
+    int ls = editor_line_start(st, st->cursor);
+    if (ls == 0) return st->cursor;
+    int prev_end = ls - 1;
+    int prev_start = editor_line_start(st, prev_end);
+    int plen = prev_end - prev_start;
+    return prev_start + (col < plen ? col : plen);
+}
+
+static int editor_caret_down(editor_state_t *st) {
+    int col = editor_col(st, st->cursor);
+    int le = editor_line_end(st, st->cursor);
+    if (le >= st->len) return st->cursor;
+    int next_start = le + 1;
+    int next_end = editor_line_end(st, next_start);
+    int nlen = next_end - next_start;
+    return next_start + (col < nlen ? col : nlen);
+}
+
+/* Map a click inside the body rect to a character index. */
+static int editor_index_at(editor_state_t *st, int x, int y, const rect_t *body) {
+    int row = (y - (body->y + 8)) / ED_LINE_H;
+    int col = (x - (body->x + 10)) / 8;
+    if (row < 0) row = 0;
+    if (col < 0) col = 0;
+    int r = 0, c = 0;
+    for (int i = 0; i < st->len; i++) {
+        if (r == row && c >= col) return i;
+        if (st->text[i] == '\n') {
+            if (r == row) return i;
+            r++;
+            c = 0;
+            continue;
+        }
+        c++;
+    }
+    return st->len;
+}
+
+/* ---- document operations ------------------------------------------------- */
+
+static void editor_new_doc(editor_state_t *st) {
+    editor_snapshot(st);
+    memset(st->text, 0, sizeof(st->text));
+    st->len = 0;
+    st->cursor = 0;
+    st->sel_active = false;
+    st->dirty = false;
+    ui_strcpy(st->status, sizeof(st->status), "New document created");
+    sound_play_click();
+}
+
+static void editor_clear_doc(editor_state_t *st) {
+    editor_snapshot(st);
+    memset(st->text, 0, sizeof(st->text));
+    st->len = 0;
+    st->cursor = 0;
+    st->sel_active = false;
+    st->dirty = true;
+    ui_strcpy(st->status, sizeof(st->status), "Buffer cleared");
+    sound_play_click();
+}
+
+static void editor_open(editor_state_t *st) {
+    vfs_node_t *n = vfs_resolve_path(st->path);
+    if (!n || !(n->flags & VFS_FILE)) {
+        snprintf(st->status, sizeof(st->status), "Cannot open %s", st->path);
+        sound_play_click();
+        return;
+    }
+    editor_snapshot(st);
+    st->len = 0;
+    st->text[0] = '\0';
+    uint8_t buf[512];
+    uint32_t off = 0;
+    while (off < n->length && st->len < (int)sizeof(st->text) - 1) {
+        uint32_t chunk = n->length - off;
+        if (chunk > sizeof(buf)) chunk = sizeof(buf);
+        int got = vfs_read(n, off, chunk, buf);
+        if (got <= 0) break;
+        if (st->len + got >= (int)sizeof(st->text))
+            got = (int)sizeof(st->text) - 1 - st->len;
+        memcpy(st->text + st->len, buf, (size_t)got);
+        st->len += got;
+        off += (uint32_t)got;
+    }
+    st->text[st->len] = '\0';
+    st->cursor = 0;
+    st->sel_active = false;
+    st->dirty = false;
+    snprintf(st->status, sizeof(st->status), "Opened %s", st->path);
+    sound_play_chime();
+}
+
+/* Write the buffer to st->path: overwrite an existing file, otherwise create
+ * it in the parent directory (ramfs helper, same as the file copy path). */
+static void editor_save(editor_state_t *st) {
+    vfs_node_t *f = vfs_resolve_path(st->path);
+    if (!f || !(f->flags & VFS_FILE)) {
+        char dirpath[64];
+        const char *name;
+        const char *slash = strrchr(st->path, '/');
+        if (!slash) {
+            ui_strcpy(dirpath, sizeof(dirpath), "/");
+            name = st->path;
+        } else if (slash == st->path) {
+            dirpath[0] = '/';
+            dirpath[1] = '\0';
+            name = slash + 1;
+        } else {
+            size_t dlen = (size_t)(slash - st->path);
+            if (dlen > sizeof(dirpath) - 1) dlen = sizeof(dirpath) - 1;
+            memcpy(dirpath, st->path, dlen);
+            dirpath[dlen] = '\0';
+            name = slash + 1;
+        }
+        if (!*name) {
+            ui_strcpy(st->status, sizeof(st->status), "Path names a directory");
+            sound_play_click();
+            return;
+        }
+        vfs_node_t *dir = vfs_resolve_path(dirpath);
+        if (!dir || !(dir->flags & VFS_DIRECTORY)) {
+            ui_strcpy(st->status, sizeof(st->status), "No such directory");
+            sound_play_click();
+            return;
+        }
+        f = ramfs_create_file(dir, name);
+        if (!f) {
+            ui_strcpy(st->status, sizeof(st->status), "Cannot create file");
+            sound_play_click();
+            return;
+        }
+    }
+    if (vfs_write(f, 0, (uint32_t)st->len, (const uint8_t *)st->text) != st->len) {
+        ui_strcpy(st->status, sizeof(st->status), "Write failed");
+        sound_play_click();
+        return;
+    }
+    st->dirty = false;
+    snprintf(st->status, sizeof(st->status), "Saved to %s", st->path);
+    sound_play_chime();
+}
+
+/* Save As: hand the caret to the path field, then Save writes the new path. */
+static void editor_save_as(editor_state_t *st) {
+    st->path_field.w.focused = true;
+    ui_strcpy(st->status, sizeof(st->status), "Edit path, then press Save");
+    sound_play_click();
+}
+
+static void editor_path_changed(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    ui_strcpy(st->path, sizeof(st->path), wg_textfield_text(&st->path_field));
+}
+
+/* ---- lifecycle ----------------------------------------------------------- */
+
+static void editor_release_state(editor_state_t *st) {
+    if (!st) return;
+    for (int i = 0; i < ED_UNDO_MAX; i++) {
+        if (st->undo_text[i]) { kfree(st->undo_text[i]); st->undo_text[i] = NULL; }
+        if (st->redo_text[i]) { kfree(st->redo_text[i]); st->redo_text[i] = NULL; }
+    }
+    kfree(st);
+}
+
+static void editor_detach_menu_bar(wm_window_t *w) {
+    if (editor_win == w) {
+        editor_win = NULL;
+        desktop_set_menu_bar(NULL, NULL);
+    }
+}
+
+static void editor_close(wm_window_t *w) {
+    editor_state_t *st = (editor_state_t *)w->user;
+    editor_detach_menu_bar(w);
+    w->user = NULL;
+    editor_release_state(st);
+    wm_destroy(w);
+}
+
+static void editor_on_close(wm_window_t *w) {
+    editor_state_t *st = (editor_state_t *)w->user;
+    editor_detach_menu_bar(w);
+    w->user = NULL;
+    editor_release_state(st);
+}
+
+/* ---- menu bar (About pattern) -------------------------------------------- */
+
+static void editor_after_action(editor_state_t *st) {
+    if (st->win) wm_invalidate(st->win);
+}
+
+static void editor_menu_new(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    editor_new_doc(st);
+    editor_after_action(st);
+}
+
+static void editor_menu_open(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    editor_open(st);
+    editor_after_action(st);
+}
+
+static void editor_menu_save(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    editor_save(st);
+    editor_after_action(st);
+}
+
+static void editor_menu_save_as(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    editor_save_as(st);
+    editor_after_action(st);
+}
+
+static void editor_menu_close_win(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    if (st->win) editor_close(st->win);
+}
+
+static void editor_menu_undo(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    editor_undo(st);
+    editor_after_action(st);
+}
+
+static void editor_menu_redo(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    editor_redo(st);
+    editor_after_action(st);
+}
+
+static void editor_menu_cut(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    editor_cut(st);
+    editor_after_action(st);
+}
+
+static void editor_menu_copy(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    editor_copy(st);
+    editor_after_action(st);
+}
+
+static void editor_menu_paste(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    editor_paste(st);
+    editor_after_action(st);
+}
+
+static void editor_menu_select_all(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    editor_select_all(st);
+    editor_after_action(st);
+}
+
+static void editor_build_menus(editor_state_t *st) {
+    wg_menubar_init(&editor_bar, rect_make(0, 0, 1, WM_MENUBAR_H));
+
+    wg_menu_t *m = &editor_file_menu;
+    m->title = "File";
+    m->item_count = 0;
+    m->items[m->item_count++] = (wg_menu_item_t){ "New", NULL, false, false, true, NULL, editor_menu_new, st };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Open", NULL, false, false, true, NULL, editor_menu_open, st };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Save", NULL, false, false, true, NULL, editor_menu_save, st };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Save As", NULL, false, false, true, NULL, editor_menu_save_as, st };
+    m->items[m->item_count++] = (wg_menu_item_t){ "", NULL, true, false, true, NULL, NULL, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Close", NULL, false, false, true, NULL, editor_menu_close_win, st };
+    wg_menubar_add(&editor_bar, "File", m);
+
+    m = &editor_edit_menu;
+    m->title = "Edit";
+    m->item_count = 0;
+    m->items[m->item_count++] = (wg_menu_item_t){ "Undo", "Ctrl+Z", false, false, true, NULL, editor_menu_undo, st };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Redo", "Ctrl+Y", false, false, true, NULL, editor_menu_redo, st };
+    m->items[m->item_count++] = (wg_menu_item_t){ "", NULL, true, false, true, NULL, NULL, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Cut", "Ctrl+X", false, false, true, NULL, editor_menu_cut, st };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Copy", "Ctrl+C", false, false, true, NULL, editor_menu_copy, st };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Paste", "Ctrl+V", false, false, true, NULL, editor_menu_paste, st };
+    m->items[m->item_count++] = (wg_menu_item_t){ "", NULL, true, false, true, NULL, NULL, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Select All", "Ctrl+A", false, false, true, NULL, editor_menu_select_all, st };
+    wg_menubar_add(&editor_bar, "Edit", m);
+}
+
+/* ---- painting ------------------------------------------------------------ */
+
 static void editor_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     editor_state_t *st = (editor_state_t *)w->user;
+    if (!st) return;
     surface_fill_rect(s, c, RGB(0x12, 0x16, 0x1F));
 
-    /* Top Action Bar */
-    rect_t bar = { c->x, c->y, c->w, 36 };
+    editor_layout_t L;
+    editor_layout(&L, c->w, c->h);
+
+    /* Menu bar strip (the desktop paints the bar itself on top of it). */
+    rect_t band = { c->x, c->y, c->w, WM_MENUBAR_H };
+    surface_fill_rect(s, &band, TH_SURFACE_ALT);
+    surface_fill_rect(s, &(rect_t){ c->x, c->y + WM_MENUBAR_H - 1, c->w, 1 }, TH_BORDER);
+
+    /* Toolbar row: [ New ] [ Open ] [ Save ] [ Save As ] [ Clear ] ... [ Undo ] [ Redo ] */
+    rect_t bar = { c->x, c->y + WM_MENUBAR_H, c->w, 36 };
     surface_fill_rect(s, &bar, RGB(0x1A, 0x20, 0x2C));
     surface_rect_outline(s, &bar, RGB(0x28, 0x32, 0x44), 1);
 
-    /* Action Buttons: [ New ] [ Save ] [ Clear ] */
-    rect_t btn_new = { c->x + 12, c->y + 6, 56, 24 };
-    rect_t btn_save = { c->x + 76, c->y + 6, 56, 24 };
-    rect_t btn_clr = { c->x + 140, c->y + 6, 56, 24 };
+    rect_t b_new = editor_at(L.r_new, c->x, c->y);
+    rect_t b_open = editor_at(L.r_open, c->x, c->y);
+    rect_t b_save = editor_at(L.r_save, c->x, c->y);
+    rect_t b_saveas = editor_at(L.r_saveas, c->x, c->y);
+    rect_t b_clear = editor_at(L.r_clear, c->x, c->y);
+    rect_t b_undo = editor_at(L.r_undo, c->x, c->y);
+    rect_t b_redo = editor_at(L.r_redo, c->x, c->y);
 
-    surface_rounded_fill(s, &btn_new, 4, st->hover_action == 1 ? RGB(0x35, 0x40, 0x54) : RGB(0x25, 0x2E, 0x3E));
-    surface_rounded_fill(s, &btn_save, 4, st->hover_action == 2 ? RGB(0x38, 0x8B, 0xFD) : RGB(0x1F, 0x6F, 0xEB));
-    surface_rounded_fill(s, &btn_clr, 4, st->hover_action == 3 ? RGB(0x35, 0x40, 0x54) : RGB(0x25, 0x2E, 0x3E));
+    surface_rounded_fill(s, &b_new, 4, st->hover_action == 1 ? RGB(0x35, 0x40, 0x54) : RGB(0x25, 0x2E, 0x3E));
+    surface_rounded_fill(s, &b_open, 4, st->hover_action == 2 ? RGB(0x35, 0x40, 0x54) : RGB(0x25, 0x2E, 0x3E));
+    surface_rounded_fill(s, &b_save, 4, st->hover_action == 3 ? RGB(0x38, 0x8B, 0xFD) : RGB(0x1F, 0x6F, 0xEB));
+    surface_rounded_fill(s, &b_saveas, 4, st->hover_action == 4 ? RGB(0x35, 0x40, 0x54) : RGB(0x25, 0x2E, 0x3E));
+    surface_rounded_fill(s, &b_clear, 4, st->hover_action == 5 ? RGB(0x35, 0x40, 0x54) : RGB(0x25, 0x2E, 0x3E));
+    surface_rounded_fill(s, &b_undo, 4, st->hover_action == 6 ? RGB(0x35, 0x40, 0x54) : RGB(0x25, 0x2E, 0x3E));
+    surface_rounded_fill(s, &b_redo, 4, st->hover_action == 7 ? RGB(0x35, 0x40, 0x54) : RGB(0x25, 0x2E, 0x3E));
 
-    text_draw(s, font_ui(), btn_new.x + 14, btn_new.y + 5, "New", TH_TEXT_PRIMARY);
-    text_draw(s, font_bold(), btn_save.x + 11, btn_save.y + 5, "Save", TH_TEXT_PRIMARY);
-    text_draw(s, font_ui(), btn_clr.x + 11, btn_clr.y + 5, "Clear", TH_TEXT_PRIMARY);
+    text_draw(s, font_ui(), b_new.x + 14, b_new.y + 5, "New", TH_TEXT_PRIMARY);
+    text_draw(s, font_ui(), b_open.x + 14, b_open.y + 5, "Open", TH_TEXT_PRIMARY);
+    text_draw(s, font_bold(), b_save.x + 11, b_save.y + 5, "Save", TH_TEXT_PRIMARY);
+    text_draw(s, font_ui(), b_saveas.x + 8, b_saveas.y + 5, "Save As", TH_TEXT_PRIMARY);
+    text_draw(s, font_ui(), b_clear.x + 11, b_clear.y + 5, "Clear", TH_TEXT_PRIMARY);
+    text_draw(s, font_ui(), b_undo.x + 6, b_undo.y + 5, "Undo", TH_TEXT_PRIMARY);
+    text_draw(s, font_ui(), b_redo.x + 6, b_redo.y + 5, "Redo", TH_TEXT_PRIMARY);
 
-    /* Document title and dirty flag */
-    char title_buf[64];
-    snprintf(title_buf, sizeof(title_buf), "%s%s", st->path, st->dirty ? " *" : "");
-    text_draw(s, font_bold(), c->x + 215, c->y + 11, title_buf, st->dirty ? TH_ACCENT_PRIMARY : TH_TEXT_SECONDARY);
+    /* Editable path field (real open / save-as target). */
+    text_draw(s, font_ui(), c->x + 12, c->y + L.r_path.y + 6, "Path", TH_TEXT_SECONDARY);
+    st->path_field.w.r = editor_at(L.r_path, c->x, c->y);
+    wg_paint(&st->path_field.w, s);
 
-    /* Text Canvas Area */
-    int line_num_w = 36;
-    rect_t gutter = { c->x, c->y + 36, line_num_w, c->h - 60 };
-    surface_fill_rect(s, &gutter, RGB(0x10, 0x13, 0x1A));
+    /* Line-number gutter */
+    rect_t gutter = editor_at(L.r_gutter, c->x, c->y);
+    rect_t body = editor_at(L.r_body, c->x, c->y);
+    if (L.r_gutter.h > 0) {
+        surface_fill_rect(s, &gutter, RGB(0x10, 0x13, 0x1A));
+        rect_t div = { c->x + ED_GUTTER_W, body.y, 1, L.r_body.h };
+        surface_fill_rect(s, &div, RGB(0x22, 0x2A, 0x38));
+    }
 
-    /* Gutter divider line */
-    rect_t div = { c->x + line_num_w, c->y + 36, 1, c->h - 60 };
-    surface_fill_rect(s, &div, RGB(0x22, 0x2A, 0x38));
-
-    /* Render multi-line text with line numbers and caret cursor */
-    int text_x = c->x + line_num_w + 10;
+    /* Multi-line text with line numbers, selection and caret */
+    int text_x = body.x + 10;
     int cur_x = text_x;
-    int cur_y = c->y + 44;
+    int cur_y = body.y + 8;
     int line_no = 1;
-    int line_h = 18;
+
+    int sel_lo = 0, sel_hi = 0;
+    editor_sel_range(st, &sel_lo, &sel_hi);
+    bool sel_on = st->sel_active && sel_hi > sel_lo;
 
     char lno_buf[8];
-    ui_utoa((uint64_t)line_no, lno_buf, sizeof(lno_buf));
-    text_draw(s, font_mono(), c->x + 8, cur_y, lno_buf, RGB(0x4A, 0x55, 0x68));
+    if (cur_y < body.y + body.h) {
+        ui_utoa((uint64_t)line_no, lno_buf, sizeof(lno_buf));
+        text_draw(s, font_mono(), c->x + 8, cur_y, lno_buf, RGB(0x4A, 0x55, 0x68));
+    }
 
     int caret_px = cur_x, caret_py = cur_y;
 
@@ -1116,13 +1743,15 @@ static void editor_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
         if (ch == '\n') {
             line_no++;
             cur_x = text_x;
-            cur_y += line_h;
-            if (cur_y < c->y + c->h - 30) {
+            cur_y += ED_LINE_H;
+            if (cur_y < body.y + body.h) {
                 ui_utoa((uint64_t)line_no, lno_buf, sizeof(lno_buf));
                 text_draw(s, font_mono(), c->x + 8, cur_y, lno_buf, RGB(0x4A, 0x55, 0x68));
             }
         } else {
-            if (cur_y < c->y + c->h - 30) {
+            if (cur_y < body.y + body.h) {
+                if (sel_on && i >= sel_lo && i < sel_hi)
+                    surface_fill_rect(s, &(rect_t){ cur_x, cur_y, 8, ED_LINE_H }, TH_SELECTION);
                 char s_one[2] = { ch, 0 };
                 text_draw(s, font_mono(), cur_x, cur_y, s_one, TH_TEXT_PRIMARY);
             }
@@ -1130,116 +1759,280 @@ static void editor_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
         }
     }
 
-    /* Draw blinking Caret Cursor */
+    /* Blinking caret cursor */
     if ((timer_get_ticks() / 300) % 2 == 0) {
         rect_t caret_r = { caret_px, caret_py + 1, 2, 14 };
         surface_fill_rect(s, &caret_r, TH_ACCENT_PRIMARY);
     }
 
-    /* Bottom Status Bar */
-    rect_t status_bar = { c->x, c->y + c->h - 24, c->w, 24 };
+    /* Bottom status bar */
+    rect_t status_bar = editor_at(L.r_status, c->x, c->y);
     surface_fill_rect(s, &status_bar, RGB(0x0E, 0x12, 0x18));
     surface_rect_outline(s, &status_bar, RGB(0x1F, 0x26, 0x33), 1);
 
-    char meta_buf[64];
-    snprintf(meta_buf, sizeof(meta_buf), "Ln %d, Chars %d", line_no, st->len);
-    text_draw(s, font_mono(), c->x + 12, c->y + c->h - 17, meta_buf, TH_TEXT_SECONDARY);
-    text_draw(s, font_ui(), c->x + c->w - 240, c->y + c->h - 17, st->status, TH_ACCENT_PRIMARY);
+    int caret_line = 1, caret_col = 0;
+    for (int i = 0; i < st->cursor && i < st->len; i++) {
+        if (st->text[i] == '\n') { caret_line++; caret_col = 0; }
+        else caret_col++;
+    }
+    char meta_buf[96];
+    snprintf(meta_buf, sizeof(meta_buf), "Ln %d, Col %d, Chars %d", caret_line, caret_col + 1, st->len);
+    if (sel_on) {
+        char sel_buf[24];
+        snprintf(sel_buf, sizeof(sel_buf), ", Sel %d", sel_hi - sel_lo);
+        ui_cat(meta_buf, sizeof(meta_buf), sel_buf);
+    }
+    if (st->dirty) ui_cat(meta_buf, sizeof(meta_buf), ", unsaved");
+    text_draw(s, font_mono(), c->x + 12, status_bar.y + 7, meta_buf, TH_TEXT_SECONDARY);
+    text_draw(s, font_ui(), c->x + c->w - 12 - text_width(font_ui(), st->status),
+              status_bar.y + 7, st->status, TH_ACCENT_PRIMARY);
 }
+
+/* ---- events -------------------------------------------------------------- */
 
 static bool editor_event(wm_window_t *w, const gui_event_t *e) {
     editor_state_t *st = (editor_state_t *)w->user;
-    rect_t c;
-    wm_client_screen_rect(w, &c);
+    if (!st) return false;
+    rect_t sc;
+    wm_client_screen_rect(w, &sc);
+    editor_layout_t L;
+    editor_layout(&L, sc.w, sc.h);
 
-    rect_t btn_new = { c.x + 12, c.y + 6, 56, 24 };
-    rect_t btn_save = { c.x + 76, c.y + 6, 56, 24 };
-    rect_t btn_clr = { c.x + 140, c.y + 6, 56, 24 };
+    rect_t r_new = editor_at(L.r_new, sc.x, sc.y);
+    rect_t r_open = editor_at(L.r_open, sc.x, sc.y);
+    rect_t r_save = editor_at(L.r_save, sc.x, sc.y);
+    rect_t r_saveas = editor_at(L.r_saveas, sc.x, sc.y);
+    rect_t r_clear = editor_at(L.r_clear, sc.x, sc.y);
+    rect_t r_undo = editor_at(L.r_undo, sc.x, sc.y);
+    rect_t r_redo = editor_at(L.r_redo, sc.x, sc.y);
+    rect_t r_path = editor_at(L.r_path, sc.x, sc.y);
+    rect_t r_body = editor_at(L.r_body, sc.x, sc.y);
 
     if (e->type == EV_MOUSE_MOVE) {
         int old_act = st->hover_action;
-        st->hover_action = rect_contains_point(&btn_new, e->x, e->y) ? 1
-                         : rect_contains_point(&btn_save, e->x, e->y) ? 2
-                         : rect_contains_point(&btn_clr, e->x, e->y) ? 3 : 0;
+        st->hover_action = editor_button_at(&L, e->x - sc.x, e->y - sc.y);
         if (old_act != st->hover_action) wm_invalidate(w);
         return false;
     }
 
     if (e->type == EV_MOUSE_DOWN && e->button == 0) {
-        if (rect_contains_point(&btn_new, e->x, e->y)) {
-            memset(st->text, 0, sizeof(st->text));
-            st->len = 0;
-            st->cursor = 0;
-            st->dirty = false;
-            ui_strcpy(st->status, sizeof(st->status), "New document created");
-            sound_play_click();
+        if (rect_contains_point(&r_new, e->x, e->y)) {
+            editor_new_doc(st);
             wm_invalidate(w);
             return true;
         }
-        if (rect_contains_point(&btn_save, e->x, e->y)) {
+        if (rect_contains_point(&r_open, e->x, e->y)) {
+            editor_open(st);
+            wm_invalidate(w);
+            return true;
+        }
+        if (rect_contains_point(&r_save, e->x, e->y)) {
             editor_save(st);
             wm_invalidate(w);
             return true;
         }
-        if (rect_contains_point(&btn_clr, e->x, e->y)) {
-            memset(st->text, 0, sizeof(st->text));
-            st->len = 0;
-            st->cursor = 0;
-            st->dirty = true;
-            ui_strcpy(st->status, sizeof(st->status), "Buffer cleared");
+        if (rect_contains_point(&r_saveas, e->x, e->y)) {
+            editor_save_as(st);
+            wm_invalidate(w);
+            return true;
+        }
+        if (rect_contains_point(&r_clear, e->x, e->y)) {
+            editor_clear_doc(st);
+            wm_invalidate(w);
+            return true;
+        }
+        if (rect_contains_point(&r_undo, e->x, e->y)) {
+            editor_undo(st);
+            wm_invalidate(w);
+            return true;
+        }
+        if (rect_contains_point(&r_redo, e->x, e->y)) {
+            editor_redo(st);
+            wm_invalidate(w);
+            return true;
+        }
+        if (rect_contains_point(&r_path, e->x, e->y)) {
+            st->path_field.w.focused = true;
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->y >= r_body.y) {
+            /* Click places the caret; the path field loses focus. */
+            st->path_field.w.focused = false;
+            st->sel_active = false;
+            st->cursor = editor_index_at(st, e->x, e->y, &r_body);
             sound_play_click();
             wm_invalidate(w);
             return true;
         }
+        st->path_field.w.focused = false;
+        wm_invalidate(w);
+        return true;
     }
 
     if (e->type == EV_KEY_DOWN) {
+        bool ctrl = (e->modifiers & KMOD_CTRL) != 0;
+        bool shift = (e->modifiers & KMOD_SHIFT) != 0;
+
+        if (ctrl) {
+            switch (e->keycode) {
+                case KEY_C: editor_copy(st); wm_invalidate(w); return true;
+                case KEY_X: editor_cut(st); wm_invalidate(w); return true;
+                case KEY_V: editor_paste(st); wm_invalidate(w); return true;
+                case KEY_Z: editor_undo(st); wm_invalidate(w); return true;
+                case KEY_Y: editor_redo(st); wm_invalidate(w); return true;
+                case KEY_A: editor_select_all(st); wm_invalidate(w); return true;
+                default: break;
+            }
+        }
+
+        /* While the path field has focus it takes the editing keys. */
+        if (st->path_field.w.focused) {
+            if (e->keycode == GUIKEY_TAB || e->keycode == GUIKEY_ESCAPE) {
+                st->path_field.w.focused = false;
+                wm_invalidate(w);
+                return true;
+            }
+            if (wg_event(&st->path_field.w, e)) {
+                ui_strcpy(st->path, sizeof(st->path), wg_textfield_text(&st->path_field));
+                wm_invalidate(w);
+                return true;
+            }
+        }
+
         if (e->keycode == GUIKEY_ESCAPE) {
-            wm_destroy(w);
+            editor_close(w);
             return true;
         }
+
+        if (e->keycode == GUIKEY_LEFT) {
+            if (shift && !st->sel_active) {
+                st->sel_anchor = st->cursor;
+                st->sel_active = true;
+            }
+            if (st->cursor > 0) st->cursor--;
+            if (!shift) st->sel_active = false;
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->keycode == GUIKEY_RIGHT) {
+            if (shift && !st->sel_active) {
+                st->sel_anchor = st->cursor;
+                st->sel_active = true;
+            }
+            if (st->cursor < st->len) st->cursor++;
+            if (!shift) st->sel_active = false;
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->keycode == GUIKEY_UP) {
+            if (shift && !st->sel_active) {
+                st->sel_anchor = st->cursor;
+                st->sel_active = true;
+            }
+            st->cursor = editor_caret_up(st);
+            if (!shift) st->sel_active = false;
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->keycode == GUIKEY_DOWN) {
+            if (shift && !st->sel_active) {
+                st->sel_anchor = st->cursor;
+                st->sel_active = true;
+            }
+            st->cursor = editor_caret_down(st);
+            if (!shift) st->sel_active = false;
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->keycode == GUIKEY_HOME) {
+            if (shift && !st->sel_active) {
+                st->sel_anchor = st->cursor;
+                st->sel_active = true;
+            }
+            st->cursor = editor_line_start(st, st->cursor);
+            if (!shift) st->sel_active = false;
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->keycode == GUIKEY_END) {
+            if (shift && !st->sel_active) {
+                st->sel_anchor = st->cursor;
+                st->sel_active = true;
+            }
+            st->cursor = editor_line_end(st, st->cursor);
+            if (!shift) st->sel_active = false;
+            wm_invalidate(w);
+            return true;
+        }
+
         if (e->keycode == GUIKEY_BACKSPACE) {
-            if (st->cursor > 0) {
+            if (st->sel_active) {
+                editor_snapshot(st);
+                editor_sel_delete(st);
+            } else if (st->cursor > 0) {
+                editor_snapshot(st);
                 for (int i = st->cursor - 1; i < st->len; i++)
                     st->text[i] = st->text[i + 1];
                 st->cursor--;
                 st->len--;
+                st->text[st->len] = '\0';
                 st->dirty = true;
-                sound_play_click();
-                wm_invalidate(w);
             }
+            sound_play_click();
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->keycode == GUIKEY_DELETE) {
+            if (st->sel_active) {
+                editor_snapshot(st);
+                editor_sel_delete(st);
+            } else if (st->cursor < st->len) {
+                editor_snapshot(st);
+                for (int i = st->cursor; i < st->len; i++)
+                    st->text[i] = st->text[i + 1];
+                st->len--;
+                st->text[st->len] = '\0';
+                st->dirty = true;
+            }
+            sound_play_click();
+            wm_invalidate(w);
             return true;
         }
         if (e->keycode == GUIKEY_ENTER) {
-            if (st->len < (int)sizeof(st->text) - 2) {
-                for (int i = st->len; i >= st->cursor; i--)
-                    st->text[i + 1] = st->text[i];
-                st->text[st->cursor++] = '\n';
-                st->len++;
-                st->dirty = true;
-                sound_play_click();
-                wm_invalidate(w);
+            if (st->sel_active) {
+                editor_snapshot(st);
+                editor_sel_delete(st);
+            } else {
+                editor_snapshot(st);
             }
+            editor_insert(st, '\n');
+            sound_play_click();
+            wm_invalidate(w);
             return true;
         }
-        if (e->keycode == GUIKEY_LEFT) {
-            if (st->cursor > 0) { st->cursor--; wm_invalidate(w); }
-            return true;
-        }
-        if (e->keycode == GUIKEY_RIGHT) {
-            if (st->cursor < st->len) { st->cursor++; wm_invalidate(w); }
+        if (e->keycode == GUIKEY_TAB) {
+            if (st->sel_active) {
+                editor_snapshot(st);
+                editor_sel_delete(st);
+            } else {
+                editor_snapshot(st);
+            }
+            for (int i = 0; i < 4; i++) editor_insert(st, ' ');
+            sound_play_click();
+            wm_invalidate(w);
             return true;
         }
         if (e->ascii >= 32 && e->ascii <= 126) {
-            if (st->len < (int)sizeof(st->text) - 2) {
-                for (int i = st->len; i >= st->cursor; i--)
-                    st->text[i + 1] = st->text[i];
-                st->text[st->cursor++] = (char)e->ascii;
-                st->len++;
-                st->dirty = true;
-                sound_play_click();
-                wm_invalidate(w);
+            if (st->sel_active) {
+                editor_snapshot(st);
+                editor_sel_delete(st);
+            } else {
+                editor_snapshot(st);
             }
+            editor_insert(st, (char)e->ascii);
+            sound_play_click();
+            wm_invalidate(w);
             return true;
         }
     }
@@ -1248,7 +2041,7 @@ static bool editor_event(wm_window_t *w, const gui_event_t *e) {
 }
 
 void app_open_editor(void) {
-    wm_window_t *w = wm_create("Text Editor", 180, 100, 540, 400);
+    wm_window_t *w = wm_create("Text Editor", 180, 100, 640, 460);
     if (!w) return;
     editor_state_t *st = (editor_state_t *)kmalloc(sizeof(editor_state_t));
     if (!st) return;
@@ -1256,17 +2049,28 @@ void app_open_editor(void) {
     ui_strcpy(st->path, sizeof(st->path), "/notes.txt");
     ui_strcpy(st->status, sizeof(st->status), "Ready");
 
+    wg_textfield_init(&st->path_field, rect_make(0, 0, 1, 1),
+                      "/path/to/file.txt", editor_path_changed, st);
+    wg_textfield_set(&st->path_field, st->path);
+
     /* Default welcome text */
     const char *welcome = "Welcome to MyOS Text Editor!\n"
-                          "Real disk storage and filesystem persistence.\n"
-                          "Type your notes here and click 'Save'.\n";
+                          "Type a path above, press Open to load a file,\n"
+                          "and Save to write it back to the filesystem.\n"
+                          "Ctrl+Z undo, Ctrl+Y redo, Ctrl+C/X/V clipboard.\n";
     ui_strcpy(st->text, sizeof(st->text), welcome);
     st->len = strlen(st->text);
     st->cursor = st->len;
+    st->win = w;
 
     w->user = st;
     w->paint = editor_paint;
     w->event = editor_event;
+    w->on_close = editor_on_close;
+
+    editor_win = w;
+    editor_build_menus(st);
+    desktop_set_menu_bar(w, &editor_bar);
 }
 
 /* ---- Sound Studio / Music Player ---------------------------------------- */
