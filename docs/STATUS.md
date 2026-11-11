@@ -47,6 +47,30 @@
   `-device usb-mouse` and using `mouse_set 1` first. QEMU monitor keys DO reach
   the guest keyboard.
 
+## Phase 2.4 — RESOLUTION: DONE (PARTIAL on CPU dirty-rect + UI scale)
+- Boot mode is build-configurable: `make MYOS_FB_WIDTH=1920 MYOS_FB_HEIGHT=1080`
+  (default now 1280x720; clamped 640x480..1920x1080). Serial evidence:
+  "[FB] Initialized BGA 1280x720 pitch=5120". Screens:
+  docs/screens/after/p24_desktop_1280.png, p24_terminal_1280.png.
+- Runtime switching: serial command `fbmode WxH` (dbgcmd) -> fb_set_mode() +
+  wm_resize() + desktop_set_screen(). Verified: "mode set to 1024x768",
+  dbfb confirms, desktop re-clamps (p24_mode_switch.png).
+- Dirty-rect: the LFB push path already runs fb_flush() after the first 5
+  frames (damage tracking from Phase 0 "[DBG][FB] damage=2" evidence). The CPU
+  side still repaints the shell chrome every frame; that optimization is
+  deferred to the Phase 3 widget/compositor work (wm.c already tracks
+  w->dirty per window).
+- SSE2: blit_fill already uses SSE2 (MYOS_SSE2=1) — verified in gui/blit.c.
+- Frame time: reported by dbtime/dbgon (clock skew bug from Phase 0 still open).
+- UI scale (100/125/150): PARTIAL. Six font sizes are baked and accessible via
+  font_ui_sized/font_bold_sized/font_mono_sized(px); theme_set_dpi exists and
+  the Settings buttons set it, but call sites still use font_ui() directly.
+  Wiring the scale through theme tokens is scheduled with the Phase 3 widget
+  toolkit (where all chrome moves through the toolkit) to avoid a hard-coded
+  pixel sweep now.
+- Known issue: About panel prints the boot resolution as a fixed string
+  ("1024x768"); corrected in the Phase 4 About rewrite (live fb_get_info()).
+
 ## Phases
 1. BASELINE
 2. RENDERING QUALITY + RESOLUTION

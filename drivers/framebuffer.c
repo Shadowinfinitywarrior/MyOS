@@ -79,6 +79,41 @@ static uint32_t find_bga_pci_bar0(void) {
     return 0;
 }
 
+#ifndef MYOS_FB_WIDTH
+#define MYOS_FB_WIDTH  1280
+#endif
+#ifndef MYOS_FB_HEIGHT
+#define MYOS_FB_HEIGHT 720
+#endif
+#define FB_MAX_W 1920
+#define FB_MAX_H 1080
+
+/* Switch the display mode at runtime (BGA VBE). The LFB mapping and back
+ * buffer are sized for FB_MAX_W/H at boot, so only the BGA mode registers,
+ * fb metadata and back-buffer stride change here. Returns false if the mode
+ * is unsupported or too large. */
+bool fb_set_mode(uint16_t w, uint16_t h) {
+    if (!fb_detect()) return false;
+    if (w < 640 || h < 480 || w > FB_MAX_W || h > FB_MAX_H) return false;
+
+    bga_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
+    bga_write(VBE_DISPI_INDEX_XRES, w);
+    bga_write(VBE_DISPI_INDEX_YRES, h);
+    bga_write(VBE_DISPI_INDEX_VIRT_WIDTH, w);
+    bga_write(VBE_DISPI_INDEX_VIRT_HEIGHT, h);
+    bga_write(VBE_DISPI_INDEX_BPP, 32);
+    bga_write(VBE_DISPI_INDEX_X_OFFSET, 0);
+    bga_write(VBE_DISPI_INDEX_Y_OFFSET, 0);
+    bga_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED);
+
+    fb.width = w; fb.height = h;
+    fb.pitch = (uint32_t)w * 4;
+    bb_stride = (int)w;
+    fb_clear_damage();
+    fb_flush_all();
+    return true;
+}
+
 bool fb_detect(void) {
     uint16_t id = bga_read(VBE_DISPI_INDEX_ID);
     return (id >= 0xB0C0 && id <= 0xB0CF);
@@ -92,7 +127,11 @@ void fb_init(void) {
     uint32_t fb_phys = find_bga_pci_bar0();
     if (!fb_phys) fb_phys = 0xFD000000;
 
-    uint16_t w = 1024, h = 768, bpp = 32;
+    /* Boot mode: overridable at build time (-DMYOS_FB_WIDTH=... / ...HEIGHT=...).
+     * Default 1280x720; any mode above FB_MAX_W/H is clamped. */
+    uint16_t w = MYOS_FB_WIDTH, h = MYOS_FB_HEIGHT, bpp = 32;
+    if (w > FB_MAX_W) w = FB_MAX_W;
+    if (h > FB_MAX_H) h = FB_MAX_H;
 
     bga_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
     bga_write(VBE_DISPI_INDEX_XRES, w);
@@ -122,10 +161,10 @@ void fb_init(void) {
     fb.refresh_rate = 60;
     fb.vsync_enabled = false;
 
-    /* Back buffer: one 32-bit pixel per LFB pixel. Allocated through the PMM
-     * (not the heap) because it is a contiguous, page-aligned, long-lived
-     * allocation that must survive heap growth. */
-    uint32_t pages = (uint32_t)(((uint64_t)w * h * 4 + PAGE_SIZE - 1) / PAGE_SIZE);
+    /* Back buffer: one 32-bit pixel per LFB pixel, sized for the largest
+     * supported mode so a runtime mode switch keeps the same allocation.
+     * Allocated through the PMM (not the heap). */
+    uint32_t pages = (uint32_t)(((uint64_t)FB_MAX_W * FB_MAX_H * 4 + PAGE_SIZE - 1) / PAGE_SIZE);
     uint64_t p = pmm_alloc_contiguous(pages);
     if (p) {
         /* Map the physical run into a fixed high kernel virtual slot. A second

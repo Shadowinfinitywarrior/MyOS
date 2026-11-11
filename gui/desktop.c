@@ -1224,6 +1224,18 @@ static void draw_desktop_icons(uint32_t *bb, int stride) {
 
 /* ---- init & lifecycle ---------------------------------------------------- */
 
+void desktop_set_screen(int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    scr_w = w;
+    scr_h = h;
+    workarea_bottom = h - 64;
+    dock_x = (scr_w - dock_w) / 2;
+    dock_y = scr_h - 58;
+    wm_resize(w, h);
+    wallpaper_done = false;
+    fb_add_damage(0, 0, scr_w, scr_h);
+}
+
 void desktop_init(int w, int h) {
     scr_w = w;
     scr_h = h;

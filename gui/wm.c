@@ -77,6 +77,21 @@ void wm_init(int w, int h) {
     for (int i = 0; i < WM_MAX_WINDOWS; i++) windows[i] = NULL;
 }
 
+void wm_resize(int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    screen_w = w;
+    screen_h = h;
+    /* Clamp every window back onto the shrunk screen. */
+    for (int i = 0; i < win_count; i++) {
+        wm_window_t *win = windows[i];
+        if (!win) continue;
+        if (win->frame.w > screen_w) win->frame.w = screen_w;
+        if (win->frame.h > screen_h) win->frame.h = screen_h;
+        if (win->frame.x > screen_w - WM_MIN_W) win->frame.x = screen_w - WM_MIN_W;
+        if (win->frame.y > screen_h - WM_MIN_H) win->frame.y = screen_h - WM_MIN_H;
+    }
+}
+
 void wm_shutdown(void) {
     for (int i = 0; i < win_count; i++) {
         if (windows[i] && windows[i]->surf) surface_destroy(windows[i]->surf);

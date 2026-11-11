@@ -85,6 +85,7 @@ typedef struct wm_window {
 } wm_window_t;
 
 void      wm_init(int screen_w, int screen_h);
+void      wm_resize(int w, int h);
 void      wm_shutdown(void);
 
 wm_window_t *wm_create(const char *title, int x, int y, int w, int h);

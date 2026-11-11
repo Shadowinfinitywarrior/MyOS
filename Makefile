@@ -4,6 +4,10 @@ LD = ld
 AS = nasm
 OBJCOPY = objcopy
 
+# Boot framebuffer mode (BGA/VBE). Override: make MYOS_FB_WIDTH=1024 MYOS_FB_HEIGHT=768
+MYOS_FB_WIDTH  ?= 1280
+MYOS_FB_HEIGHT ?= 720
+
 # Enable parallel builds
 MAKEFLAGS += -j$(shell nproc 2>/dev/null || echo 4)
 
@@ -19,7 +23,7 @@ GO_TARGET = x86_64-unknown-none
 NATIVE_IMAGE = native-image
 JAVAC = javac
 
-CFLAGS = -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -nostdlib -nostdinc -m64 -mno-red-zone -fcf-protection=none -MMD -MP -Iinclude -Idrivers -Ikernel -Ifs -Inet -Iuser -Ilib -Igui -DMYOS_SSE2=1 -DMYOS_PERF=1
+CFLAGS = -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -nostdlib -nostdinc -m64 -mno-red-zone -fcf-protection=none -MMD -MP -Iinclude -Idrivers -Ikernel -Ifs -Inet -Iuser -Ilib -Igui -DMYOS_SSE2=1 -DMYOS_PERF=1 -DMYOS_FB_WIDTH=$(MYOS_FB_WIDTH) -DMYOS_FB_HEIGHT=$(MYOS_FB_HEIGHT)
 USER_CFLAGS = -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -nostdlib -nostdinc -m64 -mno-red-zone -fcf-protection=none -fno-pie -fno-stack-check -MMD -MP -Iinclude -Iuser
 LDFLAGS = -T scripts/linker.ld -nostdlib
 ASFLAGS = -f elf64

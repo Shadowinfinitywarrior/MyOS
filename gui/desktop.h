@@ -20,6 +20,7 @@ typedef struct app_entry {
 #define DESKTOP_MAX_ICONS 16
 
 void desktop_init(int w, int h);
+void desktop_set_screen(int w, int h);
 void desktop_shutdown(void);
 
 /* One iteration: pump input, let the shell react, composite, flush. */

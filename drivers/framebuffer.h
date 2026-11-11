@@ -24,6 +24,7 @@ void        fb_draw_pixel(uint32_t x, uint32_t y, uint32_t color);
 uint32_t    fb_get_pixel(uint32_t x, uint32_t y);
 void        fb_wait_vsync(void);
 fb_info_t  *fb_get_info(void);
+bool        fb_set_mode(uint16_t w, uint16_t h);
 
 /* ---- Software-rendering back buffer -------------------------------------
  *

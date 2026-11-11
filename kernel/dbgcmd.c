@@ -13,6 +13,7 @@
 #include "../drivers/serial.h"
 #include "../drivers/framebuffer.h"
 #include "../gui/wm.h"
+#include "../gui/desktop.h"
 #include "../lib/printf.h"
 
 #define DBG_LINE_MAX 64
@@ -30,7 +31,42 @@ static uint32_t last_periodic_ms;
 
 static void cmd_help(void) {
     kprintf("[DBG] commands: dbfb framebuffer | dbwin windows | dbtime frame time |"
-            " dbgon/dbgoff periodic frame log\n");
+            " dbgon/dbgoff periodic frame log | fbmode WxH switch display mode\n");
+}
+
+/* Minimal "600x480" parser (no libc stdio in the freestanding kernel). */
+static bool parse_wxh(const char *s, int *w, int *h) {
+    if (!s) return false;
+    int a = 0, b = 0;
+    bool got_a = false, got_x = false;
+    for (const char *p = s; *p; p++) {
+        if (*p >= '0' && *p <= '9') {
+            if (got_x) b = b * 10 + (*p - '0');
+            else { a = a * 10 + (*p - '0'); got_a = true; }
+        } else if (*p == 'x' || *p == 'X') {
+            if (got_x || !got_a) return false;
+            got_x = true;
+        } else {
+            return false;
+        }
+    }
+    if (!got_a || !got_x || b <= 0) return false;
+    *w = a; *h = b;
+    return true;
+}
+
+static void cmd_fbmode(const char *arg) {
+    int w = 0, h = 0;
+    if (!parse_wxh(arg, &w, &h) || w <= 0 || h <= 0) {
+        kprintf("[DBG] usage: fbmode 1280x720 (640x480..1920x1080)\n");
+        return;
+    }
+    if (!fb_set_mode((uint16_t)w, (uint16_t)h)) {
+        kprintf("[DBG][FB] mode %dx%d not supported\n", w, h);
+        return;
+    }
+    desktop_set_screen(w, h);
+    kprintf("[DBG][FB] mode set to %dx%d\n", w, h);
 }
 
 static void cmd_dbfb(void) {
@@ -78,6 +114,7 @@ static void dbg_exec(const char *cmd) {
     if (strcmp(cmd, "dbfb") == 0)        cmd_dbfb();
     else if (strcmp(cmd, "dbwin") == 0)  cmd_dbwin();
     else if (strcmp(cmd, "dbtime") == 0) cmd_dbtime();
+    else if (strncmp(cmd, "fbmode ", 7) == 0) cmd_fbmode(cmd + 7);
     else if (strcmp(cmd, "dbgon") == 0)  { periodic = true;  last_periodic_ms = timer_get_ms(); kprintf("[DBG] periodic frame log on\n"); }
     else if (strcmp(cmd, "dbgoff") == 0) { periodic = false; kprintf("[DBG] periodic frame log off\n"); }
     else if (strcmp(cmd, "help") == 0)   cmd_help();
