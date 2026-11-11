@@ -702,8 +702,33 @@ void app_open_help(void) {
 
 /* ---- System monitor ------------------------------------------------------ */
 
+#define SYSINFO_ROWS 12
+
+typedef struct {
+    int      sel_pid;                /* 0 = nothing selected                */
+    int      row_count;              /* live rows in rows[]/row_pids[]      */
+    uint64_t last_ms;                /* timestamp of the last 1 Hz refresh   */
+    rect_t   rows[SYSINFO_ROWS];     /* hit-test rects, surface-local        */
+    pid_t    row_pids[SYSINFO_ROWS]; /* pid behind each hit-test row         */
+    rect_t   kill_btn;
+} sysinfo_state_t;
+
+static sysinfo_state_t *sysinfo_of(wm_window_t *w) {
+    return (sysinfo_state_t *)w->user;
+}
+
+/* Repaint at most once per second so the counters and the table live-update. */
+static void sysinfo_autorefresh(wm_window_t *w, sysinfo_state_t *st) {
+    uint64_t now = timer_get_ms64();
+    if (now - st->last_ms >= 1000) {
+        st->last_ms = now;
+        wm_invalidate(w);
+    }
+}
+
 static void sysinfo_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
-    (void)w;
+    sysinfo_state_t *st = sysinfo_of(w);
+    if (!st) return;
     surface_fill_rect(s, c, TH_SURFACE_ALT);
     int pad = 20;
     rect_t p = { c->x + pad, c->y + pad, c->w - pad * 2, c->h - pad * 2 };
@@ -722,6 +747,20 @@ static void sysinfo_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     ui_cat_num(buf, sizeof(buf), total, " MiB");
     y = kv_line(s, y, "Physical memory", buf, p.x + 16, p.w - 32);
 
+    /* Memory usage bar: track, percentage fill, label on the right */
+    int pct = (total > 0) ? (int)((used * 100) / total) : 0;
+    rect_t bar = { p.x + 16, y + 3, p.w - 32 - 64, 12 };
+    surface_rounded_fill(s, &bar, 6, TH_BORDER);
+    rect_t fill = { bar.x + 1, bar.y + 1, (bar.w - 2) * pct / 100, bar.h - 2 };
+    if (fill.w > 0)
+        surface_rounded_fill(s, &fill, 5, pct >= 85 ? TH_TERM_ERR : TH_ACCENT_PRIMARY);
+    char pcb[16];
+    ui_utoa((uint64_t)pct, pcb, sizeof(pcb));
+    strcat(pcb, "%");
+    text_draw(s, font_mono(), p.x + p.w - 16 - text_width(font_mono(), pcb), y + 1, pcb,
+              pct >= 85 ? TH_TERM_ERR : TH_TEXT_SECONDARY);
+    y += 12 + 8;
+
     uint32_t secs = timer_get_seconds();
     ui_strcpy(buf, sizeof(buf), "");
     ui_cat_num(buf, sizeof(buf), secs / 3600, "h ");
@@ -734,14 +773,21 @@ static void sysinfo_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     y += 24;
     text_draw(s, font_mono(), p.x + 16, y, "  PID  STATE       NAME", TH_TEXT_SECONDARY);
     y += 20;
-    for (int i = 0; i < 12 && y < p.y + p.h - 30; i++) {
+    st->row_count = 0;
+    for (int i = 0; i < SYSINFO_ROWS && y < p.y + p.h - 44; i++) {
         process_t *p2 = process_get_by_pid(i + 1);
         if (!p2) continue;
-        const char *st = p2->state == PROC_RUNNING ? "running"
-                       : p2->state == PROC_READY    ? "ready"
-                       : p2->state == PROC_BLOCKED  ? "blocked"
-                       : p2->state == PROC_SLEEPING ? "sleeping"
-                       : p2->state == PROC_ZOMBIE   ? "zombie" : "other";
+        rect_t row = { p.x + 16, y - 2, p.w - 32, 18 };
+        bool sel = (st->sel_pid == p2->pid);
+        if (sel) {
+            surface_rounded_fill(s, &row, 4, TH_SELECTION);
+            surface_rounded_outline(s, &row, 4, TH_ACCENT_PRIMARY, 1);
+        }
+        const char *st_name = p2->state == PROC_RUNNING ? "running"
+                           : p2->state == PROC_READY    ? "ready"
+                           : p2->state == PROC_BLOCKED  ? "blocked"
+                           : p2->state == PROC_SLEEPING ? "sleeping"
+                           : p2->state == PROC_ZOMBIE   ? "zombie" : "other";
         char pid[8];
         ui_utoa((uint64_t)p2->pid, pid, sizeof(pid));
         char line[96];
@@ -749,26 +795,75 @@ static void sysinfo_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
         for (int i2 = 0; i2 < 5; i2++) line[n++] = ' ';
         for (int i2 = 0; pid[i2] && n < 20; i2++) line[n++] = pid[i2];
         while (n < 22) line[n++] = ' ';
-        for (int i2 = 0; st[i2] && n < 34; i2++) line[n++] = st[i2];
+        for (int i2 = 0; st_name[i2] && n < 34; i2++) line[n++] = st_name[i2];
         while (n < 36) line[n++] = ' ';
         for (int i2 = 0; p2->name[i2] && n < 90; i2++) line[n++] = p2->name[i2];
         line[n] = 0;
         color_t col = p2->is_user ? TH_TEXT_PRIMARY : TH_TERM_WARN;
-        text_draw(s, font_mono(), p.x + 16, y, line, col);
+        text_draw(s, font_mono(), p.x + 20, y, line, col);
+        st->rows[st->row_count] = row;
+        st->row_pids[st->row_count] = p2->pid;
+        st->row_count++;
         y += 19;
     }
+
+    /* Kill button: armed once a killable (ring-3) process is selected */
+    rect_t btn = { p.x + p.w - 16 - 110, p.y + p.h - 36, 110, 26 };
+    st->kill_btn = btn;
+    process_t *victim = (st->sel_pid > 0) ? process_get_by_pid((pid_t)st->sel_pid) : NULL;
+    bool killable = (victim && victim->is_user);
+    surface_rounded_fill(s, &btn, 6, killable ? TH_BTN_CLOSE : TH_BORDER);
+    surface_rounded_outline(s, &btn, 6, TH_BORDER, 1);
+    const char *kl = "Kill";
+    int kw = text_width(font_bold(), kl);
+    text_draw(s, font_bold(), btn.x + (btn.w - kw) / 2, btn.y + 7, kl,
+              killable ? TH_TEXT_PRIMARY : TH_TEXT_MUTED);
+    text_draw(s, font_ui(), p.x + 16, p.y + p.h - 27,
+              "Click a row to select; Kill sends SIGKILL", TH_TEXT_SECONDARY);
 }
 
 static bool sysinfo_event(wm_window_t *w, const gui_event_t *e) {
+    sysinfo_state_t *st = sysinfo_of(w);
+    if (!st) return false;
+
     if (e->type == EV_MOUSE_DOWN || e->type == EV_MOUSE_MOVE)
         wm_invalidate(w);
-    (void)e;
+
+    sysinfo_autorefresh(w, st);
+
+    if (e->type == EV_MOUSE_DOWN && e->button == 0) {
+        rect_t sc;
+        wm_client_screen_rect(w, &sc);
+        int lx = e->x - sc.x, ly = e->y - sc.y;
+
+        for (int i = 0; i < st->row_count; i++) {
+            if (rect_contains_point(&st->rows[i], lx, ly)) {
+                st->sel_pid = st->row_pids[i];
+                wm_invalidate(w);
+                return true;
+            }
+        }
+        if (rect_contains_point(&st->kill_btn, lx, ly)) {
+            process_t *victim = (st->sel_pid > 0)
+                              ? process_get_by_pid((pid_t)st->sel_pid) : NULL;
+            if (victim && victim->is_user)
+                process_kill(victim->pid, 9);   /* SIGKILL, as user/kill.c sends */
+            st->sel_pid = 0;
+            wm_invalidate(w);
+            return true;
+        }
+    }
+
     return false;
 }
 
 void app_open_sysinfo(void) {
     wm_window_t *w = wm_create("System Monitor", 220, 120, 520, 460);
     if (!w) return;
+    sysinfo_state_t *st = kzalloc(sizeof(sysinfo_state_t));
+    if (!st) return;
+    st->last_ms = timer_get_ms64();
+    w->user = st;
     w->paint = sysinfo_paint;
     w->event = sysinfo_event;
 }
@@ -779,28 +874,65 @@ typedef struct {
     char    display[32];
     int64_t acc;
     char    pending_op;
-    bool    clear_on_next;
+    bool    clear_on_next;      /* next digit starts a fresh operand */
     int     hover_idx;
 } calc_state_t;
 
-static const char *calc_btn_labels[20] = {
-    "C", "+/-", "%", "/",
-    "7", "8",   "9", "*",
-    "4", "5",   "6", "-",
-    "1", "2",   "3", "+",
-    "0", "00",  ".", "="
+#define CALC_COLS 4
+#define CALC_ROWS 6
+#define CALC_KEYS (CALC_COLS * CALC_ROWS)
+
+static const char *calc_btn_labels[CALC_KEYS] = {
+    "C",    "<-",   "^2",   "/",
+    "7",    "8",    "9",    "*",
+    "4",    "5",    "6",    "-",
+    "1",    "2",    "3",    "+",
+    "0",    "00",   ".",    "=",
+    "sqrt", "%",    "+/-",  "abs"
 };
 
-static void calc_eval(calc_state_t *st) {
-    int64_t rhs = 0;
+static int64_t calc_parse(const char *display) {
+    int64_t v = 0;
     int sign = 1, i = 0;
-    if (st->display[0] == '-') { sign = -1; i = 1; }
-    for (; st->display[i]; i++) {
-        if (st->display[i] >= '0' && st->display[i] <= '9') {
-            rhs = rhs * 10 + (st->display[i] - '0');
-        }
+    if (display[0] == '-') { sign = -1; i = 1; }
+    for (; display[i]; i++) {
+        if (display[i] >= '0' && display[i] <= '9')
+            v = v * 10 + (display[i] - '0');
     }
-    rhs *= sign;
+    return v * sign;
+}
+
+static void calc_format(calc_state_t *st, int64_t v) {
+    char buf[32];
+    ui_utoa((uint64_t)(v < 0 ? -v : v), buf, sizeof(buf));
+    if (v < 0) {
+        st->display[0] = '-';
+        ui_strcpy(st->display + 1, (int)sizeof(st->display) - 1, buf);
+    } else {
+        ui_strcpy(st->display, sizeof(st->display), buf);
+    }
+}
+
+/* Integer square root (bitwise descent) — no libm in the kernel. */
+static int64_t calc_isqrt(int64_t v) {
+    if (v <= 0) return 0;
+    int64_t root = 0;
+    int64_t bit = 1LL << 62;
+    while (bit > v) bit >>= 2;
+    while (bit != 0) {
+        if (v >= root + bit) {
+            v -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    return root;
+}
+
+static void calc_eval(calc_state_t *st) {
+    int64_t rhs = calc_parse(st->display);
 
     switch (st->pending_op) {
         case '+': st->acc += rhs; break;
@@ -810,15 +942,7 @@ static void calc_eval(calc_state_t *st) {
         default:  st->acc = rhs; break;
     }
 
-    /* Format back to display */
-    char buf[32];
-    ui_utoa((uint64_t)(st->acc < 0 ? -st->acc : st->acc), buf, sizeof(buf));
-    if (st->acc < 0) {
-        st->display[0] = '-';
-        ui_strcpy(st->display + 1, sizeof(st->display) - 1, buf);
-    } else {
-        ui_strcpy(st->display, sizeof(st->display), buf);
-    }
+    calc_format(st, st->acc);
     st->pending_op = 0;
     st->clear_on_next = true;
 }
@@ -833,6 +957,30 @@ static void calc_press(calc_state_t *st, const char *label) {
         st->clear_on_next = true;
         return;
     }
+    if (strcmp(label, "<-") == 0) {
+        int len = (int)strlen(st->display);
+        if (len > 1) {
+            st->display[len - 1] = 0;
+        } else if (st->display[0] != '0') {
+            ui_strcpy(st->display, sizeof(st->display), "0");
+        }
+        return;
+    }
+    if (strcmp(label, "^2") == 0) {
+        int64_t v = calc_parse(st->display);
+        if (v > -3037000500LL && v < 3037000500LL)   /* sqrt(INT64_MAX) bound */
+            calc_format(st, v * v);
+        return;
+    }
+    if (strcmp(label, "sqrt") == 0) {
+        calc_format(st, calc_isqrt(calc_parse(st->display)));
+        return;
+    }
+    if (strcmp(label, "abs") == 0) {
+        int64_t v = calc_parse(st->display);
+        calc_format(st, v < 0 ? -v : v);
+        return;
+    }
     if (strcmp(label, "+/-") == 0) {
         if (st->display[0] == '-') {
             char tmp[32];
@@ -841,38 +989,25 @@ static void calc_press(calc_state_t *st, const char *label) {
         } else if (strcmp(st->display, "0") != 0) {
             char tmp[32];
             tmp[0] = '-';
-            ui_strcpy(tmp + 1, sizeof(tmp) - 1, st->display);
+            ui_strcpy(tmp + 1, (int)sizeof(tmp) - 1, st->display);
             ui_strcpy(st->display, sizeof(st->display), tmp);
         }
         return;
     }
     if (strcmp(label, "%") == 0) {
-        int64_t v = 0;
-        for (int i = 0; st->display[i]; i++) {
-            if (st->display[i] >= '0' && st->display[i] <= '9')
-                v = v * 10 + (st->display[i] - '0');
-        }
-        v /= 100;
-        ui_utoa((uint64_t)v, st->display, sizeof(st->display));
+        calc_format(st, calc_parse(st->display) / 100);
         return;
     }
     if (strcmp(label, "=") == 0) {
         calc_eval(st);
         return;
     }
-    if (strcmp(label, "+") == 0 || strcmp(label, "-") == 0 ||
-        strcmp(label, "*") == 0 || strcmp(label, "/") == 0) {
-        if (st->pending_op) calc_eval(st);
-        else {
-            int64_t v = 0;
-            int sign = 1, i = 0;
-            if (st->display[0] == '-') { sign = -1; i = 1; }
-            for (; st->display[i]; i++) {
-                if (st->display[i] >= '0' && st->display[i] <= '9')
-                    v = v * 10 + (st->display[i] - '0');
-            }
-            st->acc = v * sign;
-        }
+    if (label[1] == 0 && (label[0] == '+' || label[0] == '-' ||
+                          label[0] == '*' || label[0] == '/')) {
+        /* Classic pending-op machine: a second operator in a row just swaps
+         * the pending op; otherwise the accumulated value folds into acc. */
+        if (st->pending_op && !st->clear_on_next) calc_eval(st);
+        else st->acc = calc_parse(st->display);
         st->pending_op = label[0];
         st->clear_on_next = true;
         return;
@@ -884,7 +1019,7 @@ static void calc_press(calc_state_t *st, const char *label) {
         st->clear_on_next = false;
     }
     int len = strlen(st->display);
-    if (len < 16) {
+    if (len < 16 && !(label[0] == '.' && strchr(st->display, '.'))) {
         strcat(st->display, label);
     }
 }
@@ -909,26 +1044,28 @@ static void calc_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     if (tx < disp_box.x + 28) tx = disp_box.x + 28;
     text_draw(s, font_bold(), tx, disp_box.y + 14, st->display, TH_TEXT_PRIMARY);
 
-    /* 4x5 Button Grid */
+    /* 4x6 Button Grid (bottom row is the scientific strip) */
     int start_y = c->y + 70;
     int gap = 6;
-    int bw = (c->w - 24 - 3 * gap) / 4;
-    int bh = (c->h - 70 - 12 - 4 * gap) / 5;
+    int bw = (c->w - 24 - (CALC_COLS - 1) * gap) / CALC_COLS;
+    int bh = (c->h - 70 - 12 - (CALC_ROWS - 1) * gap) / CALC_ROWS;
 
-    for (int idx = 0; idx < 20; idx++) {
-        int row = idx / 4;
-        int col = idx % 4;
+    for (int idx = 0; idx < CALC_KEYS; idx++) {
+        int row = idx / CALC_COLS;
+        int col = idx % CALC_COLS;
         rect_t br = {
             c->x + 12 + col * (bw + gap),
             start_y + row * (bh + gap),
             bw, bh
         };
 
-        bool is_op = (col == 3 || strcmp(calc_btn_labels[idx], "=") == 0);
+        bool is_op  = (col == CALC_COLS - 1);
         bool is_top = (row == 0);
+        bool is_sci = (row == CALC_ROWS - 1);
         bool hover = (st->hover_idx == idx);
 
         color_t bg = is_op ? (hover ? RGB(0x38, 0x8B, 0xFD) : RGB(0x1F, 0x6F, 0xEB))
+                   : is_sci ? (hover ? RGB(0x35, 0x3F, 0x52) : RGB(0x26, 0x2E, 0x3D))
                    : is_top ? (hover ? RGB(0x40, 0x4B, 0x5E) : RGB(0x2E, 0x36, 0x46))
                    : (hover ? RGB(0x2F, 0x39, 0x4A) : RGB(0x1E, 0x24, 0x31));
 
@@ -937,8 +1074,8 @@ static void calc_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
 
         const char *lbl = calc_btn_labels[idx];
         int lw = text_width(font_bold(), lbl);
-        color_t tc = is_op ? TH_TEXT_PRIMARY : TH_TEXT_PRIMARY;
-        text_draw(s, font_bold(), br.x + (br.w - lw) / 2, br.y + (br.h - 14) / 2, lbl, tc);
+        text_draw(s, font_bold(), br.x + (br.w - lw) / 2, br.y + (br.h - 14) / 2, lbl,
+                  TH_TEXT_PRIMARY);
     }
 }
 
@@ -949,15 +1086,15 @@ static bool calc_event(wm_window_t *w, const gui_event_t *e) {
 
     int start_y = c.y + 70;
     int gap = 6;
-    int bw = (c.w - 24 - 3 * gap) / 4;
-    int bh = (c.h - 70 - 12 - 4 * gap) / 5;
+    int bw = (c.w - 24 - (CALC_COLS - 1) * gap) / CALC_COLS;
+    int bh = (c.h - 70 - 12 - (CALC_ROWS - 1) * gap) / CALC_ROWS;
 
     if (e->type == EV_MOUSE_MOVE) {
         int old_hover = st->hover_idx;
         st->hover_idx = -1;
-        for (int idx = 0; idx < 20; idx++) {
-            int row = idx / 4;
-            int col = idx % 4;
+        for (int idx = 0; idx < CALC_KEYS; idx++) {
+            int row = idx / CALC_COLS;
+            int col = idx % CALC_COLS;
             rect_t br = { c.x + 12 + col * (bw + gap), start_y + row * (bh + gap), bw, bh };
             if (rect_contains_point(&br, e->x, e->y)) {
                 st->hover_idx = idx;
@@ -969,9 +1106,9 @@ static bool calc_event(wm_window_t *w, const gui_event_t *e) {
     }
 
     if (e->type == EV_MOUSE_DOWN && e->button == 0) {
-        for (int idx = 0; idx < 20; idx++) {
-            int row = idx / 4;
-            int col = idx % 4;
+        for (int idx = 0; idx < CALC_KEYS; idx++) {
+            int row = idx / CALC_COLS;
+            int col = idx % CALC_COLS;
             rect_t br = { c.x + 12 + col * (bw + gap), start_y + row * (bh + gap), bw, bh };
             if (rect_contains_point(&br, e->x, e->y)) {
                 calc_press(st, calc_btn_labels[idx]);
@@ -994,12 +1131,22 @@ static bool calc_event(wm_window_t *w, const gui_event_t *e) {
             wm_invalidate(w);
             return true;
         }
+        if (e->ascii == '.') {
+            calc_press(st, ".");
+            wm_invalidate(w);
+            return true;
+        }
         if (e->ascii == '=' || e->keycode == GUIKEY_ENTER) {
             calc_press(st, "=");
             wm_invalidate(w);
             return true;
         }
-        if (e->keycode == GUIKEY_BACKSPACE || e->ascii == 'c' || e->ascii == 'C') {
+        if (e->keycode == GUIKEY_BACKSPACE) {
+            calc_press(st, "<-");
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->ascii == 'c' || e->ascii == 'C') {
             calc_press(st, "C");
             wm_invalidate(w);
             return true;
