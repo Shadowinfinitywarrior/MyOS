@@ -1,5 +1,27 @@
 # MyOS — STATUS (running log)
 
+## Phase 3.6a — NOTIFICATION CENTER + LOCK SCREEN USER LIST (2026-11-11)
+- gui/desktop.c: notification history ring buffer (NOTIF_HISTORY_MAX 16) appended by
+  desktop_show_notification; a notification-center panel (theme tokens only: opaque
+  ui_render_panel surface + 1px border, TH_* colors, 1px accent edge per entry)
+  lists the newest entries (title + message + HH:MM, newest first) with a
+  "Clear all" row. Opened by the tray bell click or Super+H; Esc / outside click
+  dismisses; Up/Down move the hot row (list wraps to "Clear all"), Enter on
+  "Clear all" empties the history. The live toast steps aside while the center is
+  open and the bell badge is now driven by history (not just the live toast).
+  Serial evidence: "[NOTIF] history=N title=...", "center open entries=N",
+  "history cleared".
+- gui/login.c: lock screen shows the auth users table as selectable rows
+  (up to 4 visible, scrolls past that). Up/Down move the selection (wrapping),
+  Enter on the list jumps to the password field, Tab cycles list/password/Sign In,
+  Enter on the password signs in the selected account. A single user is still
+  rendered and preselected. Card geometry is computed by one login_layout()
+  helper shared by render/hit-testing, and the account count is folded into the
+  cached-background signature so the card resizes if the account list changes.
+- Verified: gcc -ffreestanding ... -Werror -fsyntax-only on gui/desktop.c and
+  gui/login.c, clean. QEMU screendumps/serial for this slice NOT YET CAPTURED
+  (bounded scope: no full build, no QEMU in this pass) — verification pending.
+
 ## Wave 1 (2026-11-11) — kickoff
 - Environment verified: qemu-system-x86_64, gcc, nasm, make, xorriso, mtools, socat/nc TBD.
   No X server → QEMU runs `-display none`; screendumps via QMP/monitor (native 1024x768 = 100%).

@@ -73,6 +73,288 @@ typedef struct {
 
 static desktop_toast_t current_toast = { "", "", 0, 0, false };
 
+/* ---- Notification center history (ring buffer) -------------------------- */
+
+#define NOTIF_HISTORY_MAX 16
+#define NC_W               320
+#define NC_ROW_H           46
+#define NC_VISIBLE         6
+
+typedef struct {
+    char     title[32];
+    char     msg[64];
+    char     time[16];
+    color_t  accent;
+    bool     used;
+} notif_entry_t;
+
+static notif_entry_t notif_history[NOTIF_HISTORY_MAX];
+/* The shared pixel/text helpers live further down in this file. */
+static void draw_round_rect(uint32_t *bb, int stride, const rect_t *r, int radius,
+                            color_t c, int alpha);
+static void draw_round_outline(uint32_t *bb, int stride, const rect_t *r, int radius,
+                               color_t c, int width, int alpha);
+static void draw_text_bb(uint32_t *bb, int stride, const baked_font_t *f, int x, int y,
+                         const char *str, color_t c);
+static int  notif_count;               /* valid entries (<= NOTIF_HISTORY_MAX)  */
+static int  notif_head;                /* next write slot                      */
+static int  notif_scroll;              /* first visible row (0 = newest)       */
+static bool notif_center_open;
+static int  notif_center_hot = -1;     /* -1 none, 0..count-1 entry, ==count Clear all */
+static rect_t notif_center_rect;       /* last painted panel, for close damage */
+
+/* "HH:MM" (IST), built without libc formatting. */
+static void notif_time_str(char *out, int cap) {
+    if (!out || cap <= 0) return;
+    if (cap < 6) { out[0] = '\0'; return; }
+    datetime_t t;
+    rtc_get_time(&t);
+    int total = (int)t.hour * 60 + (int)t.minute + 330;
+    int hh = (total / 60) % 24;
+    int mm = total % 60;
+    out[0] = (char)('0' + hh / 10);
+    out[1] = (char)('0' + hh % 10);
+    out[2] = ':';
+    out[3] = (char)('0' + mm / 10);
+    out[4] = (char)('0' + mm % 10);
+    out[5] = '\0';
+}
+
+static void notif_append(const char *title, const char *msg, color_t accent) {
+    if (!title || !msg) return;
+    notif_entry_t *e = &notif_history[notif_head];
+    ui_strcpy(e->title, sizeof(e->title), title);
+    ui_strcpy(e->msg, sizeof(e->msg), msg);
+    notif_time_str(e->time, sizeof(e->time));
+    e->accent = accent;
+    e->used = true;
+    notif_head = (notif_head + 1) % NOTIF_HISTORY_MAX;
+    if (notif_count < NOTIF_HISTORY_MAX) notif_count++;
+    notif_scroll = 0;
+    kprintf("[NOTIF] history=%d title=%s\n", notif_count, e->title);
+}
+
+static void notif_clear_all(void) {
+    for (int i = 0; i < NOTIF_HISTORY_MAX; i++) notif_history[i].used = false;
+    notif_count = 0;
+    notif_head = 0;
+    notif_scroll = 0;
+    notif_center_hot = -1;
+    kprintf("[NOTIF] history cleared\n");
+}
+
+/* Newest-first display index -> ring slot. */
+static int notif_slot(int i) {
+    if (i < 0 || i >= notif_count) return -1;
+    int newest = (notif_head - 1 + NOTIF_HISTORY_MAX) % NOTIF_HISTORY_MAX;
+    return (newest - i + NOTIF_HISTORY_MAX) % NOTIF_HISTORY_MAX;
+}
+
+static int notif_visible_rows(void) {
+    int n = notif_count - notif_scroll;
+    if (n > NC_VISIBLE) n = NC_VISIBLE;
+    if (n < 0) n = 0;
+    return n;
+}
+
+static int nc_panel_x(void) {
+    int x = scr_w - NC_W - 12;
+    if (x < 8) x = 8;
+    return x;
+}
+
+static void notif_center_layout(void) {
+    int vis = notif_visible_rows();
+    notif_center_rect.w = NC_W;
+    notif_center_rect.h = 46 + vis * NC_ROW_H + 30 + 8;
+    notif_center_rect.x = nc_panel_x();
+    notif_center_rect.y = topbar_h + 8;
+}
+
+static void notif_center_open_center(void) {
+    notif_center_layout();
+    notif_center_open = true;
+    notif_center_hot = -1;
+    kprintf("[NOTIF] center open entries=%d\n", notif_count);
+}
+
+static void notif_center_toggle(void) {
+    if (notif_center_open) {
+        notif_center_open = false;
+        fb_add_damage(notif_center_rect.x - 4, notif_center_rect.y - 4,
+                      notif_center_rect.w + 8, notif_center_rect.h + 8);
+        kprintf("[NOTIF] center closed\n");
+    } else {
+        notif_center_open_center();
+    }
+}
+
+static void nc_keep_visible(void) {
+    if (notif_center_hot < 0 || notif_center_hot >= notif_count) return;
+    if (notif_center_hot < notif_scroll) notif_scroll = notif_center_hot;
+    if (notif_center_hot >= notif_scroll + NC_VISIBLE)
+        notif_scroll = notif_center_hot - NC_VISIBLE + 1;
+    if (notif_scroll < 0) notif_scroll = 0;
+}
+
+static rect_t nc_row_rect(int i) {
+    rect_t r = { notif_center_rect.x + 8,
+                 notif_center_rect.y + 46 + i * NC_ROW_H,
+                 NC_W - 16, NC_ROW_H - 6 };
+    return r;
+}
+
+static rect_t nc_clear_rect(void) {
+    int vis = notif_visible_rows();
+    rect_t r = { notif_center_rect.x + 8,
+                 notif_center_rect.y + 46 + vis * NC_ROW_H,
+                 NC_W - 16, 26 };
+    return r;
+}
+
+static bool notif_center_event(const gui_event_t *e) {
+    if (!notif_center_open || !e) return false;
+
+    if (e->type == EV_KEY_DOWN) {
+        if (e->keycode == GUIKEY_ESCAPE) { notif_center_toggle(); return true; }
+        if (e->keycode == GUIKEY_UP) {
+            if (notif_center_hot <= 0) notif_center_hot = notif_count;
+            else notif_center_hot--;
+            nc_keep_visible();
+            return true;
+        }
+        if (e->keycode == GUIKEY_DOWN) {
+            if (notif_center_hot >= notif_count) notif_center_hot = 0;
+            else notif_center_hot++;
+            nc_keep_visible();
+            return true;
+        }
+        if (e->keycode == GUIKEY_ENTER || e->ascii == '\r') {
+            if (notif_center_hot == notif_count) {
+                notif_clear_all();
+                notif_center_layout();
+                notif_center_open = false;
+                fb_add_damage(notif_center_rect.x - 4, notif_center_rect.y - 4,
+                              notif_center_rect.w + 8, notif_center_rect.h + 8);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    if (e->type == EV_MOUSE_MOVE) {
+        bool inside = rect_contains_point(&notif_center_rect, e->x, e->y);
+        if (!inside) return false;
+        int hit = -1;
+        int vis = notif_visible_rows();
+        for (int i = 0; i < vis; i++) {
+            rect_t r = nc_row_rect(i);
+            if (rect_contains_point(&r, e->x, e->y)) { hit = notif_scroll + i; break; }
+        }
+        if (hit < 0) {
+            rect_t clr = nc_clear_rect();
+            if (rect_contains_point(&clr, e->x, e->y)) hit = notif_count;
+        }
+        if (hit >= 0) notif_center_hot = hit;
+        return true;
+    }
+
+    if (e->type == EV_MOUSE_DOWN) {
+        if (!rect_contains_point(&notif_center_rect, e->x, e->y)) {
+            notif_center_toggle();      /* outside click dismisses */
+            return false;
+        }
+        int vis = notif_visible_rows();
+        for (int i = 0; i < vis; i++) {
+            rect_t r = nc_row_rect(i);
+            if (rect_contains_point(&r, e->x, e->y)) {
+                notif_center_hot = notif_scroll + i;
+                return true;
+            }
+        }
+        rect_t clr = nc_clear_rect();
+        if (rect_contains_point(&clr, e->x, e->y)) {
+            notif_center_hot = notif_count;
+            notif_clear_all();
+            notif_center_layout();
+            notif_center_open = false;
+            fb_add_damage(notif_center_rect.x - 4, notif_center_rect.y - 4,
+                          notif_center_rect.w + 8, notif_center_rect.h + 8);
+            return true;
+        }
+        return true;
+    }
+
+    return false;
+}
+
+static void draw_notif_center(uint32_t *bb, int stride) {
+    if (!notif_center_open) return;
+    rect_t body = notif_center_rect;
+    ui_render_panel(bb, stride, &body);
+
+    draw_text_bb(bb, stride, font_bold(), body.x + 12, body.y + 8,
+                 "Notifications", TH_TEXT_PRIMARY);
+    char sub[40];
+    if (notif_count == 0) {
+        ui_strcpy(sub, sizeof(sub), "Nothing to show");
+    } else {
+        ui_strcpy(sub, sizeof(sub), "");
+        ui_cat_num(sub, sizeof(sub), (uint64_t)notif_count,
+                   notif_count == 1 ? " notification" : " notifications");
+    }
+    draw_text_bb(bb, stride, font_ui(), body.x + 12, body.y + 26, sub, TH_TEXT_MUTED);
+    if (notif_count > NC_VISIBLE) {
+        char pos[24];
+        ui_strcpy(pos, sizeof(pos), "");
+        ui_cat_num(pos, sizeof(pos), (uint64_t)(notif_scroll + 1), "-");
+        ui_cat_num(pos, sizeof(pos),
+                   (uint64_t)(notif_scroll + notif_visible_rows()), "/");
+        ui_cat_num(pos, sizeof(pos), (uint64_t)notif_count, "");
+        int pw = text_width(font_ui(), pos);
+        draw_text_bb(bb, stride, font_ui(), body.x + body.w - 12 - pw, body.y + 26,
+                     pos, TH_TEXT_MUTED);
+    }
+
+    int vis = notif_visible_rows();
+    for (int i = 0; i < vis; i++) {
+        int slot = notif_slot(notif_scroll + i);
+        if (slot < 0) continue;
+        notif_entry_t *en = &notif_history[slot];
+        rect_t r = nc_row_rect(i);
+        bool hot = (notif_scroll + i == notif_center_hot);
+        draw_round_rect(bb, stride, &r, 6,
+                        hot ? TH_SELECTION : TH_SURFACE_ALT, 255);
+        draw_round_outline(bb, stride, &r, 6,
+                           hot ? TH_ACCENT_PRIMARY : TH_BORDER, 1, 255);
+        rect_t bar = { r.x + 4, r.y + 4, 3, r.h - 8 };
+        draw_round_rect(bb, stride, &bar, 1, en->accent, 255);
+        draw_text_bb(bb, stride, font_bold(), r.x + 12, r.y + 3, en->title,
+                     TH_TEXT_PRIMARY);
+        draw_text_bb(bb, stride, font_ui(), r.x + 12, r.y + 20, en->msg,
+                     TH_TEXT_MUTED);
+        int tw = text_width(font_ui(), en->time);
+        draw_text_bb(bb, stride, font_ui(), r.x + r.w - 8 - tw, r.y + 3,
+                     en->time, TH_TEXT_MUTED);
+    }
+
+    if (notif_count == 0) {
+        const char *empty = "No notifications yet";
+        int ew = text_width(font_ui(), empty);
+        draw_text_bb(bb, stride, font_ui(), body.x + (body.w - ew) / 2,
+                     body.y + 60, empty, TH_TEXT_MUTED);
+    }
+
+    rect_t cl = nc_clear_rect();
+    bool cl_hot = (notif_center_hot == notif_count);
+    draw_round_rect(bb, stride, &cl, 6, cl_hot ? TH_BTN_HOVER : TH_SURFACE_ALT, 255);
+    draw_round_outline(bb, stride, &cl, 6, TH_BORDER, 1, 255);
+    draw_text_bb(bb, stride, font_bold(), cl.x + 10, cl.y + 5, "Clear all",
+                 TH_TEXT_PRIMARY);
+
+    fb_add_damage(body.x - 4, body.y - 4, body.w + 8, body.h + 8);
+}
+
 int desktop_workarea_bottom(void) { return workarea_bottom; }
 
 /* ---- app registry -------------------------------------------------------- */
@@ -755,10 +1037,14 @@ void desktop_show_notification(const char *title, const char *msg, color_t accen
     current_toast.expire_s = timer_get_seconds() + 4; /* Display for 4 seconds */
     current_toast.active = true;
     speaker_play_chime();
+    notif_append(title, msg, accent);
     fb_add_damage(scr_w - 320, 40, 310, 80);
 }
 
 static void draw_notifications(uint32_t *bb, int stride) {
+    /* The notification center lists the same entries, so the live toast steps
+     * aside while it is open. */
+    if (notif_center_open) return;
     if (!current_toast.active) return;
     uint32_t now = timer_get_seconds();
     if (now >= current_toast.expire_s) {
@@ -885,14 +1171,15 @@ static void draw_top_bar(uint32_t *bb, int stride) {
     hit_bell_x0 = cur_rx;
     hit_bell_x1 = cur_rx + 20;
     int bell_cx = cur_rx + 8, bell_cy = bar_y + 11;
-    color_t bell_col = current_toast.active ? RGB(255, 200, 60) : RGB(180, 200, 230);
+    bool bell_badge = current_toast.active || notif_count > 0;
+    color_t bell_col = bell_badge ? RGB(255, 200, 60) : RGB(180, 200, 230);
     px(bb, stride, bell_cx, bell_cy - 4, bell_col);
     for (int dx = -2; dx <= 2; dx++) px(bb, stride, bell_cx + dx, bell_cy - 2, bell_col);
     for (int dx = -3; dx <= 3; dx++) px(bb, stride, bell_cx + dx, bell_cy, bell_col);
     for (int dx = -4; dx <= 4; dx++) px(bb, stride, bell_cx + dx, bell_cy + 2, bell_col);
     px(bb, stride, bell_cx, bell_cy + 4, bell_col);
-    /* Small badge dot if active toast */
-    if (current_toast.active) {
+    /* Badge dot while any notification history (or a live toast) exists */
+    if (bell_badge) {
         rect_t bdot = { bell_cx + 3, bell_cy - 4, 4, 4 };
         draw_round_rect(bb, stride, &bdot, 2, RGB(255, 75, 95), 255);
     }
@@ -1589,6 +1876,12 @@ void desktop_init(int w, int h) {
     lnav_hot = -1;
     wallpaper_done = false;
     icon_count = 0;
+    notif_count = 0;
+    notif_head = 0;
+    notif_scroll = 0;
+    notif_center_open = false;
+    notif_center_hot = -1;
+    for (int i = 0; i < NOTIF_HISTORY_MAX; i++) notif_history[i].used = false;
 
     auth_init();
     term_register_service();
@@ -1767,14 +2060,9 @@ static bool desktop_click(int x, int y) {
             login_lock();
             return true;
         }
-        /* Notification bell click */
+        /* Notification bell click toggles the notification center */
         if (x >= hit_bell_x0 && x < hit_bell_x1) {
-            if (current_toast.active) {
-                current_toast.active = false;
-                fb_add_damage(scr_w - 320, 40, 310, 80);
-            } else {
-                desktop_show_notification("MyOS Notification", "Desktop running normally", RGB(101, 217, 255));
-            }
+            notif_center_toggle();
             return true;
         }
         /* User profile click locks screen */
@@ -1852,6 +2140,7 @@ void desktop_tick(void) {
     input_pump();
     /* If system is locked, route all interaction to the login screen */
     if (login_is_locked()) {
+        notif_center_open = false;   /* desktop overlay does not survive a lock */
         bool need = !wallpaper_done;
         gui_event_t ev;
         while (input_poll(&ev)) {
@@ -1919,6 +2208,7 @@ void desktop_tick(void) {
                 if (wg_popup_event(pops[i], &ev)) continue;
             }
         }
+        if (notif_center_event(&ev)) continue;
         if (ev.type == EV_KEY_DOWN || ev.type == EV_MOUSE_MOVE ||
             ev.type == EV_MOUSE_DOWN) {
             if (g_menu_bar && g_menu_bar_win && g_menu_bar_win->visible &&
@@ -2027,7 +2317,7 @@ void desktop_tick(void) {
                 dock_activate(ev.keycode - KEY_1);
                 continue;
             }
-            /* Tray popups: Super+V/N/B/C */
+            /* Tray popups: Super+V/N/B/C, notification center: Super+H */
             if ((ev.modifiers & KMOD_META) &&
                 (ev.keycode == KEY_V || ev.keycode == KEY_N ||
                  ev.keycode == KEY_B || ev.keycode == KEY_C)) {
@@ -2036,6 +2326,11 @@ void desktop_tick(void) {
                             ev.keycode == KEY_B ? 2 : 3;
                 tray_open(which, fb_get_info()->width - WG_POPUP_W - 10,
                           topbar_h + 8);
+                continue;
+            }
+            if ((ev.modifiers & KMOD_META) && ev.keycode == KEY_H) {
+                tray_close_all();
+                notif_center_toggle();
                 continue;
             }
             if ((ev.modifiers & KMOD_ALT) && ev.keycode == KEY_TAB) {
@@ -2111,6 +2406,7 @@ void desktop_tick(void) {
     draw_dock(bb, stride);
     draw_menu(bb, stride);
     draw_notifications(bb, stride);
+    if (notif_center_open) draw_notif_center(bb, stride);
 
     /* Screen-space overlays (tray popups, menu bar) draw through one surface
      * that wraps the back buffer so menu-bar/popup internals never clip. */

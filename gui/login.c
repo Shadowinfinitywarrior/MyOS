@@ -1,6 +1,7 @@
 #include "login.h"
 #include "theme.h"
 #include "logo.h"
+#include "util.h"
 #include "theme.h"
 #include "text.h"
 #include "cursor.h"
@@ -20,10 +21,105 @@ static bool in_storage_load = false;
 /* Login screen UI state */
 static char input_user[AUTH_NAME_MAX] = "";
 static char input_pass[AUTH_PASS_MAX] = "";
-static int focused_field = 0; /* 0 = username, 1 = password, 2 = sign in button */
+static int focused_field = 0; /* 0 = user list, 1 = password, 2 = sign in button */
 static char error_message[64] = "";
 static uint32_t error_time = 0;
 static bool button_hover = false;
+
+/* ---- Lock screen user list (rows come from the auth users table) -------- */
+
+#define LOGIN_CARD_W   400
+#define LOGIN_ROW_H    30
+#define LOGIN_ROWS_VIS 4
+
+static char login_users[AUTH_MAX_USERS][AUTH_NAME_MAX];
+static int  login_user_count;
+static int  login_user_sel;      /* selected row index into login_users    */
+static int  login_list_scroll;   /* first visible row when the list wraps */
+
+static int login_vis_rows(void) {
+    int v = login_user_count;
+    if (v > LOGIN_ROWS_VIS) v = LOGIN_ROWS_VIS;
+    if (v < 1) v = 1;
+    return v;
+}
+
+static int login_max_scroll(void) {
+    int m = login_user_count - login_vis_rows();
+    return m < 0 ? 0 : m;
+}
+
+typedef struct {
+    rect_t card;
+    rect_t rows[LOGIN_ROWS_VIS];
+    int   row_count;
+    rect_t pass;
+    rect_t button;
+    int   err_y;
+} login_layout_t;
+
+static void login_layout(login_layout_t *L, int scr_w, int scr_h) {
+    int vis = login_vis_rows();
+    int card_h = 266 + vis * LOGIN_ROW_H;
+    int card_x = (scr_w - LOGIN_CARD_W) / 2;
+    int card_y = (scr_h - card_h) / 2 - 20;
+    if (card_y < 8) card_y = 8;
+    L->card.x = card_x;
+    L->card.y = card_y;
+    L->card.w = LOGIN_CARD_W;
+    L->card.h = card_h;
+
+    int rows_x = card_x + 40;
+    int rows_w = LOGIN_CARD_W - 80;
+    int rows_y = card_y + 146;
+    L->row_count = vis;
+    for (int i = 0; i < vis; i++) {
+        L->rows[i].x = rows_x;
+        L->rows[i].y = rows_y + i * LOGIN_ROW_H;
+        L->rows[i].w = rows_w;
+        L->rows[i].h = LOGIN_ROW_H - 4;
+    }
+
+    int inp_w = 300;
+    int inp_x = card_x + (LOGIN_CARD_W - inp_w) / 2;
+    int p_y = rows_y + vis * LOGIN_ROW_H + 12;
+    L->pass.x = inp_x;
+    L->pass.y = p_y;
+    L->pass.w = inp_w;
+    L->pass.h = 36;
+    L->button.x = inp_x;
+    L->button.y = p_y + 52;
+    L->button.w = inp_w;
+    L->button.h = 38;
+    L->err_y = p_y + 40;
+}
+
+static void login_users_refresh(void) {
+    login_user_count = auth_get_users(login_users, AUTH_MAX_USERS);
+    if (login_user_sel >= login_user_count)
+        login_user_sel = login_user_count - 1;
+    if (login_user_sel < 0) login_user_sel = 0;
+    if (login_list_scroll > login_max_scroll())
+        login_list_scroll = login_max_scroll();
+    if (login_list_scroll < 0) login_list_scroll = 0;
+    if (login_user_count > 0)
+        ui_strcpy(input_user, sizeof(input_user), login_users[login_user_sel]);
+}
+
+static void login_list_move(int delta) {
+    if (login_user_count <= 0) return;
+    login_user_sel += delta;
+    if (login_user_sel < 0) login_user_sel = login_user_count - 1;
+    if (login_user_sel >= login_user_count) login_user_sel = 0;
+    if (login_user_sel < login_list_scroll)
+        login_list_scroll = login_user_sel;
+    if (login_user_sel >= login_list_scroll + login_vis_rows())
+        login_list_scroll = login_user_sel - login_vis_rows() + 1;
+    if (login_list_scroll > login_max_scroll())
+        login_list_scroll = login_max_scroll();
+    if (login_list_scroll < 0) login_list_scroll = 0;
+    ui_strcpy(input_user, sizeof(input_user), login_users[login_user_sel]);
+}
 
 /* Initialize users with default credentials */
 void auth_init(void) {
@@ -38,10 +134,12 @@ void auth_init(void) {
 
     strncpy(current_user, "myos", AUTH_NAME_MAX - 1);
     system_locked = true;
-    focused_field = 0;
+    focused_field = 1;   /* password field: the user row is preselected */
     input_user[0] = '\0';
     input_pass[0] = '\0';
     error_message[0] = '\0';
+    login_user_sel = 0;
+    login_list_scroll = 0;
 
     /* Restore accounts from persistent storage */
     in_storage_load = true;
@@ -143,10 +241,23 @@ bool login_is_locked(void) {
 
 void login_lock(void) {
     system_locked = true;
-    input_user[0] = '\0';
     input_pass[0] = '\0';
     error_message[0] = '\0';
-    focused_field = 0;
+    /* Preselect the account that is currently signed in (or the first one). */
+    login_user_count = auth_get_users(login_users, AUTH_MAX_USERS);
+    login_user_sel = 0;
+    for (int i = 0; i < login_user_count; i++) {
+        if (strcmp(login_users[i], auth_get_current_user()) == 0) {
+            login_user_sel = i;
+            break;
+        }
+    }
+    login_list_scroll = 0;
+    if (login_user_sel >= login_max_scroll() + login_vis_rows())
+        login_user_sel = 0;
+    if (login_user_count > 0)
+        ui_strcpy(input_user, sizeof(input_user), login_users[login_user_sel]);
+    focused_field = 1;
 }
 
 void login_unlock(void) {
@@ -326,16 +437,17 @@ static uint32_t login_wallpaper_sig(uint32_t *bb, int stride, int w, int h) {
 /* Draw the wallpaper-independent static layers (tint, card, shadow, glint,
  * logo, titles) onto dst. */
 static void login_draw_static(uint32_t *dst, int dstride, int w, int h) {
+    login_users_refresh();
+    login_layout_t L;
+    login_layout(&L, w, h);
     rect_t screen = { 0, 0, w, h };
     draw_bb_round_rect(dst, dstride, w, h, &screen, 0, RGB(0x06, 0x09, 0x12), 170);
 
-    int card_w = 370, card_h = 350;
-    int card_x = (w - card_w) / 2;
-    int card_y = (h - card_h) / 2 - 20;
-    rect_t card = { card_x, card_y, card_w, card_h };
+    rect_t card = L.card;
     ui_render_panel(dst, dstride, &card);
 
 
+    int card_x = card.x, card_w = card.w, card_y = card.y;
     int logo_cx = card_x + card_w / 2;
     int logo_cy = card_y + 50;
     logo_draw_buffer(dst, dstride, w, h, logo_cx, logo_cy, 58);
@@ -360,6 +472,10 @@ static void login_draw_static(uint32_t *dst, int dstride, int w, int h) {
 void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
     if (!system_locked) return;
 
+    /* The card height follows the number of accounts, so the account list has
+     * to be known before the static layer (and its cache key) is computed. */
+    login_users_refresh();
+
     /* Keep the cache matched to the current screen size. */
     if (login_bg && (login_bg_w != scr_w || login_bg_h != scr_h)) {
         kfree(login_bg);
@@ -373,7 +489,8 @@ void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
 
     bool full = false;
     if (login_bg) {
-        uint32_t sig = login_wallpaper_sig(bb, stride, scr_w, scr_h);
+        uint32_t sig = login_wallpaper_sig(bb, stride, scr_w, scr_h) ^
+                       ((uint32_t)login_user_count * 2654435761u);
         if (!login_bg_valid || sig != login_bg_sig) {
             for (int y = 0; y < scr_h; y++)
                 memcpy(login_bg + (size_t)y * (size_t)scr_w,
@@ -395,40 +512,41 @@ void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
     }
 
     /* ---- dynamic layers: small, redrawn every frame ---- */
-    int card_w = 370, card_h = 350;
-    int card_x = (scr_w - card_w) / 2;
-    int card_y = (scr_h - card_h) / 2 - 20;
+    login_layout_t L;
+    login_layout(&L, scr_w, scr_h);
+    int card_w = L.card.w, card_x = L.card.x, card_y = L.card.y;
 
-    int inp_w = 290, inp_h = 36;
-    int inp_x = card_x + (card_w - inp_w) / 2;
-
-    /* Username Input Box: flat field */
-    int u_y = card_y + 155;
-    rect_t u_box = { inp_x, u_y, inp_w, inp_h };
-    bool u_focus = (focused_field == 0);
-    ui_render_field(bb, stride, &u_box);
-    if (u_focus) {
-        draw_bb_round_outline(bb, stride, scr_w, scr_h, &u_box, 8,
-                              TH_ACCENT_PRIMARY, 220);
-    }
-
-    /* Username text or placeholder */
-    if (input_user[0] == '\0') {
-        draw_bb_text(bb, stride, font_ui(), inp_x + 14, u_y + 10, scr_w, scr_h,
-                     "Username", RGB(0x60, 0x74, 0x94));
-    } else {
-        draw_bb_text(bb, stride, font_ui(), inp_x + 14, u_y + 10, scr_w, scr_h,
-                     input_user, RGB(0xFF, 0xFF, 0xFF));
-    }
-    if (u_focus && ((timer_get_ms() / 500) % 2 == 0)) {
-        int cx = inp_x + 14 + text_width(font_ui(), input_user);
-        rect_t cur = { cx, u_y + 8, 2, 20 };
-        draw_bb_round_rect(bb, stride, scr_w, scr_h, &cur, 0, RGB(0x58, 0xB5, 0xFF), 255);
+    /* User list rows: selectable accounts from the auth users table */
+    for (int i = 0; i < L.row_count; i++) {
+        int idx = login_list_scroll + i;
+        if (idx < 0 || idx >= login_user_count) continue;
+        rect_t *r = &L.rows[i];
+        bool sel = (idx == login_user_sel);
+        const char *name = login_users[idx];
+        draw_bb_round_rect(bb, stride, scr_w, scr_h, r, 6,
+                           sel ? TH_SELECTION : TH_SURFACE_ALT, 255);
+        draw_bb_round_outline(bb, stride, scr_w, scr_h, r, 6,
+                              sel ? TH_ACCENT_PRIMARY : TH_BORDER, 255);
+        rect_t av = { r->x + 8, r->y + 3, 20, 20 };
+        draw_bb_round_rect(bb, stride, scr_w, scr_h, &av, 10,
+                           sel ? TH_ACCENT_PRIMARY : TH_BORDER, 255);
+        char ini[2];
+        ini[0] = (name[0] >= 'a' && name[0] <= 'z') ? (char)(name[0] - 32) : name[0];
+        ini[1] = '\0';
+        draw_bb_text(bb, stride, font_bold(), av.x + 6, av.y + 2, scr_w, scr_h,
+                     ini, RGB(0xFF, 0xFF, 0xFF));
+        draw_bb_text(bb, stride, sel ? font_bold() : font_ui(),
+                     r->x + 36, r->y + 5, scr_w, scr_h, name,
+                     sel ? TH_TEXT_PRIMARY : TH_TEXT_MUTED);
+        if (sel) {
+            rect_t mk = { r->x + r->w - 16, r->y + 9, 8, 8 };
+            draw_bb_round_rect(bb, stride, scr_w, scr_h, &mk, 4,
+                               TH_ACCENT_PRIMARY, 255);
+        }
     }
 
     /* Password Input Box: flat field */
-    int p_y = u_y + 46;
-    rect_t p_box = { inp_x, p_y, inp_w, inp_h };
+    rect_t p_box = L.pass;
     bool p_focus = (focused_field == 1);
     ui_render_field(bb, stride, &p_box);
     if (p_focus) {
@@ -436,57 +554,59 @@ void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
                               TH_ACCENT_PRIMARY, 220);
     }
     if (input_pass[0] == '\0') {
-        draw_bb_text(bb, stride, font_ui(), inp_x + 14, p_y + 10, scr_w, scr_h,
+        draw_bb_text(bb, stride, font_ui(), p_box.x + 14, p_box.y + 10, scr_w, scr_h,
                      "Password", RGB(0x60, 0x74, 0x94));
     } else {
         /* Draw bullet dots */
         int pass_len = (int)strlen(input_pass);
-        int dot_x = inp_x + 14;
+        int dot_x = p_box.x + 14;
         for (int d = 0; d < pass_len && d < 24; d++) {
-            rect_t dot = { dot_x, p_y + 15, 6, 6 };
+            rect_t dot = { dot_x, p_box.y + 15, 6, 6 };
             draw_bb_round_rect(bb, stride, scr_w, scr_h, &dot, 3, RGB(0xFF, 0xFF, 0xFF), 255);
             dot_x += 10;
         }
     }
     if (p_focus && ((timer_get_ms() / 500) % 2 == 0)) {
-        int cx = inp_x + 14 + ((int)strlen(input_pass) * 10);
-        rect_t cur = { cx, p_y + 8, 2, 20 };
+        int cx = p_box.x + 14 + ((int)strlen(input_pass) * 10);
+        rect_t cur = { cx, p_box.y + 8, 2, 20 };
         draw_bb_round_rect(bb, stride, scr_w, scr_h, &cur, 0, RGB(0x58, 0xB5, 0xFF), 255);
     }
 
     /* Error Message display (if any) */
     if (error_message[0]) {
         int ew = text_width(font_ui(), error_message);
-        draw_bb_text(bb, stride, font_ui(), card_x + (card_w - ew) / 2, p_y + 40,
+        draw_bb_text(bb, stride, font_ui(), card_x + (card_w - ew) / 2, L.err_y,
                      scr_w, scr_h, error_message, RGB(0xFF, 0x5F, 0x56));
     }
 
     /* Sign In Button: flat accent button */
-    int btn_y = card_y + card_h - 56;
-    rect_t btn = { inp_x, btn_y, inp_w, 38 };
-    ui_render_button(bb, stride, &btn, "Sign In", font_bold(), button_hover, false, RGB(0xFF, 0xFF, 0xFF));
+    rect_t btn = L.button;
+    ui_render_button(bb, stride, &btn, "Sign In", font_bold(), button_hover,
+                     focused_field == 2, RGB(0xFF, 0xFF, 0xFF));
 
     /* Damage only what can change frame to frame: the full screen when the
      * cached background was just rebuilt, otherwise just the card interior that
-     * holds the input boxes, error text, button and caret. */
+     * holds the user rows, password box, error text, button and caret. */
     if (full) {
         fb_add_damage(0, 0, scr_w, scr_h);
     } else {
-        int dy = u_y - 8;
-        int dh = (card_y + card_h - 12) - dy;
+        int dy = L.rows[0].y - 10;
+        int dh = (card_y + L.card.h - 12) - dy;
         if (dy < 0) { dh += dy; dy = 0; }
         if (dh > 0) fb_add_damage(card_x, dy, card_w, dh);
     }
 }
 
 static void try_login(void) {
-    if (input_user[0] == '\0') {
-        strncpy(error_message, "Please enter username", sizeof(error_message) - 1);
-        focused_field = 0;
+    login_users_refresh();
+    if (login_user_count <= 0) {
+        strncpy(error_message, "No user accounts", sizeof(error_message) - 1);
         return;
     }
-    if (auth_validate(input_user, input_pass)) {
-        auth_set_current_user(input_user);
+    const char *u = login_users[login_user_sel];
+    if (auth_validate(u, input_pass)) {
+        auth_set_current_user(u);
+        ui_strcpy(input_user, sizeof(input_user), u);
         login_unlock();
     } else {
         strncpy(error_message, "Invalid username or password", sizeof(error_message) - 1);
@@ -504,35 +624,29 @@ bool login_handle_event(const gui_event_t *ev) {
     int scr_w = fb ? (int)fb->width : 1024;
     int scr_h = fb ? (int)fb->height : 768;
 
-    int card_w = 370, card_h = 350;
-    int card_x = (scr_w - card_w) / 2;
-    int card_y = (scr_h - card_h) / 2 - 20;
-
-    int inp_w = 290, inp_h = 36;
-    int inp_x = card_x + (card_w - inp_w) / 2;
-    int u_y = card_y + 155;
-    int p_y = u_y + 46;
-    int btn_y = card_y + card_h - 56;
-
-    rect_t u_box = { inp_x, u_y, inp_w, inp_h };
-    rect_t p_box = { inp_x, p_y, inp_w, inp_h };
-    rect_t btn = { inp_x, btn_y, inp_w, 38 };
+    login_users_refresh();
+    login_layout_t L;
+    login_layout(&L, scr_w, scr_h);
 
     if (ev->type == EV_MOUSE_MOVE) {
-        button_hover = rect_contains_point(&btn, ev->x, ev->y);
+        button_hover = rect_contains_point(&L.button, ev->x, ev->y);
         return true;
     }
 
     if (ev->type == EV_MOUSE_DOWN) {
-        if (rect_contains_point(&u_box, ev->x, ev->y)) {
-            focused_field = 0;
-            return true;
+        for (int i = 0; i < L.row_count; i++) {
+            int idx = login_list_scroll + i;
+            if (rect_contains_point(&L.rows[i], ev->x, ev->y)) {
+                if (idx < login_user_count) login_list_move(idx - login_user_sel);
+                focused_field = 0;
+                return true;
+            }
         }
-        if (rect_contains_point(&p_box, ev->x, ev->y)) {
+        if (rect_contains_point(&L.pass, ev->x, ev->y)) {
             focused_field = 1;
             return true;
         }
-        if (rect_contains_point(&btn, ev->x, ev->y)) {
+        if (rect_contains_point(&L.button, ev->x, ev->y)) {
             try_login();
             return true;
         }
@@ -541,42 +655,39 @@ bool login_handle_event(const gui_event_t *ev) {
     if (ev->type == EV_KEY_DOWN) {
         error_message[0] = '\0'; /* clear error on keypress */
 
-        if (ev->ascii == '\t' || ev->keycode == GUIKEY_DOWN) {
-            focused_field = (focused_field + 1) % 2;
+        if (ev->ascii == '\t') {
+            focused_field = (focused_field + 1) % 3;
             return true;
         }
+        /* Up/Down move the user selection */
         if (ev->keycode == GUIKEY_UP) {
-            focused_field = (focused_field + 1) % 2;
+            login_list_move(-1);
+            focused_field = 0;
+            return true;
+        }
+        if (ev->keycode == GUIKEY_DOWN) {
+            login_list_move(1);
+            focused_field = 0;
             return true;
         }
         if (ev->ascii == '\r' || ev->ascii == '\n') {
             if (focused_field == 0) {
-                focused_field = 1;
+                focused_field = 1;   /* Enter on the list -> go to the password */
             } else {
                 try_login();
             }
             return true;
         }
         if (ev->ascii == '\b' || ev->keycode == GUIKEY_BACKSPACE) {
-            if (focused_field == 0) {
-                int len = (int)strlen(input_user);
-                if (len > 0) input_user[len - 1] = '\0';
-            } else {
-                int len = (int)strlen(input_pass);
-                if (len > 0) input_pass[len - 1] = '\0';
-            }
+            int len = (int)strlen(input_pass);
+            if (len > 0) input_pass[len - 1] = '\0';
             return true;
         }
 
-        /* Printable character */
+        /* Printable character: the username comes from the selected row, so
+         * typing always goes to the password field. */
         if (ev->ascii >= 32 && ev->ascii <= 126) {
-            if (focused_field == 0) {
-                int len = (int)strlen(input_user);
-                if (len < AUTH_NAME_MAX - 2) {
-                    input_user[len] = (char)ev->ascii;
-                    input_user[len + 1] = '\0';
-                }
-            } else {
+            if (focused_field != 0) {
                 int len = (int)strlen(input_pass);
                 if (len < AUTH_PASS_MAX - 2) {
                     input_pass[len] = (char)ev->ascii;
