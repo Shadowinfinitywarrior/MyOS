@@ -17,6 +17,9 @@ void app_open_settings(void);   /* control center & system settings */
 void app_open_calendar(void);   /* interactive RTC calendar & date */
 void app_open_network(void);    /* WiFi, Bluetooth & Ethernet manager */
 void app_open_power(void);      /* Battery, charging & standby manager */
+void app_open_screenshot(void); /* framebuffer capture to /screens/<n>.ppm */
+void app_open_notes(void);      /* notes persisted under /home/notes/ */
+void app_open_diskusage(void);  /* per-directory VFS storage usage bars */
 
 /* Drag-and-drop target (gui/desktop.c drop hook): copy the file at the VFS
  * path `src` into the directory the Files window has open. If no Files window

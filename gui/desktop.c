@@ -453,6 +453,9 @@ static app_entry_t apps[] = {
     { "System",     "Processes & memory",         launch_sysinfo,    icon_monitor,    "/bin/ps" },
     { "Help",       "Shortcuts & guidance",      launch_help,       icon_help,       "/bin/help" },
     { "About",      "MyOS architecture",         launch_about,      icon_about,      NULL },
+    { "Screenshot", "Save the screen as a PPM",  app_open_screenshot, icon_about,    NULL },
+    { "Notes",      "Notes kept under /home",    app_open_notes,    icon_editor,     NULL },
+    { "Disk",       "Storage usage per folder",  app_open_diskusage, icon_files,     NULL },
 };
 
 #define APP_COUNT ((int)ARRAY_SIZE(apps))

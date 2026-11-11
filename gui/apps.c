@@ -2137,3 +2137,892 @@ void app_open_power(void) {
     w->event = power_event;
 }
 
+/* ---- Screenshot ----------------------------------------------------------- */
+
+/* There is no image encoder in the kernel, so a capture is stored as a plain
+ * P6 PPM (header followed by raw RGB triples) under /screens. The back buffer
+ * holds 32-bit XRGB pixels, which live in memory as B,G,R,X bytes on this
+ * little-endian target, so red and blue swap on the way into the file. */
+#define SHOT_DIR "/screens"
+
+typedef struct {
+    char path[96];       /* VFS path of the most recent capture   */
+    char status[96];     /* result of the last operation          */
+    int  count;          /* captures written by this window       */
+    int  hover;          /* 1 while the pointer is over Capture   */
+} shot_state_t;
+
+static void shot_say(shot_state_t *st, const char *msg) {
+    ui_strcpy(st->status, sizeof(st->status), msg);
+}
+
+/* First unused <n>.ppm slot in `dir` (finddir keeps this cheap). */
+static uint32_t shot_free_index(vfs_node_t *dir) {
+    for (uint32_t i = 1; i <= 999; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "%u.ppm", i);
+        if (!vfs_finddir(dir, name)) return i;
+    }
+    return 0;
+}
+
+static void shot_capture(shot_state_t *st) {
+    shot_say(st, "");
+
+    fb_info_t *info = fb_get_info();
+    uint32_t *bb = fb_get_backbuffer();
+    if (!info || !bb || info->bpp < 24 || !info->width || !info->height) {
+        shot_say(st, "No framebuffer available");
+        sound_play_click();
+        return;
+    }
+
+    int stride = fb_get_stride();
+    if (stride <= 0) stride = (int)info->width;
+    uint32_t w = info->width, h = info->height;
+
+    vfs_node_t *root = vfs_resolve_path("/");
+    vfs_node_t *dir = vfs_resolve_path(SHOT_DIR);
+    if (!dir && root) dir = ramfs_create_dir(root, "screens");
+    if (!dir) {
+        shot_say(st, "Cannot open /screens");
+        sound_play_click();
+        return;
+    }
+
+    uint32_t idx = shot_free_index(dir);
+    if (idx == 0) {
+        shot_say(st, "No free slot in /screens");
+        sound_play_click();
+        return;
+    }
+
+    char name[32];
+    snprintf(name, sizeof(name), "%u.ppm", idx);
+    vfs_node_t *file = ramfs_create_file(dir, name);
+    if (!file) {
+        snprintf(st->status, sizeof(st->status), "Cannot create %s", name);
+        sound_play_click();
+        return;
+    }
+
+    char header[48];
+    int hlen = snprintf(header, sizeof(header), "P6\n%u %u\n255\n", w, h);
+    if (ramfs_write(file, 0, (uint32_t)hlen, header) != hlen) {
+        shot_say(st, "Write failed");
+        sound_play_click();
+        return;
+    }
+
+    /* One row at a time: a full-frame buffer would be three bytes per pixel
+     * of heap on top of the same amount inside the file. */
+    uint32_t row_bytes = w * 3;
+    uint8_t *row = kmalloc(row_bytes);
+    if (!row) {
+        shot_say(st, "Out of memory");
+        sound_play_click();
+        return;
+    }
+
+    for (uint32_t y = 0; y < h; y++) {
+        const uint32_t *src = bb + (size_t)y * (size_t)stride;
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t px = src[x];
+            row[x * 3 + 0] = (uint8_t)(px >> 16);
+            row[x * 3 + 1] = (uint8_t)(px >> 8);
+            row[x * 3 + 2] = (uint8_t)(px);
+        }
+        if (ramfs_write(file, (uint32_t)hlen + y * row_bytes, row_bytes, row) != (int)row_bytes) {
+            kfree(row);
+            shot_say(st, "Write failed");
+            sound_play_click();
+            return;
+        }
+    }
+    kfree(row);
+
+    st->count++;
+    path_join(st->path, sizeof(st->path), SHOT_DIR, name);
+    snprintf(st->status, sizeof(st->status), "Saved %ux%u RGB", w, h);
+    /* The notification toast already chimes. */
+    desktop_show_notification("Screenshot", st->path, TH_ACCENT_PRIMARY);
+}
+
+static rect_t shot_button_rect(const rect_t *c) {
+    rect_t r = { c->x + 24, c->y + 44, 160, 34 };
+    return r;
+}
+
+static void shot_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
+    shot_state_t *st = (shot_state_t *)w->user;
+    surface_fill_rect(s, c, TH_BG_LOW);
+
+    rect_t card = { c->x + 12, c->y + 10, c->w - 24, c->h - 20 };
+    panel(s, &card, "Screen capture");
+
+    rect_t btn = shot_button_rect(c);
+    ui_surface_button(s, &btn, "Capture screen", font_bold(), st->hover == 1, false,
+                      TH_TEXT_PRIMARY);
+
+    fb_info_t *info = fb_get_info();
+    char res[48];
+    if (info) {
+        snprintf(res, sizeof(res), "%ux%u, %u bpp", info->width, info->height, info->bpp);
+    } else {
+        ui_strcpy(res, sizeof(res), "no framebuffer");
+    }
+    text_draw(s, font_mono(), card.x + 12, card.y + 88, res, TH_TEXT_SECONDARY);
+
+    char last[128];
+    if (st->path[0]) {
+        snprintf(last, sizeof(last), "Last: %s", st->path);
+    } else {
+        ui_strcpy(last, sizeof(last), "Last: (nothing captured yet)");
+    }
+    text_draw(s, font_ui(), card.x + 12, card.y + 112, last, TH_TEXT_PRIMARY);
+
+    char count_line[64];
+    snprintf(count_line, sizeof(count_line), "%d capture(s) from this window", st->count);
+    text_draw(s, font_ui(), card.x + 12, card.y + 134, count_line, TH_TEXT_SECONDARY);
+
+    if (st->status[0]) {
+        text_draw(s, font_ui(), card.x + 12, card.y + card.h - 32, st->status,
+                  TH_ACCENT_PRIMARY);
+    }
+}
+
+static bool shot_event(wm_window_t *w, const gui_event_t *e) {
+    shot_state_t *st = (shot_state_t *)w->user;
+    rect_t c;
+    wm_client_screen_rect(w, &c);
+    rect_t btn = shot_button_rect(&c);
+
+    if (e->type == EV_MOUSE_MOVE) {
+        int hover = rect_contains_point(&btn, e->x, e->y) ? 1 : 0;
+        if (hover != st->hover) {
+            st->hover = hover;
+            wm_invalidate(w);
+        }
+        return false;
+    }
+
+    if (e->type == EV_MOUSE_DOWN && e->button == 0 &&
+        rect_contains_point(&btn, e->x, e->y)) {
+        shot_capture(st);
+        wm_invalidate(w);
+        return true;
+    }
+
+    if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
+        wm_destroy(w);
+        return true;
+    }
+    return false;
+}
+
+void app_open_screenshot(void) {
+    wm_window_t *existing = wm_find("Screenshot");
+    if (existing) {
+        wm_focus(existing);
+        return;
+    }
+    wm_window_t *w = wm_create("Screenshot", 220, 120, 420, 300);
+    if (!w) return;
+    shot_state_t *st = kmalloc(sizeof(shot_state_t));
+    if (!st) return;
+    memset(st, 0, sizeof(shot_state_t));
+    ui_strcpy(st->status, sizeof(st->status), "Ready");
+    w->user = st;
+    w->paint = shot_paint;
+    w->event = shot_event;
+}
+
+/* ---- Notes ---------------------------------------------------------------- */
+
+/* Each note is its own file in /home/notes/. The ramfs carries finddir but no
+ * readdir, so the list is rebuilt by probing the sequential names this app
+ * hands out instead of by iterating the directory. The VFS also has no unlink:
+ * deleting a note zeroes its content, and a note with no visible bytes counts
+ * as a free slot again. */
+#define NOTES_DIR       "/home/notes"
+#define NOTES_MAX         32
+#define NOTES_NAME_MAX    24
+#define NOTES_TEXT_MAX  2048
+#define NOTES_LIST_W     176
+
+typedef struct {
+    wg_widget_t root;
+    wg_button_t btn_new;
+    wg_button_t btn_save;
+    wg_button_t btn_delete;
+    wg_row_t    rows[NOTES_MAX];
+
+    char names[NOTES_MAX][NOTES_NAME_MAX];
+    char preview[NOTES_MAX][48];
+    int  count;
+    int  sel;                       /* selected row, -1 = new unsaved note */
+    char text[NOTES_TEXT_MAX];
+    int  len;
+    int  cursor;
+    bool dirty;
+    char status[96];
+} notes_state_t;
+
+static vfs_node_t *notes_dir(void) {
+    vfs_node_t *dir = vfs_resolve_path(NOTES_DIR);
+    if (dir) return dir;
+
+    vfs_node_t *root = vfs_resolve_path("/");
+    if (!root) return NULL;
+    vfs_node_t *home = vfs_resolve_path("/home");
+    if (!home) home = ramfs_create_dir(root, "home");
+    if (!home) return NULL;
+    return ramfs_create_dir(home, "notes");
+}
+
+/* True when the slot holds no visible content, i.e. it can be reused. */
+static bool notes_is_empty(vfs_node_t *f) {
+    if (!f || (f->flags & VFS_DIRECTORY)) return true;
+    if (f->length == 0) return true;
+    uint8_t first;
+    return ramfs_read(f, 0, 1, &first) <= 0 || first == '\0';
+}
+
+static void notes_reload(notes_state_t *st) {
+    vfs_node_t *dir = notes_dir();
+    st->count = 0;
+    if (!dir) {
+        ui_strcpy(st->status, sizeof(st->status), "Cannot open /home/notes");
+        return;
+    }
+
+    for (int i = 1; i <= NOTES_MAX && st->count < NOTES_MAX; i++) {
+        char name[NOTES_NAME_MAX];
+        snprintf(name, sizeof(name), "note%d.txt", i);
+        vfs_node_t *f = vfs_finddir(dir, name);
+        if (!f || notes_is_empty(f)) continue;
+
+        int slot = st->count++;
+        ui_strcpy(st->names[slot], NOTES_NAME_MAX, name);
+
+        /* One line of preview from the head of the note. */
+        char buf[48];
+        int got = ramfs_read(f, 0, sizeof(buf) - 1, buf);
+        if (got > 0) {
+            buf[got] = '\0';
+            for (int k = 0; buf[k]; k++) {
+                if (buf[k] == '\n' || buf[k] == '\r') {
+                    buf[k] = '\0';
+                    break;
+                }
+            }
+        } else {
+            ui_strcpy(buf, sizeof(buf), "(empty)");
+        }
+        ui_strcpy(st->preview[slot], sizeof(st->preview[0]), buf);
+    }
+
+    if (st->sel >= st->count) st->sel = st->count - 1;
+
+    /* Row titles point into the state, so they survive the copy-free update. */
+    for (int i = 0; i < NOTES_MAX; i++) {
+        st->rows[i].title = (i < st->count) ? st->names[i] : "";
+        st->rows[i].desc = (i < st->count) ? st->preview[i] : "";
+    }
+}
+
+static void notes_load(notes_state_t *st, int index) {
+    st->sel = index;
+    st->len = 0;
+    st->cursor = 0;
+    st->text[0] = '\0';
+    st->dirty = false;
+    if (index < 0) {
+        ui_strcpy(st->status, sizeof(st->status), "New note - Save to keep it");
+        return;
+    }
+
+    vfs_node_t *dir = notes_dir();
+    vfs_node_t *f = dir ? vfs_finddir(dir, st->names[index]) : NULL;
+    if (f && f->length > 0) {
+        char buf[NOTES_TEXT_MAX];
+        int got = ramfs_read(f, 0, sizeof(buf) - 1, buf);
+        int n = 0;
+        while (n < got && buf[n] != '\0') n++;
+        if (n > 0) memcpy(st->text, buf, (size_t)n);
+        st->len = n;
+        st->cursor = n;
+    }
+    ui_strcpy(st->status, sizeof(st->status), "Ready");
+}
+
+static void notes_save(notes_state_t *st) {
+    vfs_node_t *dir = notes_dir();
+    if (!dir) {
+        ui_strcpy(st->status, sizeof(st->status), "Cannot open /home/notes");
+        sound_play_click();
+        return;
+    }
+
+    char name[NOTES_NAME_MAX];
+    if (st->sel >= 0) {
+        ui_strcpy(name, sizeof(name), st->names[st->sel]);
+    } else {
+        int slot = 0;
+        for (int i = 1; i <= NOTES_MAX; i++) {
+            char probe[NOTES_NAME_MAX];
+            snprintf(probe, sizeof(probe), "note%d.txt", i);
+            if (notes_is_empty(vfs_finddir(dir, probe))) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == 0) {
+            ui_strcpy(st->status, sizeof(st->status), "Notes folder is full");
+            sound_play_click();
+            return;
+        }
+        snprintf(name, sizeof(name), "note%d.txt", slot);
+    }
+
+    vfs_node_t *f = vfs_finddir(dir, name);
+    if (!f) f = ramfs_create_file(dir, name);
+    if (!f) {
+        snprintf(st->status, sizeof(st->status), "Cannot create %s", name);
+        sound_play_click();
+        return;
+    }
+
+    if (ramfs_write(f, 0, (uint32_t)st->len, st->text) != st->len) {
+        ui_strcpy(st->status, sizeof(st->status), "Write failed");
+        sound_play_click();
+        return;
+    }
+    /* ramfs_write never shrinks a file, so the old tail is padded away. */
+    static const uint8_t zeros[32] = { 0 };
+    for (uint32_t off = (uint32_t)st->len; off < f->length; off += sizeof(zeros)) {
+        uint32_t chunk = f->length - off;
+        if (chunk > sizeof(zeros)) chunk = sizeof(zeros);
+        ramfs_write(f, off, chunk, zeros);
+    }
+
+    notes_reload(st);
+    for (int i = 0; i < st->count; i++) {
+        if (strcmp(st->names[i], name) == 0) {
+            st->sel = i;
+            break;
+        }
+    }
+    st->dirty = false;
+    snprintf(st->status, sizeof(st->status), "Saved %s", name);
+    sound_play_chime();
+}
+
+static void notes_delete(notes_state_t *st) {
+    if (st->sel < 0) {
+        ui_strcpy(st->status, sizeof(st->status), "No note selected");
+        sound_play_click();
+        return;
+    }
+    vfs_node_t *dir = notes_dir();
+    vfs_node_t *f = dir ? vfs_finddir(dir, st->names[st->sel]) : NULL;
+    if (!f) {
+        ui_strcpy(st->status, sizeof(st->status), "Cannot open note");
+        sound_play_click();
+        return;
+    }
+
+    /* No unlink in the VFS: blanking the content retires the note and frees
+     * its slot for the next Save. */
+    static const uint8_t zeros[32] = { 0 };
+    for (uint32_t off = 0; off < f->length; off += sizeof(zeros)) {
+        uint32_t chunk = f->length - off;
+        if (chunk > sizeof(zeros)) chunk = sizeof(zeros);
+        ramfs_write(f, off, chunk, zeros);
+    }
+
+    ui_strcpy(st->status, sizeof(st->status), "Note deleted");
+    st->sel = -1;
+    st->len = 0;
+    st->cursor = 0;
+    st->text[0] = '\0';
+    st->dirty = false;
+    notes_reload(st);
+    sound_play_chime();
+}
+
+static void notes_row_click(wg_widget_t *w, void *user) {
+    wg_row_t *row = (wg_row_t *)w;
+    notes_state_t *st = (notes_state_t *)user;
+    notes_load(st, row->tag);
+}
+
+static void notes_new_click(wg_widget_t *w, void *user) {
+    (void)w;
+    notes_load((notes_state_t *)user, -1);
+    sound_play_click();
+}
+
+static void notes_save_click(wg_widget_t *w, void *user) {
+    (void)w;
+    notes_save((notes_state_t *)user);
+}
+
+static void notes_delete_click(wg_widget_t *w, void *user) {
+    (void)w;
+    notes_delete((notes_state_t *)user);
+}
+
+static rect_t notes_area_rect(const rect_t *c) {
+    rect_t r;
+    r.x = c->x + 12 + NOTES_LIST_W + 10;
+    r.y = c->y + 44;
+    r.w = c->w - (12 + NOTES_LIST_W + 10 + 12);
+    r.h = c->h - 44 - 30;
+    return r;
+}
+
+static void notes_layout(notes_state_t *st, const rect_t *c) {
+    int ox = c->x, oy = c->y;
+    st->root.r = rect_make(ox, oy, c->w, c->h);
+
+    st->btn_new.w.r    = rect_make(ox + 12, oy + 8, 64, 26);
+    st->btn_save.w.r   = rect_make(ox + 84, oy + 8, 64, 26);
+    st->btn_delete.w.r = rect_make(ox + 156, oy + 8, 64, 26);
+
+    int lx = ox + 12 + 8;
+    int ly = oy + 44 + 24;
+    for (int i = 0; i < NOTES_MAX; i++) {
+        st->rows[i].w.visible = (i < st->count);
+        st->rows[i].w.r = rect_make(lx, ly + i * 36, NOTES_LIST_W - 16, 34);
+    }
+}
+
+static void notes_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
+    notes_state_t *st = (notes_state_t *)w->user;
+    surface_fill_rect(s, c, TH_BG_LOW);
+    notes_layout(st, c);
+
+    /* Note list */
+    rect_t list = { c->x + 12, c->y + 44, NOTES_LIST_W, c->h - 44 - 30 };
+    surface_rounded_fill(s, &list, RADIUS_CARD, TH_SURFACE);
+    surface_rounded_outline(s, &list, RADIUS_CARD, TH_BORDER, 1);
+    text_draw(s, font_bold(), list.x + 10, list.y + 6, "NOTES", TH_TEXT_MUTED);
+    if (st->count == 0) {
+        text_draw(s, font_ui(), list.x + 10, list.y + 34, "(no notes yet)", TH_TEXT_MUTED);
+    }
+
+    /* Editing area */
+    rect_t area = notes_area_rect(c);
+    surface_rounded_fill(s, &area, RADIUS_CARD, TH_SURFACE_ALT);
+    surface_rounded_outline(s, &area, RADIUS_CARD, TH_BORDER, 1);
+
+    int line_h = 18;
+    int cx = area.x + 8;
+    int cy = area.y + 8;
+    int caret_x = cx, caret_y = cy;
+    for (int i = 0; i <= st->len; i++) {
+        if (i == st->cursor) {
+            caret_x = cx;
+            caret_y = cy;
+        }
+        if (i == st->len) break;
+
+        char ch = st->text[i];
+        if (ch == '\n') {
+            cx = area.x + 8;
+            cy += line_h;
+            if (cy > area.y + area.h - line_h) break;
+            continue;
+        }
+        if (cx <= area.x + area.w - 12) {
+            char one[2] = { ch, 0 };
+            text_draw(s, font_mono(), cx, cy, one, TH_TEXT_PRIMARY);
+            cx += 8;
+        }
+    }
+
+    if ((timer_get_ticks() / 300) % 2 == 0) {
+        rect_t caret = { caret_x, caret_y + 1, 2, 14 };
+        surface_fill_rect(s, &caret, TH_ACCENT_PRIMARY);
+    }
+
+    /* Buttons and rows on top of the panels */
+    wg_paint(&st->root, s);
+
+    if (st->sel >= 0 && st->sel < st->count) {
+        rect_t sel = st->rows[st->sel].w.r;
+        surface_rounded_outline(s, &sel, RADIUS_CARD, TH_ACCENT_PRIMARY, 1);
+    }
+
+    /* Footer */
+    rect_t bar = { c->x, c->y + c->h - 28, c->w, 28 };
+    surface_fill_rect(s, &bar, TH_SURFACE);
+    rect_t bar_line = { c->x, c->y + c->h - 28, c->w, 1 };
+    surface_fill_rect(s, &bar_line, TH_BORDER);
+
+    char meta[64];
+    snprintf(meta, sizeof(meta), "%d note(s), %d chars%s", st->count, st->len,
+             st->dirty ? " *" : "");
+    text_draw(s, font_mono(), bar.x + 12, bar.y + 8, meta, TH_TEXT_SECONDARY);
+    text_draw(s, font_ui(), bar.x + c->w - 236, bar.y + 8, st->status, TH_ACCENT_PRIMARY);
+}
+
+static bool notes_event(wm_window_t *w, const gui_event_t *e) {
+    notes_state_t *st = (notes_state_t *)w->user;
+    if (!st) return false;
+    rect_t c;
+    wm_client_screen_rect(w, &c);
+
+    /* Widget rects live in window-surface space, the client origin of which is
+     * the border plus the title bar. */
+    gui_event_t sev = *e;
+    sev.x = e->x - c.x + WM_BORDER_W;
+    sev.y = e->y - c.y + WM_BORDER_W + WM_TITLEBAR_H;
+    if (wg_event(&st->root, &sev)) {
+        wm_invalidate(w);
+        return true;
+    }
+
+    if (e->type == EV_KEY_DOWN) {
+        if (e->keycode == GUIKEY_ESCAPE) {
+            wm_destroy(w);
+            return true;
+        }
+        if ((e->modifiers & KMOD_CTRL) && e->keycode == KEY_S) {
+            notes_save(st);
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->keycode == GUIKEY_BACKSPACE) {
+            if (st->cursor > 0) {
+                for (int i = st->cursor - 1; i < st->len; i++)
+                    st->text[i] = st->text[i + 1];
+                st->cursor--;
+                st->len--;
+                st->dirty = true;
+                sound_play_click();
+                wm_invalidate(w);
+            }
+            return true;
+        }
+        if (e->keycode == GUIKEY_ENTER) {
+            if (st->len < NOTES_TEXT_MAX - 2) {
+                for (int i = st->len; i >= st->cursor; i--)
+                    st->text[i + 1] = st->text[i];
+                st->text[st->cursor++] = '\n';
+                st->len++;
+                st->dirty = true;
+                sound_play_click();
+                wm_invalidate(w);
+            }
+            return true;
+        }
+        if (e->keycode == GUIKEY_LEFT) {
+            if (st->cursor > 0) {
+                st->cursor--;
+                wm_invalidate(w);
+            }
+            return true;
+        }
+        if (e->keycode == GUIKEY_RIGHT) {
+            if (st->cursor < st->len) {
+                st->cursor++;
+                wm_invalidate(w);
+            }
+            return true;
+        }
+        if (e->ascii >= 32 && e->ascii <= 126) {
+            if (st->len < NOTES_TEXT_MAX - 2) {
+                for (int i = st->len; i >= st->cursor; i--)
+                    st->text[i + 1] = st->text[i];
+                st->text[st->cursor++] = (char)e->ascii;
+                st->len++;
+                st->dirty = true;
+                sound_play_click();
+                wm_invalidate(w);
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void app_open_notes(void) {
+    wm_window_t *existing = wm_find("Notes");
+    if (existing) {
+        wm_focus(existing);
+        return;
+    }
+    wm_window_t *w = wm_create("Notes", 200, 110, 620, 420);
+    if (!w) return;
+    notes_state_t *st = kmalloc(sizeof(notes_state_t));
+    if (!st) return;
+    memset(st, 0, sizeof(notes_state_t));
+    st->sel = -1;
+    ui_strcpy(st->status, sizeof(st->status), "Ready");
+
+    wg_init(&st->root, rect_make(0, 0, 1, 1));
+    wg_button_init(&st->btn_new, rect_make(0, 0, 64, 26), "New", notes_new_click, st);
+    wg_button_init(&st->btn_save, rect_make(0, 0, 64, 26), "Save", notes_save_click, st);
+    wg_button_init(&st->btn_delete, rect_make(0, 0, 64, 26), "Delete", notes_delete_click, st);
+    wg_add(&st->root, &st->btn_new.w);
+    wg_add(&st->root, &st->btn_save.w);
+    wg_add(&st->root, &st->btn_delete.w);
+
+    for (int i = 0; i < NOTES_MAX; i++) {
+        wg_row_init(&st->rows[i], rect_make(0, 0, 1, 1), "", "", i, NULL, NULL,
+                    notes_row_click, st);
+        wg_add(&st->root, &st->rows[i].w);
+    }
+
+    notes_reload(st);
+    notes_layout(st, &w->client);
+
+    w->user = st;
+    w->paint = notes_paint;
+    w->event = notes_event;
+}
+
+/* ---- Disk Usage ----------------------------------------------------------- */
+
+/* One bar per top-level directory. The ramfs nodes carry finddir but no
+ * readdir, so a folder the VFS cannot iterate is left out of the bars and
+ * counted in the status line instead of being reported as zero bytes. NovaFS
+ * keeps "." and ".." as real directory entries, so the walk skips them
+ * (following them would never terminate). */
+#define DU_MAX_ROWS  12
+#define DU_MAX_DEPTH  8
+
+static const char *const du_roots[] = {
+    "/nova",     /* NovaFS extent volume      */
+    "/dev",      /* device files              */
+    "/home",     /* notes                     */
+    "/screens",  /* captures                  */
+    "/bin",      /* user programs             */
+    "/sbin",     /* system daemons            */
+    "/etc",      /* configuration             */
+    "/tmp",      /* scratch                   */
+    "/var",      /* logs and spool            */
+    "/usr",      /* shared data               */
+};
+
+typedef struct {
+    uint64_t bytes;
+    uint32_t files;
+    uint32_t dirs;
+} du_totals_t;
+
+typedef struct {
+    char     name[16];
+    uint64_t bytes;
+    uint32_t files;
+    uint32_t dirs;
+} du_row_t;
+
+typedef struct {
+    du_row_t rows[DU_MAX_ROWS];
+    int      count;
+    uint64_t total;
+    uint32_t files;
+    uint32_t dirs;
+    int      hover;      /* 1 while the pointer is over Rescan */
+    char     status[96];
+} du_state_t;
+
+static void du_walk(const char *path, du_totals_t *t, int depth) {
+    if (depth > DU_MAX_DEPTH) return;
+    vfs_node_t *node = vfs_resolve_path(path);
+    if (!node || !node->readdir) return;
+
+    for (uint32_t i = 0; ; i++) {
+        vfs_node_t *child = node->readdir(node, i);
+        if (!child) break;
+        if (strcmp(child->name, ".") == 0 || strcmp(child->name, "..") == 0) continue;
+
+        char child_path[192];
+        path_join(child_path, sizeof(child_path), path, child->name);
+        if (child->flags & VFS_DIRECTORY) {
+            t->dirs++;
+            du_walk(child_path, t, depth + 1);
+        } else {
+            t->files++;
+            t->bytes += child->length;
+        }
+    }
+}
+
+static void du_format(uint64_t bytes, char *out, int cap) {
+    if (bytes >= 1024ULL * 1024ULL) {
+        snprintf(out, cap, "%llu.%llu MB", (unsigned long long)(bytes / (1024ULL * 1024ULL)),
+                 (unsigned long long)((bytes % (1024ULL * 1024ULL)) / 104858ULL));
+    } else if (bytes >= 1024ULL) {
+        snprintf(out, cap, "%llu KB", (unsigned long long)(bytes / 1024ULL));
+    } else {
+        snprintf(out, cap, "%llu B", (unsigned long long)bytes);
+    }
+}
+
+static void du_scan(du_state_t *st) {
+    memset(st->rows, 0, sizeof(st->rows));
+    st->count = 0;
+    st->total = 0;
+    st->files = 0;
+    st->dirs = 0;
+    int skipped = 0;
+
+    for (size_t i = 0; i < ARRAY_SIZE(du_roots); i++) {
+        vfs_node_t *node = vfs_resolve_path(du_roots[i]);
+        if (!node || !(node->flags & VFS_DIRECTORY)) continue;
+        if (!node->readdir) {
+            skipped++;
+            continue;
+        }
+        if (st->count >= DU_MAX_ROWS) break;
+
+        du_totals_t t;
+        memset(&t, 0, sizeof(t));
+        du_walk(du_roots[i], &t, 0);
+
+        du_row_t *row = &st->rows[st->count++];
+        const char *base = strrchr(du_roots[i], '/');
+        base = base ? base + 1 : du_roots[i];
+        ui_strcpy(row->name, sizeof(row->name), base);
+        row->bytes = t.bytes;
+        row->files = t.files;
+        row->dirs = t.dirs;
+
+        st->total += t.bytes;
+        st->files += t.files;
+        st->dirs += t.dirs;
+    }
+
+    /* Largest consumer first, so the bars read as a ranking. */
+    for (int i = 1; i < st->count; i++) {
+        du_row_t key = st->rows[i];
+        int j = i - 1;
+        while (j >= 0 && st->rows[j].bytes < key.bytes) {
+            st->rows[j + 1] = st->rows[j];
+            j--;
+        }
+        st->rows[j + 1] = key;
+    }
+
+    if (skipped > 0) {
+        snprintf(st->status, sizeof(st->status), "%d folder(s) not indexed by the VFS", skipped);
+    } else {
+        snprintf(st->status, sizeof(st->status), "Scanned %d location(s)", st->count);
+    }
+}
+
+static rect_t du_button_rect(const rect_t *c) {
+    rect_t r = { c->x + c->w - 12 - 76, c->y + 10 + 28, 76, 26 };
+    return r;
+}
+
+static void du_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
+    du_state_t *st = (du_state_t *)w->user;
+    surface_fill_rect(s, c, TH_BG_LOW);
+
+    rect_t card = { c->x + 12, c->y + 8, c->w - 24, c->h - 16 };
+    panel(s, &card, "Disk usage");
+
+    rect_t btn = du_button_rect(c);
+    ui_surface_button(s, &btn, "Rescan", font_ui(), st->hover == 1, false, TH_TEXT_PRIMARY);
+
+    char total[64], items[64];
+    du_format(st->total, total, sizeof(total));
+    snprintf(items, sizeof(items), "%u files, %u folders", st->files, st->dirs);
+    text_draw(s, font_bold(), card.x + 12, card.y + 30, total, TH_TEXT_PRIMARY);
+    text_draw(s, font_ui(), card.x + 12, card.y + 52, items, TH_TEXT_SECONDARY);
+
+    int bar_x = card.x + 12;
+    int bar_w = card.w - 24;
+    int y = card.y + 84;
+    int row_h = 42;
+
+    /* Keep the bars inside the card whatever the window size. */
+    int shown = st->count;
+    if (shown > (card.y + card.h - 12 - y) / row_h) {
+        shown = (card.y + card.h - 12 - y) / row_h;
+    }
+
+    for (int i = 0; i < shown; i++) {
+        du_row_t *row = &st->rows[i];
+        char label[32], size[32];
+        snprintf(label, sizeof(label), "/%s", row->name);
+        du_format(row->bytes, size, sizeof(size));
+
+        text_draw(s, font_ui(), card.x + 12, y, label, TH_TEXT_PRIMARY);
+        int sw = text_width(font_mono(), size);
+        text_draw(s, font_mono(), card.x + card.w - 12 - sw, y, size, TH_TEXT_SECONDARY);
+
+        rect_t track = { bar_x, y + 18, bar_w, 14 };
+        surface_rounded_fill(s, &track, 4, TH_SURFACE_ALT);
+        surface_rounded_outline(s, &track, 4, TH_BORDER, 1);
+        if (row->bytes > 0 && st->total > 0) {
+            rect_t fill = { track.x + 1, track.y + 1, 1, track.h - 2 };
+            fill.w = (int)((row->bytes * (uint64_t)(track.w - 2)) / st->total);
+            if (fill.w < 3) fill.w = 3;
+            surface_rounded_fill(s, &fill, 4, TH_ACCENT_PRIMARY);
+        }
+        y += row_h;
+    }
+
+    if (shown < st->count) {
+        char more[48];
+        snprintf(more, sizeof(more), "... and %d more location(s)", st->count - shown);
+        text_draw(s, font_ui(), card.x + 12, y + 4, more, TH_TEXT_MUTED);
+        y += 20;
+    }
+
+    text_draw(s, font_ui(), card.x + 12, y + 4, st->status, TH_TEXT_SECONDARY);
+}
+
+static bool du_event(wm_window_t *w, const gui_event_t *e) {
+    du_state_t *st = (du_state_t *)w->user;
+    rect_t c;
+    wm_client_screen_rect(w, &c);
+    rect_t btn = du_button_rect(&c);
+
+    if (e->type == EV_MOUSE_MOVE) {
+        int hover = rect_contains_point(&btn, e->x, e->y) ? 1 : 0;
+        if (hover != st->hover) {
+            st->hover = hover;
+            wm_invalidate(w);
+        }
+        return false;
+    }
+
+    if (e->type == EV_MOUSE_DOWN && e->button == 0 &&
+        rect_contains_point(&btn, e->x, e->y)) {
+        du_scan(st);
+        wm_invalidate(w);
+        return true;
+    }
+
+    if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
+        wm_destroy(w);
+        return true;
+    }
+    return false;
+}
+
+void app_open_diskusage(void) {
+    wm_window_t *existing = wm_find("Disk Usage");
+    if (existing) {
+        wm_focus(existing);
+        return;
+    }
+    wm_window_t *w = wm_create("Disk Usage", 210, 100, 440, 480);
+    if (!w) return;
+    du_state_t *st = kmalloc(sizeof(du_state_t));
+    if (!st) return;
+    memset(st, 0, sizeof(du_state_t));
+    du_scan(st);
+    w->user = st;
+    w->paint = du_paint;
+    w->event = du_event;
+}
+
