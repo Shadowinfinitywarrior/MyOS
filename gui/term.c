@@ -3,9 +3,12 @@
 #include "text.h"
 #include "../lib/string.h"
 #include "../kernel/heap.h"
+#include "clipboard.h"
 #include "../kernel/process.h"
 #include "../kernel/timer.h"
 #include "../drivers/keyboard.h"
+
+void kprintf(const char *fmt, ...);
 
 /* Embedded user ELFs, produced by the Makefile's ld -r -b binary embed. */
 extern const uint8_t _binary_build_user_sh_elf_start[];
@@ -16,6 +19,125 @@ extern const uint8_t _binary_build_user_sh_elf_end[];
 #define CURSOR_BLINK_MS 530
 
 static term_window_t *term_of(wm_window_t *w) { return (term_window_t *)w->user; }
+
+/* ---- text selection ------------------------------------------------------ */
+
+#define TERM_CELL_W 8
+#define TERM_CELL_H 15
+
+/* Normalised (row/col) start and end of the selection: start <= end. */
+static void sel_norm(term_window_t *t, int *ar, int *br, int *ac, int *bc) {
+    int r0 = t->sel_ar, r1 = t->sel_hr;
+    int c0 = t->sel_ac, c1 = t->sel_hc;
+    if (r1 < r0 || (r1 == r0 && c1 < c0)) {
+        int tr = r0; r0 = r1; r1 = tr;
+        int tc = c0; c0 = c1; c1 = tc;
+    }
+    *ar = r0; *br = r1; *ac = c0; *bc = c1;
+}
+
+static bool sel_cell_on(term_window_t *t, int row, int col) {
+    if (!t->sel_on) return false;
+    int r0, r1, c0, c1;
+    sel_norm(t, &r0, &r1, &c0, &c1);
+    if (row < r0 || row > r1) return false;
+    if (row == r0 && col < c0) return false;
+    if (row == r1 && col >= c1) return false;
+    return true;
+}
+
+static void sel_clear(term_window_t *t) {
+    t->sel_on = false;
+    t->sel_drag = false;
+}
+
+static void sel_extend_to(term_window_t *t, int row, int col) {
+    if (row < 0) row = 0;
+    if (row >= VTTY_ROWS) row = VTTY_ROWS - 1;
+    if (col < 0) col = 0;
+    if (col >= VTTY_COLS) col = VTTY_COLS - 1;
+    t->sel_hr = row;
+    t->sel_hc = col;
+    t->sel_on = (row != t->sel_ar || col != t->sel_ac);
+}
+
+static int sel_row_end(vtty_t *v, int row) {
+    if (row < 0 || row >= VTTY_ROWS) return 0;
+    vtty_cell_t *cells = vtty_row(v, row);
+    int last = 0;
+    for (int c = 0; c < VTTY_COLS; c++)
+        if (cells[c].ch && cells[c].ch != ' ') last = c;
+    return last;
+}
+
+static void sel_point(term_window_t *t, wm_window_t *w, int sx, int sy,
+                      int *row, int *col) {
+    rect_t c;
+    wm_client_screen_rect(w, &c);
+    int col_x = (sx - (c.x + TERM_PAD_X)) / TERM_CELL_W;
+    int row_y = t->scroll_top + (sy - (c.y + TERM_PAD_Y)) / TERM_CELL_H;
+    if (col_x < 0) col_x = 0;
+    if (col_x >= VTTY_COLS) col_x = VTTY_COLS - 1;
+    if (row_y < 0) row_y = 0;
+    if (row_y >= VTTY_ROWS) row_y = VTTY_ROWS - 1;
+    *row = row_y;
+    *col = col_x;
+}
+
+/* Flatten the selection into a NUL-terminated buffer (rows joined with '\n',
+ * trailing blanks trimmed). Caller frees. */
+static char *sel_extract(term_window_t *t) {
+    vtty_t *v = t->vty;
+    if (!t->sel_on || !v) return NULL;
+    int r0, r1, c0, c1;
+    sel_norm(t, &r0, &r1, &c0, &c1);
+    size_t cap = (size_t)(r1 - r0 + 1) * (VTTY_COLS + 2);
+    char *buf = (char *)kmalloc(cap);
+    if (!buf) return NULL;
+    size_t n = 0;
+    for (int r = r0; r <= r1; r++) {
+        if (r < 0 || r >= VTTY_ROWS) continue;
+        vtty_cell_t *cells = vtty_row(v, r);
+        int lo = (r == r0) ? c0 : 0;
+        int hi = (r == r1) ? c1 : VTTY_COLS;
+        if (lo < 0) lo = 0;
+        if (hi > VTTY_COLS) hi = VTTY_COLS;
+        int last = lo - 1;
+        for (int c = lo; c < hi; c++)
+            if (cells[c].ch && cells[c].ch != ' ') last = c;
+        for (int c = lo; c <= last && n + 1 < cap; c++) {
+            uint32_t ch = cells[c].ch ? cells[c].ch : ' ';
+            buf[n++] = (ch < 0x80) ? (char)ch : '?';
+        }
+        if (r < r1 && n + 1 < cap) buf[n++] = '\n';
+    }
+    buf[n] = '\0';
+    if (n == 0) { kfree(buf); return NULL; }
+    return buf;
+}
+
+static void sel_copy(term_window_t *t) {
+    char *text = sel_extract(t);
+    if (!text) return;
+    if (clipboard_set_text(text))
+        kprintf("[CLIP] terminal copied %u bytes\n", (unsigned)strlen(text));
+    else
+        kprintf("[CLIP] copy failed (out of memory)\n");
+    kfree(text);
+}
+
+static void sel_paste(term_window_t *t) {
+    const char *text = clipboard_get_text();
+    if (!text || !text[0]) {
+        kprintf("[CLIP] paste: clipboard empty\n");
+        return;
+    }
+    for (const char *p = text; *p; p++) {
+        if (*p == '\r') continue;
+        vtty_push_char(t->vty, *p);
+    }
+    kprintf("[CLIP] terminal pasted %u bytes\n", (unsigned)strlen(text));
+}
 
 static void term_paint(wm_window_t *w, surface_t *s, const rect_t *client) {
     term_window_t *t = term_of(w);
@@ -52,6 +174,14 @@ static void term_paint(wm_window_t *w, surface_t *s, const rect_t *client) {
                                                       : vga_color_rgb(cell->fg, true);
             if (cell->attr & VTTY_ATTR_DIM) fg = TH_TEXT_DIM;
             if (cell->attr & VTTY_ATTR_BOLD) fg = TH_TEXT_PRIMARY;
+            bool sel = sel_cell_on(t, gy, c);
+            if (sel) {
+                fg = TH_TEXT_PRIMARY;
+                if (!cursor_here) {
+                    rect_t selr = { px, py, cw, ch };
+                    surface_fill_rect(s, &selr, TH_SELECTION);
+                }
+            }
             if (cursor_here) {
                 rect_t bgc = { px, py, cw, ch };
                 surface_fill_rect(s, &bgc, TH_TERM_CURSOR);
@@ -109,6 +239,35 @@ static bool term_event(wm_window_t *w, const gui_event_t *e) {
         return true;
     }
 
+    /* Mouse selection: a press inside the grid anchors, the drag extends it. */
+    if (e->type == EV_MOUSE_DOWN && e->button == 0) {
+        rect_t c;
+        wm_client_screen_rect(w, &c);
+        if (e->x >= c.x + TERM_PAD_X && e->x < c.x + c.w - TERM_PAD_X &&
+            e->y >= c.y + TERM_PAD_Y && e->y < c.y + c.h - TERM_PAD_Y) {
+            int row, col;
+            sel_point(t, w, e->x, e->y, &row, &col);
+            t->sel_ar = row; t->sel_ac = col;
+            t->sel_hr = row; t->sel_hc = col;
+            t->sel_on = false;
+            t->sel_drag = true;
+            w->dirty = true;
+            return true;
+        }
+    }
+    if (e->type == EV_MOUSE_MOVE && t->sel_drag) {
+        int row, col;
+        sel_point(t, w, e->x, e->y, &row, &col);
+        sel_extend_to(t, row, col);
+        w->dirty = true;
+        return true;
+    }
+    if (e->type == EV_MOUSE_UP && t->sel_drag) {
+        t->sel_drag = false;
+        w->dirty = true;
+        return true;
+    }
+
     if (e->type == EV_MOUSE_DOWN) {
         /* Any interaction returns the view to the live output. */
         t->scroll_top = 0;
@@ -122,10 +281,16 @@ static bool term_event(wm_window_t *w, const gui_event_t *e) {
     t->cursor_on = true;
     t->blink_tick = timer_get_ms();
 
-    /* Ctrl+C interrupts, matching the serial console. */
+    /* Ctrl+C copies a live selection (otherwise it interrupts, matching the
+     * serial console) and Ctrl+V pastes the clipboard at the prompt. */
     if (e->modifiers & KMOD_CTRL) {
         switch (e->keycode) {
-            case KEY_C: vtty_push_char(t->vty, 3); w->dirty = true; return true;
+            case KEY_C:
+                if (t->sel_on) { sel_copy(t); w->dirty = true; return true; }
+                vtty_push_char(t->vty, 3);
+                w->dirty = true;
+                return true;
+            case KEY_V: sel_paste(t); w->dirty = true; return true;
             case KEY_D: vtty_push_char(t->vty, 4); w->dirty = true; return true;
             case KEY_L: vtty_push_char(t->vty, 12); w->dirty = true; return true;
             case KEY_U: vtty_push_char(t->vty, 21); w->dirty = true; return true;
@@ -134,6 +299,67 @@ static bool term_event(wm_window_t *w, const gui_event_t *e) {
             default: break;
         }
     }
+
+    /* Shift+arrows / Home / End extend the selection instead of being sent to
+     * the shell's line editor. */
+    if ((e->modifiers & KMOD_SHIFT) && !(e->modifiers & KMOD_CTRL)) {
+        vtty_t *v = t->vty;
+        switch (e->keycode) {
+            case GUIKEY_UP:
+                if (!t->sel_on) {
+                    t->sel_ar = v->cy; t->sel_ac = v->cx;
+                    t->sel_hr = v->cy; t->sel_hc = v->cx;
+                    t->sel_on = true;
+                }
+                sel_extend_to(t, t->sel_hr - 1, t->sel_hc);
+                w->dirty = true; return true;
+            case GUIKEY_DOWN:
+                if (!t->sel_on) {
+                    t->sel_ar = v->cy; t->sel_ac = v->cx;
+                    t->sel_hr = v->cy; t->sel_hc = v->cx;
+                    t->sel_on = true;
+                }
+                sel_extend_to(t, t->sel_hr + 1, t->sel_hc);
+                w->dirty = true; return true;
+            case GUIKEY_LEFT:
+                if (!t->sel_on) {
+                    t->sel_ar = v->cy; t->sel_ac = v->cx;
+                    t->sel_hr = v->cy; t->sel_hc = v->cx;
+                    t->sel_on = true;
+                }
+                sel_extend_to(t, t->sel_hr, t->sel_hc - 1);
+                w->dirty = true; return true;
+            case GUIKEY_RIGHT:
+                if (!t->sel_on) {
+                    t->sel_ar = v->cy; t->sel_ac = v->cx;
+                    t->sel_hr = v->cy; t->sel_hc = v->cx;
+                    t->sel_on = true;
+                }
+                sel_extend_to(t, t->sel_hr, t->sel_hc + 1);
+                w->dirty = true; return true;
+            case GUIKEY_HOME: {
+                if (!t->sel_on) {
+                    t->sel_ar = v->cy; t->sel_ac = v->cx;
+                    t->sel_hr = v->cy; t->sel_hc = v->cx;
+                    t->sel_on = true;
+                }
+                sel_extend_to(t, t->sel_hr, 0);
+                w->dirty = true; return true;
+            }
+            case GUIKEY_END: {
+                if (!t->sel_on) {
+                    t->sel_ar = v->cy; t->sel_ac = v->cx;
+                    t->sel_hr = v->cy; t->sel_hc = v->cx;
+                    t->sel_on = true;
+                }
+                sel_extend_to(t, t->sel_hr, sel_row_end(v, t->sel_hr));
+                w->dirty = true; return true;
+            }
+            default: break;
+        }
+    }
+    /* Any other key ends the selection. */
+    sel_clear(t);
 
     /* Navigation keys arrive with no ASCII from the driver, so translate the
      * ones the shell understands. */
