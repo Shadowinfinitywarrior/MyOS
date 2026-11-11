@@ -1473,8 +1473,9 @@ static void draw_dock(uint32_t *bb, int stride) {
 /* ---- Start menu (toolkit: search + filtered rows + lock) ---------------- */
 
 #define MENU_W 380
-#define MENU_H 480
+#define MENU_H 580
 #define MENU_PAD 8
+#define MENU_ROW_H 36
 
 static surface_t *menu_surf;
 static wg_widget_t   menu_root;
@@ -1527,7 +1528,8 @@ static void menu_filter_rebuild(void) {
     for (int i = 0; i < APP_COUNT; i++) {
         if (!menu_rows[i].w.visible) continue;
         menu_rows[i].w.r.y = y;
-        y += 40;
+        menu_rows[i].w.r.h = MENU_ROW_H;
+        y += MENU_ROW_H;
     }
     if (menu_hot >= menu_visible_count) menu_hot = menu_visible_count - 1;
     if (menu_hot < 0 && menu_visible_count > 0) menu_hot = 0;
@@ -1566,8 +1568,8 @@ static void menu_build_widgets(void) {
     menu_search.w.focused = true;
 
     for (int i = 0; i < APP_COUNT; i++) {
-        wg_row_init(&menu_rows[i], rect_make(MENU_PAD, 52 + i * 40,
-                                             MENU_W - 2 * MENU_PAD, 36),
+        wg_row_init(&menu_rows[i], rect_make(MENU_PAD, 52 + i * MENU_ROW_H,
+                                             MENU_W - 2 * MENU_PAD, MENU_ROW_H),
                     apps[i].name, apps[i].desc, i,
                     menu_row_icon, NULL, menu_launch_app, (void *)(intptr_t)i);
         wg_add(&menu_root, &menu_rows[i].w);

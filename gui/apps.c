@@ -592,7 +592,7 @@ static void files_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     int idx = 0;
     int total_files = 0;
 
-    for (int i = 0; st->node->readdir; i++) {
+    for (int i = 0; st->node && st->node->readdir; i++) {
         vfs_node_t *child = st->node->readdir(st->node, (uint32_t)i);
         if (!child) break;
         total_files++;
