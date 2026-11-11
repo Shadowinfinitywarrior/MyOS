@@ -31,7 +31,7 @@ Repo: /home/darkdevil404/myos — x86-64 hobby OS (kernel + user-space, C, some 
 - Two-shell startup (PID 4 CLI shell + PID 6 GUI shell): fix only if it causes problems, else document.
 - Debug serial command / build flag logging framebuffer mode, window rects, frame time.
 
-### PHASE 1: REMOVE GLASSMORPHISM EVERYWHERE
+### PHASE 1: REMOVE THE LEGACY TRANSLUCENT THEME EVERYWHERE
 Goal: flat, normal theme. No blur/translucency/glass wording anywhere (C, gui/rust, docs, strings).
 Replace gui/glass.c with a solid-surface design system in gui/theme.c/.h:
 - Light + Dark palettes, selectable in Settings (default Dark).

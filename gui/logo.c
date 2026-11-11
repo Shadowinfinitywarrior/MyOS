@@ -246,7 +246,7 @@ void logo_draw_buffer(uint32_t *bb, int stride, int scr_w, int scr_h,
                     base_c = lerp_color(c_orchid, c_pink, ((progress - 170) * 256) / 86);
                 }
 
-                /* 3D cylindrical specular shading: highlight along upper crest */
+                /* 3D cylindrical shading: highlight along upper crest */
                 int crest_y = cy - (dist * 2 / 3);
                 int spec = 0;
                 if (y < crest_y + 2 && y > crest_y - 4) {

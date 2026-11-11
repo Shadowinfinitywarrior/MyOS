@@ -73,7 +73,7 @@ static void term_paint(wm_window_t *w, surface_t *s, const rect_t *client) {
     /* A scroll position indicator when the view is not at the live bottom. */
     if (t->scroll_top > 0) {
         rect_t bar = { client->x + client->w - 6, client->y + 4, 3, client->h - 8 };
-        surface_rounded_fill(s, &bar, 2, TH_GLASS_SECONDARY);
+        surface_rounded_fill(s, &bar, 2, TH_SURFACE_ALT);
     }
 }
 

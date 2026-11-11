@@ -69,6 +69,7 @@ void wm_window_damage(const wm_window_t *w) {
 /* ---- lifecycle ---------------------------------------------------------- */
 
 void wm_init(int w, int h) {
+    ui_theme_init();
     screen_w = w;
     screen_h = h;
     win_count = 0;
@@ -485,14 +486,14 @@ static void draw_decorations(wm_window_t *w) {
     surface_t *s = w->surf;
     if (!s) return;
 
-    color_t border = w->focused ? TH_ACCENT_PRIMARY : TH_GLASS_BORDER;
+    color_t border = w->focused ? TH_ACCENT_PRIMARY : TH_BORDER;
     color_t text   = w->focused ? TH_TEXT_PRIMARY : TH_TEXT_SECONDARY;
 
-    /* Frame border: outer frosted glass outline */
+    /* Frame border: 1px outline */
     rect_t r = { 0, 0, w->frame.w, w->frame.h };
     surface_rect_outline(s, &r, border, 1);
 
-    /* Glass specular bevel highlights on top and left inner edges */
+    /* 1px bevel highlights on top and left inner edges */
     rect_t inner_top = { 1, 1, w->frame.w - 2, 1 };
     surface_fill_rect(s, &inner_top, w->focused ? RGB(0x9E, 0xC6, 0xFF) : RGB(0x52, 0x6E, 0x98));
     rect_t inner_lft = { 1, 1, 1, w->frame.h - 2 };
@@ -500,39 +501,39 @@ static void draw_decorations(wm_window_t *w) {
 
     if (w->flags & WF_NO_DECOR) return;
 
-    /* Title bar: frosted glass gradient with subtle ambient sheen */
+    /* Title bar: flat surface */
     rect_t tb = { 1, 1, w->frame.w - 2, WM_TITLEBAR_H };
     color_t tb_top = w->focused ? RGB(0x28, 0x38, 0x58) : RGB(0x1D, 0x27, 0x3E);
     color_t tb_bot = w->focused ? RGB(0x1B, 0x25, 0x3E) : RGB(0x15, 0x1D, 0x2E);
     surface_gradient_v(s, &tb, tb_top, tb_bot);
 
-    /* Top specular glass glint */
+    /* 1px top highlight */
     rect_t top_edge = { 1, 1, w->frame.w - 2, 1 };
     surface_fill_rect(s, &top_edge, w->focused ? RGB(0xD4, 0xE8, 0xFF) : RGB(0x7E, 0x9C, 0xC4));
 
-    /* 1px bottom glass separator line */
+    /* 1px bottom separator line */
     rect_t bot_edge = { 1, WM_TITLEBAR_H, w->frame.w - 2, 1 };
     surface_fill_rect(s, &bot_edge, RGB(0x14, 0x1C, 0x2E));
     rect_t bot_sub  = { 1, WM_TITLEBAR_H + 1, w->frame.w - 2, 1 };
     surface_fill_rect(s, &bot_sub, RGB(0x22, 0x30, 0x4B));
 
-    /* Traffic-light buttons on the left (glossy glass jewels) */
+    /* Traffic-light buttons on the left */
     int by = tb.y + (tb.h - BTN_SIZE) / 2;
     int x_close = 1 + BTN_START_X;
     int x_min   = x_close + (BTN_SIZE + BTN_GAP);
     int x_max   = x_min + (BTN_SIZE + BTN_GAP);
 
-    /* Close (Ruby Glass Jewel) */
+    /* Close */
     rect_t r_close = { x_close, by, BTN_SIZE, BTN_SIZE };
     surface_rounded_fill(s, &r_close, 6, w->focused ? TH_BTN_CLOSE : RGB(0x44, 0x4E, 0x60));
     surface_rounded_outline(s, &r_close, 6, w->focused ? RGB(0xE5, 0x3C, 0x36) : RGB(0x36, 0x3F, 0x4E), 1);
     if (w->focused) {
-        /* Upper glass glint */
+        /* Upper highlight */
         rect_t glint = { x_close + 3, by + 2, BTN_SIZE - 6, 2 };
         surface_fill_rect(s, &glint, RGB(0xFF, 0xAC, 0xA6));
     }
 
-    /* Minimize (Topaz Amber Glass Jewel) */
+    /* Minimize */
     rect_t r_min = { x_min, by, BTN_SIZE, BTN_SIZE };
     surface_rounded_fill(s, &r_min, 6, w->focused ? TH_BTN_MIN : RGB(0x44, 0x4E, 0x60));
     surface_rounded_outline(s, &r_min, 6, w->focused ? RGB(0xDE, 0xA1, 0x23) : RGB(0x36, 0x3F, 0x4E), 1);
@@ -541,7 +542,7 @@ static void draw_decorations(wm_window_t *w) {
         surface_fill_rect(s, &glint, RGB(0xFF, 0xE2, 0x8C));
     }
 
-    /* Maximize (Emerald Glass Jewel) */
+    /* Maximize */
     rect_t r_max = { x_max, by, BTN_SIZE, BTN_SIZE };
     surface_rounded_fill(s, &r_max, 6, w->focused ? TH_BTN_MAX : RGB(0x44, 0x4E, 0x60));
     surface_rounded_outline(s, &r_max, 6, w->focused ? RGB(0x1B, 0xB5, 0x2E) : RGB(0x36, 0x3F, 0x4E), 1);
@@ -550,7 +551,7 @@ static void draw_decorations(wm_window_t *w) {
         surface_fill_rect(s, &glint, RGB(0x94, 0xFC, 0xA4));
     }
 
-    /* Centered crisp title with glass typography */
+    /* Centered title */
     int tw = text_width(font_bold(), w->title);
     int tx = (w->frame.w - tw) / 2;
     if (tx < x_max + BTN_SIZE + 16) tx = x_max + BTN_SIZE + 16;

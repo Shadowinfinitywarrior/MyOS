@@ -16,7 +16,7 @@ build/gui/apps.o: gui/apps.c gui/apps.h gui/wm.h gui/surface.h gui/blit.h \
  gui/../drivers/virtio_blk.h gui/../drivers/driver.h \
  gui/../drivers/../include/myosinfo.h \
  gui/../drivers/../include/spinlock.h gui/../kernel/power_net.h \
- gui/desktop.h gui/glass.h
+ gui/desktop.h
 gui/apps.h:
 gui/wm.h:
 gui/surface.h:
@@ -64,4 +64,3 @@ gui/../drivers/../include/myosinfo.h:
 gui/../drivers/../include/spinlock.h:
 gui/../kernel/power_net.h:
 gui/desktop.h:
-gui/glass.h:

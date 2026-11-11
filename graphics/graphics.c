@@ -396,8 +396,8 @@ void gui_draw_shadow(int x, int y, int w, int h, int blur, gui_color_t color) {
     fb_add_damage(x, y, w + offset, h + offset);
 }
 
-void gui_draw_glass_effect(int x, int y, int w, int h, gui_color_t bg_color, int alpha) {
-    // Simplified glass effect - semi-transparent overlay
+void gui_draw_panel_effect(int x, int y, int w, int h, gui_color_t bg_color, int alpha) {
+    // Flat overlay panel
     (void)alpha;  // TODO: Implement proper alpha blending
     
     uint32_t bg32 = (bg_color.r << 16) | (bg_color.g << 8) | bg_color.b;

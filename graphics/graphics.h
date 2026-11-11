@@ -59,7 +59,7 @@ typedef struct gui_point {
 #define COLOR_BUTTON_TEXT    GUI_COLOR(0xFF, 0xFF, 0xFF)
 #define COLOR_BORDER         GUI_COLOR(0xE0, 0xE0, 0xE0)
 #define COLOR_SHADOW         GUI_COLOR_RGBA(0x00, 0x00, 0x00, 0x20)
-#define COLOR_GLASS          GUI_COLOR_RGBA(0xF0, 0xF0, 0xF0, 0xC0)
+#define COLOR_SURFACE          GUI_COLOR_RGBA(0xF0, 0xF0, 0xF0, 0xC0)
 
 void gui_graphics_init(void);
 void gui_clear(gui_color_t color);
@@ -80,7 +80,7 @@ void gui_blit(int dst_x, int dst_y, int src_x, int src_y, int w, int h, uint32_t
 void gui_draw_rounded_rect(int x, int y, int w, int h, int radius, gui_color_t color);
 void gui_fill_rounded_rect(int x, int y, int w, int h, int radius, gui_color_t color);
 void gui_draw_shadow(int x, int y, int w, int h, int blur, gui_color_t color);
-void gui_draw_glass_effect(int x, int y, int w, int h, gui_color_t bg_color, int alpha);
+void gui_draw_panel_effect(int x, int y, int w, int h, gui_color_t bg_color, int alpha);
 
 fb_info_t *gui_get_fb_info(void);
 

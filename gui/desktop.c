@@ -23,7 +23,6 @@
 #include "../kernel/power_net.h"
 #include "../include/rust_gui.h"
 
-#include "glass.h"
 
 /* ---- layout & geometry -------------------------------------------------- */
 
@@ -146,7 +145,7 @@ static const uint8_t icon_about[32] = {
 
 static app_entry_t apps[] = {
     { "Terminal",   "Interactive shell",          launch_terminal,   icon_terminal },
-    { "Browser",    "Tor Onion browser",         launch_browser,    icon_browser },
+    { "Browser",    "Browser",         launch_browser,    icon_browser },
     { "Files",      "Disk & storage manager",     launch_files,      icon_files },
     { "Editor",     "Text editor & notepad",      launch_editor,     icon_editor },
     { "Calculator", "Interactive calculator",    launch_calculator, icon_calculator },
@@ -176,7 +175,7 @@ bool desktop_launch(const char *name) {
         }
     }
     if (strcmp(name, "tor") == 0 || strcmp(name, "Tor") == 0 ||
-        strcmp(name, "Tor Browser") == 0 || strcmp(name, "browser") == 0) {
+        strcmp(name, "Browser") == 0 || strcmp(name, "browser") == 0) {
         launch_browser();
         desktop_invalidate();
         return true;
@@ -335,7 +334,7 @@ static void draw_wallpaper(void) {
         for (int x = 0; x < scr_w; x++) row[x] = c;
     }
 
-    /* 2. Glassmorphic Chromatic Glowing Nebula Orbs (bounded to their circles) */
+    /* 2. Ambient nebula orbs (bounded to their circles) */
     int orb1_cx = (scr_w * 76) / 100;
     int orb1_cy = (scr_h * 24) / 100;
     int orb1_rad = 145;
@@ -765,7 +764,7 @@ static void draw_notifications(uint32_t *bb, int stride) {
     int nw = 290, nh = 62;
     int nx = scr_w - nw - 16;
     int ny = topbar_h + 12;
-    glass_render_notification(bb, stride, nx, ny, nw, nh,
+    ui_render_notification(bb, stride, nx, ny, nw, nh,
                               current_toast.title, current_toast.msg, current_toast.accent);
 }
 
@@ -782,14 +781,14 @@ static void draw_top_bar(uint32_t *bb, int stride) {
     rect_t sh1 = { bar_x + 1, bar_y + 3, bar_w, bar_h };
     draw_round_rect(bb, stride, &sh1, 16, RGB(0, 0, 0), 100);
 
-    /* 2. Frosted glass panel surface */
-    glass_render_panel(bb, stride, &bar);
+    /* Opaque panel surface */
+    ui_render_panel(bb, stride, &bar);
 
     /* --- Left Section: MyOS Launcher Button + Focus Breadcrumb --- */
     rect_t btn_launch = { bar_x + 8, bar_y + 3, 76, bar_h - 6 };
     hit_launcher_x0 = btn_launch.x;
     hit_launcher_x1 = btn_launch.x + btn_launch.w;
-    glass_render_button(bb, stride, &btn_launch, " MyOS", font_bold(), menu_open, false, RGB(255, 255, 255));
+    ui_render_button(bb, stride, &btn_launch, " MyOS", font_bold(), menu_open, false, RGB(255, 255, 255));
     logo_draw_buffer(bb, stride, scr_w, scr_h, btn_launch.x + 12, bar_y + bar_h / 2, 14);
 
     /* Active Window Title Breadcrumb */
@@ -959,11 +958,11 @@ static void draw_left_nav(uint32_t *bb, int stride) {
     rect_t sh = { lnav_x + 2, lnav_y + 4, lnav_w, lnav_h };
     draw_round_rect(bb, stride, &sh, 14, RGB(0, 0, 0), 100);
 
-    /* Translucent frosted glass body */
+    /* Opaque body */
     draw_round_rect(bb, stride, &bar, 14, RGB(18, 25, 42), 165);
     draw_round_outline(bb, stride, &bar, 14, RGB(180, 215, 255), 1, 95);
 
-    /* Top specular highlight */
+    /* Top highlight */
     rect_t top_g = { lnav_x + 8, lnav_y + 2, lnav_w - 16, 1 };
     draw_rect_aa(bb, stride, &top_g, RGB(255, 255, 255), 130);
 
@@ -1043,22 +1042,22 @@ static void draw_left_nav(uint32_t *bb, int stride) {
     }
 }
 
-/* ---- Floating Bottom Dock (Glassmorphism Capsule) ----------------------- */
+/* ---- Bottom dock ---------------------------------------------------- */
 
 static void draw_dock(uint32_t *bb, int stride) {
     rect_t dock = { dock_x, dock_y, dock_w, dock_h };
 
-    /* Multi-tier soft ambient glass drop shadow */
+    /* Soft drop shadow */
     rect_t sh1 = { dock_x + 1, dock_y + 4, dock_w, dock_h };
     draw_round_rect(bb, stride, &sh1, 24, RGB(0, 0, 0), 115);
     rect_t sh2 = { dock_x + 3, dock_y + 7, dock_w - 4, dock_h - 2 };
     draw_round_rect(bb, stride, &sh2, 22, RGB(0, 0, 0), 75);
 
-    /* Translucent frosted glass body (lets the luminous wallpaper shine through!) */
+    /* Opaque body */
     draw_round_rect(bb, stride, &dock, 24, RGB(20, 28, 48), 160);
     draw_round_outline(bb, stride, &dock, 24, RGB(180, 215, 255), 1, 105);
 
-    /* Top specular reflection strip (signature physical glass bevel reflection) */
+    /* 1px top highlight */
     rect_t shine = { dock_x + 18, dock_y + 2, dock_w - 36, 1 };
     draw_rect_aa(bb, stride, &shine, RGB(255, 255, 255), 140);
     rect_t sub_shine = { dock_x + 22, dock_y + 3, dock_w - 44, 1 };
@@ -1069,12 +1068,12 @@ static void draw_dock(uint32_t *bb, int stride) {
         int cx = dock_x + slot_w / 2 + i * slot_w;
         int cy = dock_y + dock_h / 2;
 
-        /* If hovered, draw glowing frosted glass pill pedestal! */
+        /* Hover highlight */
         if (dock_hot == i) {
             rect_t pill = { cx - 22, dock_y + 5, 44, dock_h - 10 };
             draw_round_rect(bb, stride, &pill, 12, RGB(55, 95, 160), 170);
             draw_round_outline(bb, stride, &pill, 12, RGB(140, 205, 255), 1, 210);
-            /* Specular glint on pill */
+            /* Highlight on pill */
             rect_t p_shine = { cx - 14, dock_y + 7, 28, 1 };
             draw_rect_aa(bb, stride, &p_shine, RGB(255, 255, 255), 130);
         }
@@ -1116,12 +1115,12 @@ static void draw_dock(uint32_t *bb, int stride) {
             }
         }
 
-        /* Running Application Indicator Dot (Glassmorphism Neon Cyan/Azure Pill) */
+        /* Running-app indicator dot */
         bool is_running = false;
         if (i == 0 && menu_open) is_running = true;
         else if (i == 1 && wm_find("Files — Storage & Package Manager")) is_running = true;
         else if (i == 2 && wm_find("Terminal")) is_running = true;
-        else if (i == 3 && wm_find("Tor Browser")) is_running = true;
+        else if (i == 3 && wm_find("Browser")) is_running = true;
         else if (i == 4 && (wm_find("Settings") || wm_find("System Monitor"))) is_running = true;
         else if (i == 5 && wm_find("Music")) is_running = true;
 
@@ -1135,7 +1134,7 @@ static void draw_dock(uint32_t *bb, int stride) {
     }
 }
 
-/* ---- Start Menu Flyout (Frosted Glass Card) ----------------------------- */
+/* ---- Start menu ----------------------------------------------------- */
 
 static void draw_menu(uint32_t *bb, int stride) {
     if (!menu_open) return;
@@ -1144,21 +1143,21 @@ static void draw_menu(uint32_t *bb, int stride) {
     int my = dock_y - mh - 12;
     rect_t card = { mx, my, mw, mh };
 
-    /* Ambient glass drop shadow */
+    /* Drop shadow */
     rect_t sh1 = { mx + 2, my + 6, mw, mh };
     draw_round_rect(bb, stride, &sh1, 18, RGB(0, 0, 0), 130);
     rect_t sh2 = { mx + 5, my + 10, mw - 6, mh - 4 };
     draw_round_rect(bb, stride, &sh2, 16, RGB(0, 0, 0), 80);
 
-    /* Translucent frosted glass card */
+    /* Opaque card */
     draw_round_rect(bb, stride, &card, 16, RGB(18, 25, 42), 185);
     draw_round_outline(bb, stride, &card, 16, RGB(180, 215, 255), 1, 105);
 
-    /* Top specular glass sheen */
+    /* 1px top highlight */
     rect_t shine = { mx + 16, my + 1, mw - 32, 1 };
     draw_rect_aa(bb, stride, &shine, RGB(255, 255, 255), 140);
 
-    /* Frosted glass search bar with inset sheen */
+    /* Search field */
     rect_t sbar = { mx + 14, my + 14, mw - 28, 34 };
     draw_round_rect(bb, stride, &sbar, 8, RGB(14, 20, 34), 210);
     draw_round_outline(bb, stride, &sbar, 8, RGB(65, 95, 145), 1, 210);
@@ -1181,7 +1180,7 @@ static void draw_menu(uint32_t *bb, int stride) {
         draw_text_bb(bb, stride, font_ui(), mx + 60, iy + 22, apps[i].desc, TH_TEXT_DIM);
     }
 
-    /* Footer: User profile & Lock button in frosted glass card */
+    /* Footer: user + lock button */
     rect_t footer = { mx + 10, my + mh - 44, mw - 20, 36 };
     draw_round_rect(bb, stride, &footer, 8, RGB(24, 34, 54), 200);
     draw_round_outline(bb, stride, &footer, 8, RGB(60, 85, 130), 1, 180);
@@ -1202,7 +1201,7 @@ static void draw_menu(uint32_t *bb, int stride) {
     draw_text_bb(bb, stride, font_ui(), mx + mw - 62, my + mh - 33, "Lock", RGB(230, 242, 255));
 }
 
-/* ---- Desktop shortcuts (Frosted Glass Plates) --------------------------- */
+/* ---- Desktop shortcuts ---------------------------------------------- */
 
 static void draw_desktop_icons(uint32_t *bb, int stride) {
     for (int i = 0; i < icon_count; i++) {
@@ -1339,7 +1338,7 @@ static bool desktop_click(int x, int y) {
                 current_toast.active = false;
                 fb_add_damage(scr_w - 320, 40, 310, 80);
             } else {
-                desktop_show_notification("MyOS Notification", "System running optimally with Glassmorphism UI", RGB(101, 217, 255));
+                desktop_show_notification("MyOS Notification", "Desktop running normally", RGB(101, 217, 255));
             }
             return true;
         }
@@ -1457,7 +1456,7 @@ void desktop_tick(void) {
         cursor_draw();
 
         /* login_render records its own damage: the whole screen only when the
-         * cached backdrop is rebuilt, otherwise just the card interior and the
+         * cached background is rebuilt, otherwise just the card interior and the
          * cursor's own region. On (re)entering the lock screen we must push a
          * full frame, otherwise the previous desktop chrome stays visible
          * around the login card. */

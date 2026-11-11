@@ -24,11 +24,10 @@
 #include "../kernel/power_net.h"
 #include "desktop.h"
 
-#include "glass.h"
 
-/* A titled "card" panel inside a window, styled with modern glassmorphism */
+/* A titled card panel inside a window */
 static void panel(surface_t *s, const rect_t *area, const char *title) {
-    glass_surface_card(s, area, title);
+    ui_surface_card(s, area, title);
 }
 
 static int kv_line(surface_t *s, int y, const char *k, const char *v, int x, int w) {
@@ -392,7 +391,7 @@ void app_open_files(void) {
 
 static void about_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     (void)w;
-    surface_fill_rect(s, c, TH_GLASS_PRIMARY);
+    surface_fill_rect(s, c, TH_SURFACE);
 
     /* Header band with product name and glowing badge */
     rect_t band = { c->x, c->y, c->w, 92 };
@@ -453,7 +452,7 @@ static const char *help_rows[] = {
 
 static void help_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     (void)w;
-    surface_fill_rect(s, c, TH_GLASS_SECONDARY);
+    surface_fill_rect(s, c, TH_SURFACE_ALT);
     rect_t p = { c->x + 20, c->y + 16, c->w - 40, c->h - 32 };
     panel(s, &p, "Keyboard and mouse");
     int y = p.y + 38;
@@ -477,7 +476,7 @@ void app_open_help(void) {
 
 static void sysinfo_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     (void)w;
-    surface_fill_rect(s, c, TH_GLASS_SECONDARY);
+    surface_fill_rect(s, c, TH_SURFACE_ALT);
     int pad = 20;
     rect_t p = { c->x + pad, c->y + pad, c->w - pad * 2, c->h - pad * 2 };
     panel(s, &p, "System monitor");
@@ -1347,21 +1346,15 @@ static void settings_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
         text_draw(s, font_bold(), b144.x + 14, b144.y + 8, "144 DPI (1.5x)", TH_TEXT_PRIMARY);
 
         y += 48;
-        text_draw(s, font_bold(), card.x + 20, y, "Glassmorphism & Visual Effects", TH_ACCENT_PRIMARY);
+        text_draw(s, font_bold(), card.x + 20, y, "Appearance", TH_ACCENT_PRIMARY);
         y += 24;
 
-        rect_t b_blur = { card.x + 20, y, 170, 30 };
-        rect_t b_motion = { card.x + 205, y, 185, 30 };
-        bool blur_on = glass_get_blur_enabled();
-        bool motion_red = glass_get_reduced_motion();
+        rect_t b_dark = { card.x + 20, y, 170, 30 };
+        bool dark_on = ui_theme_is_dark();
 
-        surface_rounded_fill(s, &b_blur, 6, blur_on ? RGB(0x1F, 0x6F, 0xEB) : RGB(0x2C, 0x36, 0x48));
-        surface_rounded_outline(s, &b_blur, 6, blur_on ? RGB(0x65, 0xD9, 0xFF) : RGB(0x45, 0x54, 0x6E), 1);
-        text_draw(s, font_bold(), b_blur.x + 16, b_blur.y + 7, blur_on ? "Glass Blur: ON" : "Glass Blur: OFF", TH_TEXT_PRIMARY);
-
-        surface_rounded_fill(s, &b_motion, 6, motion_red ? RGB(0x1F, 0x6F, 0xEB) : RGB(0x2C, 0x36, 0x48));
-        surface_rounded_outline(s, &b_motion, 6, motion_red ? RGB(0x65, 0xD9, 0xFF) : RGB(0x45, 0x54, 0x6E), 1);
-        text_draw(s, font_bold(), b_motion.x + 16, b_motion.y + 7, motion_red ? "Reduced Motion: ON" : "Reduced Motion: OFF", TH_TEXT_PRIMARY);
+        surface_rounded_fill(s, &b_dark, 6, dark_on ? RGB(0x1F, 0x6F, 0xEB) : RGB(0x2C, 0x36, 0x48));
+        surface_rounded_outline(s, &b_dark, 6, dark_on ? RGB(0x65, 0xD9, 0xFF) : RGB(0x45, 0x54, 0x6E), 1);
+        text_draw(s, font_bold(), b_dark.x + 16, b_dark.y + 7, dark_on ? "Dark Theme: ON" : "Dark Theme: OFF", TH_TEXT_PRIMARY);
 
         y += 44;
         text_draw(s, font_bold(), card.x + 20, y, "Rendering Quality & Smoothness", TH_ACCENT_PRIMARY);
@@ -1486,22 +1479,13 @@ static bool settings_event(wm_window_t *w, const gui_event_t *e) {
                 return true;
             }
 
-            rect_t b_blur = { card.x + 20, y + 128, 170, 30 };
-            rect_t b_motion = { card.x + 205, y + 128, 185, 30 };
-            if (rect_contains_point(&b_blur, e->x, e->y)) {
-                glass_set_blur_enabled(!glass_get_blur_enabled());
-                ui_strcpy(st->msg, sizeof(st->msg), glass_get_blur_enabled() ? "Frosted Glass Blur Enabled" : "Frosted Glass Blur Disabled");
+            rect_t b_dark = { card.x + 20, y + 72, 170, 30 };
+            if (rect_contains_point(&b_dark, e->x, e->y)) {
+                ui_theme_set_dark(!ui_theme_is_dark());
+                ui_strcpy(st->msg, sizeof(st->msg), ui_theme_is_dark() ? "Dark theme enabled" : "Light theme enabled");
                 sound_play_click();
                 desktop_invalidate();
                 wm_invalidate_all();
-                return true;
-            }
-            if (rect_contains_point(&b_motion, e->x, e->y)) {
-                glass_set_reduced_motion(!glass_get_reduced_motion());
-                ui_strcpy(st->msg, sizeof(st->msg), glass_get_reduced_motion() ? "Reduced Motion Enabled" : "Reduced Motion Disabled");
-                sound_play_click();
-                desktop_invalidate();
-                wm_invalidate(w);
                 return true;
             }
         } else if (st->tab == 1) {

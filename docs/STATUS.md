@@ -10,16 +10,50 @@
 
 ## Phases
 1. BASELINE
-2. RENDERING QUALITY
-3. RICH THEME (both light/dark)
-4. FLAT TOKENS & SURFACES
-5. WIDGET TOOLKIT & PANEL
+2. RENDERING QUALITY + RESOLUTION
+3. THEME (both palettes)
+4. SPLIT CSS / PYTHON / SHELL SERVICES
+5. WIDGET TOOLKIT + PANEL
 6. START MENU, DOCK, TRAY
-7. COMPOSITOR/WM A11Y
+7. COMPOSITER/WM A11Y
 8. WINDOW MANAGER
 9. APPLICATIONS
 10. GAMES
 11. BROWSER
+12. RICH AUDIO PIPELINE
+13. SHELL / TERMINAL QUALITY
+14. RUST BINDINGS FIX / GO / JAVA
+15. DPL / PKG SYSTEMS
+16. DAY/DATE / CLOCK
+17. DOCS ALIGNMENT / WIRE-UP FIXES
+18. FILESYSTEM MWRITE / RELIABILITY
+
+## Phase 1 — FLAT THEME: DONE (2026-11-11)
+- Removed the legacy translucent theme completely: gui/glass.c and gui/glass.h deleted;
+  all call sites migrated. New solid-surface design system lives in gui/theme.c/.h:
+  - ui_theme_t token set: bg, surface, surface_alt, border, text, text_muted, accent,
+    accent_hover, danger, success, warning, selection + radii (window 8 / control 6 / pill 12).
+  - Two palettes, Dark (default) + Light, selectable in Settings > Appearance
+    (Dark Theme ON/OFF toggle; verified via button + theme-set path).
+  - Opaque panels/fields/buttons: ui_render_panel/ui_render_field/ui_render_button,
+    ui_render_notification, ui_render_tooltip + surface_t variants; 1px borders;
+    2-layer soft drop shadow; 8px window / 6px control radii.
+  - Token macros TH_* preserved for existing call sites (wm.c, term.c, apps.c updated).
+- Login text now neutral: "Welcome to MyOS" / "SYSTEM READY" / "Sign in to continue"
+  (gui/login.c).
+- Intentional wording fix landed: desktop nav + Start menu now say "Browser" (was "Tor
+  Browser"); About panel still claims the old browser identity — that text is corrected
+  in the Phase 4 About rewrite.
+- Evidence (all 1024x768 native = 100% zoom): docs/screens/after/p1_login.png,
+  p1_desktop.png, p1_startmenu.png, p1_terminal.png, p1_about.png vs
+  docs/screens/before/*. Build: `make -j8` EXIT=0 with -Werror. Serial boot clean.
+- grep -ri glass|frosted|glassmorph: clean across the tree. Two upstream exceptions kept
+  (documented, not ours to break Phase 6): lib/stb_truetype.h attribution "Simon Glass";
+  netsurf hourglass cursor API names. `grep -ri blur` hits that remain are shadow
+  softness parameters (graphics.h), not backdrop blur.
+- Files changed: Makefile, gui/theme.c, gui/theme.h, gui/login.c, gui/desktop.c,
+  gui/apps.c, gui/wm.c, gui/term.c, gui/logo.c, graphics/graphics.{c,h},
+  gui/glass.c (deleted), gui/glass.h (deleted), docs/*, docs/screens/after/*.
 
 ## Phase 0 — BASELINE: DONE (2026-11-11)
 - Build: `make clean && make -j8` EXIT=0 (full rebuild incl. font bake, Rust lib). data.img

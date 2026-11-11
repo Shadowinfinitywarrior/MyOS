@@ -1,5 +1,5 @@
 #include "login.h"
-#include "glass.h"
+#include "theme.h"
 #include "logo.h"
 #include "theme.h"
 #include "text.h"
@@ -322,8 +322,7 @@ static void draw_bb_round_outline(uint32_t *bb, int stride, int scr_w, int scr_h
     }
 }
 
-/* ---- cached static backdrop -----------------------------------------------
- * The frosted tint is a full-screen alpha blend over ~786k pixels, and the
+/* ---- cached static background --------------------------------------------
  * card, shadow, logo and titles add more blending on top. None of that changes
  * between frames, so the composited result is cached in login_bg and only
  * rebuilt when the wallpaper changes. Each repaint is then one straight copy
@@ -357,7 +356,7 @@ static void login_draw_static(uint32_t *dst, int dstride, int w, int h) {
     int card_x = (w - card_w) / 2;
     int card_y = (h - card_h) / 2 - 20;
     rect_t card = { card_x, card_y, card_w, card_h };
-    glass_render_panel(dst, dstride, &card);
+    ui_render_panel(dst, dstride, &card);
 
 
     int logo_cx = card_x + card_w / 2;
@@ -369,12 +368,12 @@ static void login_draw_static(uint32_t *dst, int dstride, int w, int h) {
     draw_bb_text(dst, dstride, font_bold(), card_x + (card_w - tw) / 2, card_y + 86,
                  w, h, title, RGB(0xF2, 0xF8, 0xFF));
 
-    const char *sub = "GLASSMORPHIC DESKTOP • SYSTEM READY";
+    const char *sub = "SYSTEM READY";
     int sw = text_width(font_ui(), sub);
     draw_bb_text(dst, dstride, font_ui(), card_x + (card_w - sw) / 2, card_y + 108,
                  w, h, sub, RGB(0x9E, 0xC4, 0xFA));
 
-    const char *sub2 = "Sign in to access your glass session";
+    const char *sub2 = "Sign in to continue";
     int s2w = text_width(font_ui(), sub2);
     draw_bb_text(dst, dstride, font_ui(), card_x + (card_w - s2w) / 2, card_y + 126,
                  w, h, sub2, RGB(0x76, 0x8E, 0xB0));
@@ -426,19 +425,14 @@ void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
     int inp_w = 290, inp_h = 36;
     int inp_x = card_x + (card_w - inp_w) / 2;
 
-    /* Username Input Box: frosted glass using primitives */
+    /* Username Input Box: flat field */
     int u_y = card_y + 155;
     rect_t u_box = { inp_x, u_y, inp_w, inp_h };
     bool u_focus = (focused_field == 0);
-    glass_render_surface(bb, stride, &u_box, MyOSTheme.radius_input,
-                         MyOSTheme.glass_surface_primary, MyOSTheme.alpha_card,
-                         false, false, true);
+    ui_render_field(bb, stride, &u_box);
     if (u_focus) {
         draw_bb_round_outline(bb, stride, scr_w, scr_h, &u_box, 8,
-                              MyOSTheme.accent_primary, 220);
-        rect_t u_shine = { inp_x + 6, u_y + 1, inp_w - 12, 1 };
-        draw_bb_round_rect(bb, stride, scr_w, scr_h, &u_shine, 0,
-                           MyOSTheme.highlight_shine, MyOSTheme.alpha_shine);
+                              TH_ACCENT_PRIMARY, 220);
     }
 
     /* Username text or placeholder */
@@ -455,19 +449,14 @@ void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
         draw_bb_round_rect(bb, stride, scr_w, scr_h, &cur, 0, RGB(0x58, 0xB5, 0xFF), 255);
     }
 
-    /* Password Input Box: frosted glass using primitives */
+    /* Password Input Box: flat field */
     int p_y = u_y + 46;
     rect_t p_box = { inp_x, p_y, inp_w, inp_h };
     bool p_focus = (focused_field == 1);
-    glass_render_surface(bb, stride, &p_box, MyOSTheme.radius_input,
-                         MyOSTheme.glass_surface_primary, MyOSTheme.alpha_card,
-                         false, false, true);
+    ui_render_field(bb, stride, &p_box);
     if (p_focus) {
         draw_bb_round_outline(bb, stride, scr_w, scr_h, &p_box, 8,
-                              MyOSTheme.accent_primary, 220);
-        rect_t p_shine = { inp_x + 6, p_y + 1, inp_w - 12, 1 };
-        draw_bb_round_rect(bb, stride, scr_w, scr_h, &p_shine, 0,
-                           MyOSTheme.highlight_shine, MyOSTheme.alpha_shine);
+                              TH_ACCENT_PRIMARY, 220);
     }
     if (input_pass[0] == '\0') {
         draw_bb_text(bb, stride, font_ui(), inp_x + 14, p_y + 10, scr_w, scr_h,
@@ -495,13 +484,13 @@ void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
                      scr_w, scr_h, error_message, RGB(0xFF, 0x5F, 0x56));
     }
 
-    /* Sign In Button: electric azure glass pill using primitives */
+    /* Sign In Button: flat accent button */
     int btn_y = card_y + card_h - 56;
     rect_t btn = { inp_x, btn_y, inp_w, 38 };
-    glass_render_button(bb, stride, &btn, "Sign In", font_bold(), button_hover, false, RGB(0xFF, 0xFF, 0xFF));
+    ui_render_button(bb, stride, &btn, "Sign In", font_bold(), button_hover, false, RGB(0xFF, 0xFF, 0xFF));
 
     /* Damage only what can change frame to frame: the full screen when the
-     * cached backdrop was just rebuilt, otherwise just the card interior that
+     * cached background was just rebuilt, otherwise just the card interior that
      * holds the input boxes, error text, button and caret. */
     if (full) {
         fb_add_damage(0, 0, scr_w, scr_h);
