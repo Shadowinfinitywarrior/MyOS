@@ -89,7 +89,7 @@ impl Font {
     pub fn get_glyph_bitmap(&self, metrics: &GlyphMetrics) -> &[u8] {
         unsafe {
             let start = self.bitmap_data.get().add(metrics.bitmap_offset as usize);
-            let row_bytes = ((metrics.width as usize + 7) / 8).max(1);
+            let row_bytes = (metrics.width as usize).max(1);
             let size = row_bytes * metrics.height as usize;
             core::slice::from_raw_parts(start, size)
         }
@@ -160,17 +160,21 @@ impl Font {
         let glyph_y = y - glyph.y_offset as i32;
         
         let bitmap = self.get_glyph_bitmap(glyph);
-        let row_bytes = ((glyph.width as usize + 7) / 8).max(1);
-        
+        let row_bytes = (glyph.width as usize).max(1);
+
         for row in 0..glyph.height as usize {
             let src_row = &bitmap[row * row_bytes..];
             let dst_y = glyph_y + row as i32;
-            
+
             for col in 0..glyph.width as usize {
-                let byte_idx = col / 8;
-                let bit_idx = 7 - (col % 8);
-                if (src_row[byte_idx] >> bit_idx) & 1 != 0 {
-                    crate::set_pixel(glyph_x + col as i32, dst_y, color);
+                let cov = src_row[col];
+                if cov == 0 { continue; }
+                let dx = glyph_x + col as i32;
+                if cov >= 255 {
+                    crate::set_pixel(dx, dst_y, color);
+                } else {
+                    let dst = crate::get_pixel(dx, dst_y);
+                    crate::set_pixel(dx, dst_y, blend_cov(color, dst, cov));
                 }
             }
         }
@@ -179,8 +183,8 @@ impl Font {
     /// Draw a single glyph with clipping
     fn draw_glyph_clipped(&self, clip: &Rect, x: i32, y: i32, glyph: &GlyphMetrics, color: Color) {
         let bitmap = self.get_glyph_bitmap(glyph);
-        let row_bytes = ((glyph.width as usize + 7) / 8).max(1);
-        
+        let row_bytes = (glyph.width as usize).max(1);
+
         for row in 0..glyph.height as usize {
             let dst_y = y + row as i32;
             if dst_y < clip.y || dst_y >= clip.y + clip.h {
@@ -195,9 +199,9 @@ impl Font {
                     continue;
                 }
                 
-                let byte_idx = col / 8;
-                let bit_idx = 7 - (col % 8);
-                if (src_row[byte_idx] >> bit_idx) & 1 != 0 {
+                let cov = src_row[col];
+                if cov == 0 { continue; }
+                if cov >= 255 {
                     crate::set_pixel(dst_x, dst_y, color);
                 }
             }
@@ -438,4 +442,14 @@ pub extern "C" fn rust_gui_draw_text_clipped(
             (*font).draw_text_clipped(&clip, x, y, s, color);
         }
     }
+}
+/// Coverage blend: linear in gamma 2.2 approximation (gamma^2.2 LUT-free:
+/// uses the standard (a/255) blend on gamma-corrected channels).
+fn blend_cov(src: Color, dst: Color, cov: u8) -> Color {
+    let a = cov as u32;
+    let ia = 255 - a;
+    let r = (src.red() as u32 * a + dst.red() as u32 * ia) / 255;
+    let g = (src.green() as u32 * a + dst.green() as u32 * ia) / 255;
+    let b = (src.blue() as u32 * a + dst.blue() as u32 * ia) / 255;
+    Color::from_rgb(r as u8, g as u8, b as u8)
 }

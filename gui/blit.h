@@ -30,9 +30,9 @@ void blit_blend(uint32_t *dst, int dst_pitch, const uint32_t *src, int src_pitch
 void blit_vertical_gradient(uint32_t *dst, int dst_pitch, const rect_t *r,
                             color_t top, color_t bottom);
 
-/* 1bpp glyph blit: expands a packed monochrome bitmap at (bw,bh) into
- * (dst,color), advancing by the font's per-glyph advance. */
-void blit_glyph_1bpp(uint32_t *dst, int dst_pitch, const uint8_t *bits,
-                     int bw, int bh, color_t color);
+/* 8-bit coverage glyph blit: alpha-blends a coverage bitmap at (bw,bh)
+ * into (dst,color). */
+void blit_glyph_alpha(uint32_t *dst, int dst_pitch, const uint8_t *cov,
+                      int bw, int bh, color_t color);
 
 #endif

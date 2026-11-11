@@ -36,33 +36,8 @@ static inline void blend_px(uint32_t *bb, int stride, int x, int y,
 
 static void draw_bb_text(uint32_t *bb, int stride, const baked_font_t *f, int x, int y,
                          int scr_w, int scr_h, const char *str, color_t c) {
-    if (!bb || !f || !str) return;
-    int pen = x;
-    for (int i = 0; str[i]; ) {
-        uint32_t cp;
-        int n = utf8_decode(str + i, &cp);
-        i += n;
-        if (cp < (uint32_t)f->first_cp || cp >= (uint32_t)(f->first_cp + f->glyph_count))
-            continue;
-        int idx = (int)cp - f->first_cp;
-        int gw = f->gw[idx], gh = f->gh[idx];
-        int xo = f->xo[idx], yo = f->yo[idx];
-        int xa = f->xa[idx];
-        const uint8_t *bits = f->bitmap + f->bo[idx];
-        int pitch_bits = (gw + 7) / 8;
-        for (int r = 0; r < gh; r++) {
-            int py = y + yo + r;
-            if (py < 0 || py >= scr_h) continue;
-            for (int col = 0; col < gw; col++) {
-                int px_x = pen + xo + col;
-                if (px_x < 0 || px_x >= scr_w) continue;
-                if (bits[r * pitch_bits + (col >> 3)] & (1 << (col & 7))) {
-                    blend_px(bb, stride, px_x, py, scr_w, scr_h, c, 255);
-                }
-            }
-        }
-        pen += xa;
-    }
+    (void)scr_w; (void)scr_h;
+    text_draw_bb(bb, stride, f, x, y, str, c);
 }
 
 /* Linear interpolate color */

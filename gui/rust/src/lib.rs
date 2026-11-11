@@ -15,7 +15,7 @@ pub use renderer::{
     clear, draw_circle, draw_line, draw_line_thick, draw_rect, draw_rounded_rect,
     fill_circle, fill_ellipse, fill_gradient_h, fill_gradient_v, fill_rect, fill_rounded_rect,
     get_framebuffer, get_framebuffer_pitch, get_framebuffer_size, init_renderer,
-    set_pixel, blit_surface, blit_surface_alpha,
+    set_pixel, get_pixel, blit_surface, blit_surface_alpha,
     draw_ellipse, draw_text,
 };
 pub use window::{

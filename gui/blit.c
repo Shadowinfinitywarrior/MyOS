@@ -92,14 +92,20 @@ void blit_vertical_gradient(uint32_t *dst, int dst_pitch, const rect_t *r,
     }
 }
 
-void blit_glyph_1bpp(uint32_t *dst, int dst_pitch, const uint8_t *bits,
-                     int bw, int bh, color_t color) {
-    int stride = (bw + 7) / 8;
+void blit_glyph_alpha(uint32_t *dst, int dst_pitch, const uint8_t *cov,
+                      int bw, int bh, color_t color) {
     for (int row = 0; row < bh; row++) {
-        const uint8_t *brow = bits + row * stride;
+        const uint8_t *brow = cov + (size_t)row * bw;
         uint32_t *d = (uint32_t *)((uint8_t *)dst + (size_t)row * dst_pitch);
         for (int col = 0; col < bw; col++) {
-            if (brow[col >> 3] & (1 << (col & 7))) d[col] = color;
+            uint32_t a = brow[col];
+            if (a == 0) continue;
+            if (a >= 255) { d[col] = color; continue; }
+            uint32_t c0 = d[col];
+            uint32_t r = ((color >> 16) & 0xFF) * a + ((c0 >> 16) & 0xFF) * (255 - a);
+            uint32_t g = ((color >> 8) & 0xFF) * a + ((c0 >> 8) & 0xFF) * (255 - a);
+            uint32_t b = (color & 0xFF) * a + (c0 & 0xFF) * (255 - a);
+            d[col] = ((r / 255) << 16) | ((g / 255) << 8) | (b / 255);
         }
     }
 }

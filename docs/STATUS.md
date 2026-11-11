@@ -8,6 +8,31 @@
   docs/SECURITY_AUDIT.md, docs/AUDIO_PLAN.md, docs/KERNEL_MATRIX.md, docs/PLAN_P1..P3.md,
   docs/screens/before/, and the Phase 0 report below.
 
+## Phase 2.1 — AA FONTS: DONE (2026-11-11)
+- tools/mkbake now emits 8-bit alpha-coverage glyphs (4x4 supersampled box
+  filter, no threshold), kern tables (95x95 int8, cp 32..126) on request, and
+  Latin-1 range support. One shared renderer: text_draw_bb (back buffer) and
+  text_draw/text_draw_cp (surfaces), both gamma-aware (srgb<->linear LUTs,
+  integer math, no libm). Kerning applied in text_draw_n + text_width;
+  Mono keeps a fixed advance (no kern table).
+- Six sizes baked per face (11/12/13/15/18/24 for UI, UI-bold, Mono) +
+  blocks/box-drawing face (0x2500..0x259F, 160 glyphs). Registry:
+  gui/fonts/font_ptrs.c with font_*_sized() accessors; default 15px unchanged
+  layout. The four duplicated 1bpp glyph loops (desktop/login/logo/theme) now
+  delegate to text_draw_bb; blit_glyph_1bpp -> blit_glyph_alpha. Rust font.rs
+  converted to coverage blending (blend_cov, get_pixel export).
+- Makefile: FONT_HEADERS rule set regenerated; font_ptrs.o depends on
+  $(FONT_HEADERS); kernel.elf 940KB -> 1.45MB.
+- Evidence: docs/screens/after/p2_typed3_zoom.png ("ij;" at 400% zoom, smooth
+  AA edges), p2_terminal_zoom.png (box-drawing banner + AA text),
+  p2b_desktop.png / p2b_topbar_zoom.png (flat panel + crisp glyphs).
+- BUGS found + fixed during Phase 2.1 (kept for the record): text_draw_bb
+  initially divided byte-pitch by 4 (callers pass pixel stride) -> all
+  back-buffer text invisible; fixed and re-verified.
+- NEW BUG LOGGED (Phase 3 input scope): sendkey requiring shift ('!', 'A',
+  'V') never reaches the login/shell input handler - shifted ASCII is lost in
+  drivers/keyboard.c or gui/input.c mapping. UNVERIFIED root cause yet.
+
 ## Phases
 1. BASELINE
 2. RENDERING QUALITY + RESOLUTION

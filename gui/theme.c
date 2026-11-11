@@ -213,38 +213,9 @@ void ui_drop_shadow(uint32_t *bb, int stride, const rect_t *r, int radius) {
     ui_round_rect_aa(bb, stride, &s2, radius, RGB(0, 0, 0), 26, scr_w, scr_h);
 }
 
-/* --- Shared glyph loop (backbuffer) --- */
-
 static void ui_bb_text(uint32_t *bb, int stride, const baked_font_t *font,
                        int tx, int ty, const char *s, color_t text_color) {
-    if (!bb || !font || !s) return;
-    int scr_w, scr_h;
-    scr_bounds(&scr_w, &scr_h);
-    for (int i = 0; s[i]; ) {
-        uint32_t cp;
-        int n = utf8_decode(s + i, &cp);
-        i += n;
-        if (cp < (uint32_t)font->first_cp ||
-            cp >= (uint32_t)(font->first_cp + font->glyph_count)) continue;
-        int idx = (int)cp - font->first_cp;
-        int gw = font->gw[idx], gh = font->gh[idx];
-        int xo = font->xo[idx], yo = font->yo[idx];
-        int xa = font->xa[idx];
-        const uint8_t *bits = font->bitmap + font->bo[idx];
-        int pitch_bits = (gw + 7) / 8;
-        for (int row = 0; row < gh; row++) {
-            int py = ty + yo + row;
-            if (py < 0 || py >= scr_h) continue;
-            for (int col = 0; col < gw; col++) {
-                int px = tx + xo + col;
-                if (px < 0 || px >= scr_w) continue;
-                if (bits[row * pitch_bits + (col >> 3)] & (1 << (col & 7))) {
-                    bb[(size_t)py * (size_t)stride + px] = text_color;
-                }
-            }
-        }
-        tx += xa;
-    }
+    text_draw_bb(bb, stride, font, tx, ty, s, text_color);
 }
 
 /* =========================================================================

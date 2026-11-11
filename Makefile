@@ -34,36 +34,33 @@ BUILD = build
 
 all: $(BUILD)/myos.img
 
-# ---- GUI font baking --------------------------------------------------------
+# ---- GUI font baking (8-bit alpha coverage, multiple sizes) -----------------
 FONT_TTF_DIR ?= /usr/share/fonts/truetype/dejavu
 MKBAKE       := $(BUILD)/mkbake
-FONT_PX      := 15
+FONT_SIZES   := 11 12 13 15 18 24
 FONT_FIRST   := 32
-FONT_LAST    := 126
+FONT_LAST    := 255
 
-FONT_HEADERS := gui/fonts/ui.h gui/fonts/mono.h gui/fonts/ubold.h gui/fonts/blocks.h
-
-FONT_BLOCK_FIRST := 0x2580
-FONT_BLOCK_LAST  := 0x259F
+FONT_HEADERS := $(foreach s,$(FONT_SIZES),gui/fonts/ui_$(s).h gui/fonts/ubold_$(s).h gui/fonts/mono_$(s).h) \
+                gui/fonts/blocks.h
 
 $(MKBAKE): tools/mkbake/main.c tools/mkbake/stb_truetype.h | $(BUILD)
 	$(CC) -O2 -o $@ $< -lm
 
-gui/fonts/ui.h: $(MKBAKE)
-	@mkdir -p $(dir $@)
-	$(MKBAKE) $(FONT_TTF_DIR)/DejaVuSans.ttf $@ UI $(FONT_PX) $(FONT_FIRST) $(FONT_LAST)
+define bake_font_face
+gui/fonts/$(1)_$(2).h: $(MKBAKE) $(FONT_TTF_DIR)/$(3)
+	@mkdir -p $$(dir $$@)
+	$(MKBAKE) $(FONT_TTF_DIR)/$(3) $$@ $(4)$(2) $(2) $(FONT_FIRST) $(FONT_LAST) $(5)
 
-gui/fonts/mono.h: $(MKBAKE)
-	@mkdir -p $(dir $@)
-	$(MKBAKE) $(FONT_TTF_DIR)/DejaVuSansMono.ttf $@ MONO $(FONT_PX) $(FONT_FIRST) $(FONT_LAST) 75
+endef
 
-gui/fonts/ubold.h: $(MKBAKE)
-	@mkdir -p $(dir $@)
-	$(MKBAKE) $(FONT_TTF_DIR)/DejaVuSans-Bold.ttf $@ UBOLD $(FONT_PX) $(FONT_FIRST) $(FONT_LAST)
+$(foreach s,$(FONT_SIZES),$(eval $(call bake_font_face,ui,$(s),DejaVuSans.ttf,UI,kern)))
+$(foreach s,$(FONT_SIZES),$(eval $(call bake_font_face,ubold,$(s),DejaVuSans-Bold.ttf,UBOLD,kern)))
+$(foreach s,$(FONT_SIZES),$(eval $(call bake_font_face,mono,$(s),DejaVuSansMono.ttf,MONO,)))
 
-gui/fonts/blocks.h: $(MKBAKE)
+gui/fonts/blocks.h: $(MKBAKE) $(FONT_TTF_DIR)/DejaVuSansMono.ttf
 	@mkdir -p $(dir $@)
-	$(MKBAKE) $(FONT_TTF_DIR)/DejaVuSansMono.ttf $@ BLOCKS $(FONT_PX) $(FONT_BLOCK_FIRST) $(FONT_BLOCK_LAST)
+	$(MKBAKE) $(FONT_TTF_DIR)/DejaVuSansMono.ttf $@ BLOCKS 15 0x2500 0x259F
 
 fonts: $(FONT_HEADERS)
 
@@ -328,6 +325,10 @@ $(BUILD)/%.o: lib/%.c | $(BUILD)
 $(BUILD)/gui/%.o: gui/%.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# The baked font headers must exist (and be regenerated when mkbake changes)
+# before the font registry compiles.
+$(BUILD)/gui/fonts/font_ptrs.o: $(FONT_HEADERS)
 
 # ---- User-space programs (built separately, embedded into the kernel) ----
 USER_PROGS = hello forkdemo stacktrip init sh compositor cat echo pwd date whoami uname kill touch calc df env version help ls free ps uptime reboot shutdown files
