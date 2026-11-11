@@ -38,6 +38,10 @@ typedef struct files_state {
     char        selected_filename[64];
     bool        selected_is_deb;
     bool        drop_highlight;   /* a drag-and-drop is hovering over us */
+    char        edit_buf[64];     /* inline rename / new-file name buffer  */
+    bool        editing;          /* an inline name edit owns the keyboard */
+    bool        edit_new;         /* editing a brand-new file's name       */
+    bool        confirm_delete;   /* Enter will delete the selection       */
 } files_state_t;
 /* *****/
 
@@ -195,6 +199,255 @@ static const file_place_t file_places[] = {
 };
 #define FILE_PLACES_COUNT 6
 
+/* ---- Files CRUD: toolbar, context menu, inline rename -------------------- */
+
+#define FILES_TOOL_H   30                  /* toolbar strip under the header */
+#define FILES_BTN_W    76
+#define FILES_BTN_H    22
+
+/* A wg_menubar_t is the toolkit's routing + paint vehicle for dropdown menus.
+ * The Files window keeps one with no tabs purely to host its context menu. */
+static wg_menubar_t files_bar;
+static wg_menu_t    files_ctx_menu;
+
+/* The child directory entry shown on list row `row`, or NULL. */
+static vfs_node_t *files_child_at(files_state_t *st, int row) {
+    if (!st || !st->node || !st->node->readdir || row < 0) return NULL;
+    return st->node->readdir(st->node, (uint32_t)row);
+}
+
+/* Re-resolve the directory after its entries changed and repaint. */
+static void files_refresh(files_state_t *st, wm_window_t *w) {
+    st->node = vfs_resolve_path(st->path);
+    st->sel = 0;
+    st->selected_filename[0] = '\0';
+    st->selected_is_deb = false;
+    wm_invalidate(w);
+}
+
+/* Create `name` in the open directory (novafs create hook, ramfs fallback).
+ * Returns false when the inline editor should stay open for a retry. */
+static bool files_commit_new(wm_window_t *w, files_state_t *st, const char *name) {
+    if (!st->node) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "No directory open");
+        return true;
+    }
+    if (!name || !name[0]) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Name cannot be empty");
+        return false;
+    }
+    if (st->node->finddir && st->node->finddir(st->node, name)) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Already exists: %s", name);
+        return false;
+    }
+    bool ok = false;
+    if (st->node->create) {
+        ok = (st->node->create(st->node, name, 0) == 0);
+    } else {
+        ok = (ramfs_create_file(st->node, name) != NULL);
+    }
+    if (!ok) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Create failed: %s", name);
+        return false;
+    }
+    files_refresh(st, w);
+    snprintf(st->status_msg, sizeof(st->status_msg), "Created %s", name);
+    return true;
+}
+
+/* Rename the selected entry. No VFS rename hook exists, so copy the old entry
+ * to the new name and unlink the original (which needs an unlink hook).
+ * Returns false when the inline editor should stay open for a retry. */
+static bool files_commit_rename(wm_window_t *w, files_state_t *st, const char *name) {
+    vfs_node_t *child = files_child_at(st, st->sel);
+    if (!child) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Nothing selected");
+        return true;
+    }
+    if (!name || !name[0]) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Name cannot be empty");
+        return false;
+    }
+    if (strcmp(name, child->name) == 0) return true;
+    if (st->node->finddir && st->node->finddir(st->node, name)) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Already exists: %s", name);
+        return false;
+    }
+    if (!st->node->unlink) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Rename not supported on this volume");
+        return true;
+    }
+    if (!files_copy_into(st->node, name, child)) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Rename failed: %s", name);
+        return true;
+    }
+    if (st->node->unlink(st->node, child->name) != 0) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Rename failed: %s", name);
+        return true;
+    }
+    files_refresh(st, w);
+    snprintf(st->status_msg, sizeof(st->status_msg), "Renamed to %s", name);
+    return true;
+}
+
+/* Delete the selected entry (files only; deleting a folder is refused). */
+static void files_commit_delete(wm_window_t *w, files_state_t *st) {
+    vfs_node_t *child = files_child_at(st, st->sel);
+    if (!child) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Nothing to delete");
+        return;
+    }
+    if (child->flags & VFS_DIRECTORY) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Folders cannot be deleted");
+        return;
+    }
+    if (!st->node->unlink) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Delete not supported on this volume");
+        return;
+    }
+    if (st->node->unlink(st->node, child->name) != 0) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Delete failed: %s", child->name);
+        return;
+    }
+    char gone[64];
+    strncpy(gone, child->name, sizeof(gone) - 1);
+    gone[sizeof(gone) - 1] = '\0';
+    files_refresh(st, w);
+    snprintf(st->status_msg, sizeof(st->status_msg), "Deleted %s", gone);
+}
+
+/* Arm the inline editor for the selected row, or for a brand-new file. */
+static void files_begin_edit(wm_window_t *w, files_state_t *st, bool new_file) {
+    st->edit_new = new_file;
+    st->editing = true;
+    st->confirm_delete = false;
+    st->edit_buf[0] = '\0';
+    if (!new_file) {
+        vfs_node_t *child = files_child_at(st, st->sel);
+        if (!child) {
+            st->editing = false;
+            snprintf(st->status_msg, sizeof(st->status_msg), "Select a file to rename");
+            wm_invalidate(w);
+            return;
+        }
+        strncpy(st->edit_buf, child->name, sizeof(st->edit_buf) - 1);
+        st->edit_buf[sizeof(st->edit_buf) - 1] = '\0';
+        snprintf(st->status_msg, sizeof(st->status_msg),
+                 "Rename %s: Enter commits, Esc cancels", child->name);
+    } else {
+        snprintf(st->status_msg, sizeof(st->status_msg),
+                 "New file: type a name, Enter creates");
+    }
+    wm_invalidate(w);
+}
+
+/* "name • type • size" for the selected row, for the properties line. */
+static void files_properties(files_state_t *st, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    vfs_node_t *child = files_child_at(st, st->sel);
+    if (!child) { out[0] = '\0'; return; }
+    bool is_dir = (child->flags & VFS_DIRECTORY) != 0;
+    const char *type = is_dir ? "Folder"
+                    : (strstr(child->name, ".deb") ? "Debian Package" : "Document");
+    char size[24];
+    if (is_dir) {
+        strcpy(size, "--");
+    } else if (child->length >= 1024u * 1024u) {
+        snprintf(size, sizeof(size), "%u MB", child->length / (1024u * 1024u));
+    } else if (child->length >= 1024u) {
+        snprintf(size, sizeof(size), "%u KB", child->length / 1024u);
+    } else {
+        snprintf(size, sizeof(size), "%u B", child->length);
+    }
+    snprintf(out, cap, "%s  •  %s  •  %s", child->name, type, size);
+}
+
+static void files_ctx_open(wg_widget_t *w, void *user) {
+    (void)w;
+    wm_window_t *win = (wm_window_t *)user;
+    if (!win || !win->user) return;
+    files_state_t *st = (files_state_t *)win->user;
+    vfs_node_t *child = files_child_at(st, st->sel);
+    if (!child) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Nothing selected");
+        wm_invalidate(win);
+        return;
+    }
+    if (child->flags & VFS_DIRECTORY) {
+        char newpath[128];
+        path_join(newpath, sizeof(newpath), st->path, child->name);
+        vfs_node_t *n = vfs_resolve_path(newpath);
+        if (n) {
+            strncpy(st->path, newpath, sizeof(st->path) - 1);
+            st->path[sizeof(st->path) - 1] = '\0';
+            st->node = n;
+            st->sel = 0;
+            st->selected_filename[0] = '\0';
+            st->status_msg[0] = '\0';
+        } else {
+            snprintf(st->status_msg, sizeof(st->status_msg), "Cannot open %s", child->name);
+        }
+    } else if (strstr(child->name, ".deb") != NULL) {
+        char deb_path[160];
+        path_join(deb_path, sizeof(deb_path), st->path, child->name);
+        pkg_install_deb_file(deb_path);
+        snprintf(st->status_msg, sizeof(st->status_msg), "Package installed: %s", child->name);
+    } else {
+        snprintf(st->status_msg, sizeof(st->status_msg), "No application opens %s", child->name);
+    }
+    wm_invalidate(win);
+}
+
+static void files_ctx_rename(wg_widget_t *w, void *user) {
+    (void)w;
+    wm_window_t *win = (wm_window_t *)user;
+    if (win && win->user) files_begin_edit(win, (files_state_t *)win->user, false);
+}
+
+static void files_ctx_delete(wg_widget_t *w, void *user) {
+    (void)w;
+    wm_window_t *win = (wm_window_t *)user;
+    if (!win || !win->user) return;
+    files_state_t *st = (files_state_t *)win->user;
+    st->confirm_delete = true;
+    snprintf(st->status_msg, sizeof(st->status_msg), "Press Enter to confirm delete");
+    wm_invalidate(win);
+}
+
+static void files_ctx_copy_path(wg_widget_t *w, void *user) {
+    (void)w;
+    wm_window_t *win = (wm_window_t *)user;
+    if (!win || !win->user) return;
+    files_state_t *st = (files_state_t *)win->user;
+    vfs_node_t *child = files_child_at(st, st->sel);
+    if (!child) {
+        snprintf(st->status_msg, sizeof(st->status_msg), "Nothing selected");
+        wm_invalidate(win);
+        return;
+    }
+    char full[160];
+    path_join(full, sizeof(full), st->path, child->name);
+    clipboard_set_text(full);
+    snprintf(st->status_msg, sizeof(st->status_msg), "Copied path: %s", full);
+    wm_invalidate(win);
+}
+
+/* Open the right-click context menu for a file row at (x, y) screen coords. */
+static void files_open_ctx(wm_window_t *w, int x, int y) {
+    wg_menu_t *m = &files_ctx_menu;
+    m->title = "File"; m->item_count = 0;
+    m->items[m->item_count++] = (wg_menu_item_t){ "Open", NULL, false, false, true, NULL, files_ctx_open, w };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Rename", NULL, false, false, true, NULL, files_ctx_rename, w };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Delete", NULL, false, false, true, NULL, files_ctx_delete, w };
+    m->items[m->item_count++] = (wg_menu_item_t){ "", NULL, true, false, true, NULL, NULL, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){ "Copy Path", NULL, false, false, true, NULL, files_ctx_copy_path, w };
+    /* Keep g_active_bar NULL: the bar hosts no tabs, and the toolkit's
+     * arrow-key tab switch divides by the tab count. */
+    wg_menubar_activate(NULL);
+    wg_menu_open(m, x, y);
+    wm_invalidate(w);
+}
+
 static void files_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     files_state_t *st = (files_state_t *)w->user;
     if (!st) return;
@@ -244,16 +497,58 @@ static void files_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
         text_draw(s, font_bold(), btn_inst.x + (btn_inst.w - 76) / 2, btn_inst.y + 5, "Install .deb", inst_txt);
     }
 
+    /* 1b. CRUD Toolbar (y: 36 to 66): New File / Rename / Delete + properties */
+    rect_t toolbar = { c->x, c->y + 36, c->w, FILES_TOOL_H };
+    surface_fill_rect(s, &toolbar, RGB(0x15, 0x18, 0x22));
+    rect_t tb_line = { c->x, c->y + 66, c->w, 1 };
+    surface_fill_rect(s, &tb_line, RGB(0x2B, 0x33, 0x47));
+
+    int tb_main_x = c->x + 140;
+    vfs_node_t *tb_sel = files_child_at(st, st->sel);
+    bool tb_has_file = (tb_sel != NULL) && !(tb_sel->flags & VFS_DIRECTORY);
+
+    rect_t btn_new = { tb_main_x + 8,   c->y + 40, FILES_BTN_W, FILES_BTN_H };
+    rect_t btn_ren = { tb_main_x + 92,  c->y + 40, FILES_BTN_W, FILES_BTN_H };
+    rect_t btn_del = { tb_main_x + 176, c->y + 40, FILES_BTN_W, FILES_BTN_H };
+
+    surface_rounded_fill(s, &btn_new, 4, RGB(0x25, 0x2C, 0x3D));
+    surface_rounded_outline(s, &btn_new, 4, RGB(0x3B, 0x46, 0x5E), 1);
+    text_draw(s, font_bold(), btn_new.x + (btn_new.w - text_width(font_bold(), "New File")) / 2,
+              btn_new.y + 4, "New File", RGB(0x52, 0xE8, 0x8C));
+
+    surface_rounded_fill(s, &btn_ren, 4, tb_has_file ? RGB(0x25, 0x2C, 0x3D) : RGB(0x22, 0x28, 0x38));
+    surface_rounded_outline(s, &btn_ren, 4, tb_has_file ? RGB(0x3B, 0x46, 0x5E) : RGB(0x35, 0x40, 0x54), 1);
+    text_draw(s, font_bold(), btn_ren.x + (btn_ren.w - text_width(font_bold(), "Rename")) / 2,
+              btn_ren.y + 4, "Rename", tb_has_file ? RGB(0xF1, 0xC4, 0x0F) : RGB(0x6E, 0x7E, 0x94));
+
+    bool del_armed = st->confirm_delete;
+    surface_rounded_fill(s, &btn_del, 4,
+                         del_armed ? RGB(0x3A, 0x22, 0x28) : (tb_has_file ? RGB(0x25, 0x2C, 0x3D) : RGB(0x22, 0x28, 0x38)));
+    surface_rounded_outline(s, &btn_del, 4,
+                            del_armed ? RGB(0xE7, 0x4C, 0x3C) : (tb_has_file ? RGB(0x3B, 0x46, 0x5E) : RGB(0x35, 0x40, 0x54)), 1);
+    text_draw(s, font_bold(), btn_del.x + (btn_del.w - text_width(font_bold(), "Delete")) / 2,
+              btn_del.y + 4, "Delete",
+              del_armed ? RGB(0xFF, 0x7B, 0x72) : (tb_has_file ? RGB(0xFF, 0x7B, 0x72) : RGB(0x6E, 0x7E, 0x94)));
+
+    /* Properties line for the selection, right-aligned past the buttons. */
+    char props[96];
+    files_properties(st, props, sizeof(props));
+    if (props[0]) {
+        int px = c->x + c->w - 12 - text_width(font_mono(), props);
+        if (px >= btn_del.x + btn_del.w + 16)
+            text_draw(s, font_mono(), px, c->y + 45, props, RGB(0x9E, 0xAE, 0xC4));
+    }
+
     /* 2. Left Places / Bookmarks Sidebar (Width: 140px) */
     int sb_w = 140;
-    rect_t sidebar = { c->x, c->y + 36, sb_w, c->h - 60 };
+    rect_t sidebar = { c->x, c->y + 66, sb_w, c->h - 90 };
     surface_fill_rect(s, &sidebar, RGB(0x15, 0x18, 0x22));
-    rect_t sb_line = { c->x + sb_w - 1, c->y + 36, 1, c->h - 60 };
+    rect_t sb_line = { c->x + sb_w - 1, c->y + 66, 1, c->h - 90 };
     surface_fill_rect(s, &sb_line, RGB(0x25, 0x2D, 0x3D));
 
-    text_draw(s, font_bold(), c->x + 12, c->y + 46, "PLACES", RGB(0x6A, 0x7B, 0x94));
+    text_draw(s, font_bold(), c->x + 12, c->y + 76, "PLACES", RGB(0x6A, 0x7B, 0x94));
 
-    int s_y = c->y + 66;
+    int s_y = c->y + 96;
     for (int i = 0; i < FILE_PLACES_COUNT; i++) {
         rect_t item = { c->x + 6, s_y, sb_w - 12, 26 };
         bool active = (strcmp(st->path, file_places[i].path) == 0);
@@ -276,8 +571,8 @@ static void files_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     /* 3. Main File List View */
     int main_x = c->x + sb_w;
     int main_w = c->w - sb_w;
-    int main_y = c->y + 36;
-    int main_h = c->h - 60;
+    int main_y = c->y + 66;
+    int main_h = c->h - 90;
 
     /* Column Header */
     rect_t list_hdr = { main_x, main_y, main_w, 22 };
@@ -340,9 +635,11 @@ static void files_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
                 surface_rounded_fill(s, &page, 1, RGB(0x3B, 0x82, 0xF6));
             }
 
-            /* Filename */
+            /* Filename (swapped for an inline field while renaming this row) */
+            bool row_editing = st->editing && !st->edit_new && idx == st->sel;
             color_t name_color = is_deb ? RGB(0xFF, 0x7B, 0x72) : (is_dir ? RGB(0xFF, 0xE0, 0x82) : RGB(0xF0, 0xF6, 0xFC));
-            text_draw(s, font_ui(), main_x + 34, row_y + 2, child->name, name_color);
+            if (!row_editing)
+                text_draw(s, font_ui(), main_x + 34, row_y + 2, child->name, name_color);
 
             /* File Type String */
             const char *type_str = is_dir ? "Folder" : (is_deb ? "Debian Package" : (is_exec ? "Executable" : "Document"));
@@ -362,6 +659,21 @@ static void files_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
             }
             text_draw(s, font_mono(), main_x + main_w - 75, row_y + 2, sizebuf, RGB(0x7D, 0x8D, 0xA2));
 
+            /* Inline rename field over this row */
+            if (row_editing) {
+                int fw = main_w - 228;
+                if (fw < 60) fw = 60;
+                rect_t fld = { main_x + 32, row_y - 2, fw, 20 };
+                surface_rounded_fill(s, &fld, 3, RGB(0x0F, 0x12, 0x19));
+                surface_rounded_outline(s, &fld, 3, TH_ACCENT_PRIMARY, 1);
+                text_draw(s, font_mono(), fld.x + 6, fld.y + 3, st->edit_buf, RGB(0xF0, 0xF6, 0xFC));
+                if ((timer_get_ms() / 500) % 2 == 0) {
+                    rect_t crt = { fld.x + 6 + text_width(font_mono(), st->edit_buf),
+                                   fld.y + 4, 2, fld.h - 8 };
+                    surface_fill_rect(s, &crt, TH_ACCENT_PRIMARY);
+                }
+            }
+
             row_y += row_h;
             idx++;
         }
@@ -369,6 +681,28 @@ static void files_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
 
     if (total_files == 0) {
         text_draw(s, font_ui(), main_x + 20, main_y + 36, "(Folder is empty)", RGB(0x6E, 0x7E, 0x94));
+    }
+
+    /* Inline "New File" entry: an extra editable row below the list. */
+    if (st->editing && st->edit_new && row_y + 24 < c->y + c->h - 30) {
+        rect_t hl = { main_x + 4, row_y - 2, main_w - 8, row_h };
+        surface_rounded_fill(s, &hl, 4, RGB(0x22, 0x2E, 0x44));
+        surface_rounded_outline(s, &hl, 4, TH_ACCENT_PRIMARY, 1);
+        int fw = main_w - 228;
+        if (fw < 60) fw = 60;
+        rect_t fld = { main_x + 32, row_y - 2, fw, 20 };
+        surface_rounded_fill(s, &fld, 3, RGB(0x0F, 0x12, 0x19));
+        surface_rounded_outline(s, &fld, 3, TH_ACCENT_PRIMARY, 1);
+        bool typed = st->edit_buf[0] != '\0';
+        text_draw(s, font_mono(), fld.x + 6, fld.y + 3,
+                  typed ? st->edit_buf : "(new file name)",
+                  typed ? RGB(0xF0, 0xF6, 0xFC) : RGB(0x6E, 0x7E, 0x94));
+        if ((timer_get_ms() / 500) % 2 == 0) {
+            rect_t crt = { fld.x + 6 + text_width(font_mono(),
+                               typed ? st->edit_buf : "(new file name)"),
+                           fld.y + 4, 2, fld.h - 8 };
+            surface_fill_rect(s, &crt, TH_ACCENT_PRIMARY);
+        }
     }
 
     /* 4. Footer & Status Bar */
@@ -397,8 +731,42 @@ static bool files_event(wm_window_t *w, const gui_event_t *e) {
     rect_t c;
     wm_client_screen_rect(w, &c);
 
+    /* The right-click context menu (or an inline edit) owns input while open.
+     * The desktop routes menu events first when this window hosts the bar;
+     * this is the fallback for when no other bar is installed. */
+    if (wg_menu_any_open() && wg_menubar_event(&files_bar, e)) {
+        wm_invalidate(w);
+        return true;
+    }
+
     if (e->type == EV_MOUSE_DOWN) {
         int mx = e->x, my = e->y;
+
+        /* A click anywhere cancels an inline edit or an armed delete. */
+        st->confirm_delete = false;
+        if (st->editing) {
+            st->editing = false;
+            snprintf(st->status_msg, sizeof(st->status_msg),
+                     st->edit_new ? "New file cancelled" : "Rename cancelled");
+            wm_invalidate(w);
+        }
+
+        /* Right click on a file row: select it and open its context menu. */
+        if (e->button == 1) {
+            int rmx = c.x + 140;
+            int rly = c.y + 66 + 26;
+            if (mx >= rmx && mx < c.x + c.w && my >= rly && my < c.y + c.h - 24 &&
+                st->node && st->node->readdir) {
+                int row = (my - rly) / 24;
+                vfs_node_t *child = st->node->readdir(st->node, (uint32_t)row);
+                if (child) {
+                    st->sel = row;
+                    files_open_ctx(w, mx, my);
+                    return true;
+                }
+            }
+            return true;    /* swallow right clicks elsewhere in the client */
+        }
 
         /* Click on "Up" button (c->x + 8, c->y + 6, 32, 24) */
         if (mx >= c.x + 8 && mx <= c.x + 40 && my >= c.y + 6 && my <= c.y + 30) {
@@ -435,9 +803,33 @@ static bool files_event(wm_window_t *w, const gui_event_t *e) {
             return true;
         }
 
+        /* CRUD toolbar buttons (strip below the header, y: 40 to 62) */
+        int tmx = c.x + 148;
+        if (my >= c.y + 40 && my <= c.y + 62) {
+            if (mx >= tmx && mx <= tmx + FILES_BTN_W) {                 /* New File */
+                files_begin_edit(w, st, true);
+                return true;
+            }
+            if (mx >= tmx + 84 && mx <= tmx + 84 + FILES_BTN_W) {       /* Rename */
+                files_begin_edit(w, st, false);
+                return true;
+            }
+            if (mx >= tmx + 168 && mx <= tmx + 168 + FILES_BTN_W) {     /* Delete */
+                vfs_node_t *child = files_child_at(st, st->sel);
+                if (child) {
+                    st->confirm_delete = true;
+                    snprintf(st->status_msg, sizeof(st->status_msg), "Press Enter to confirm delete");
+                } else {
+                    snprintf(st->status_msg, sizeof(st->status_msg), "Nothing to delete");
+                }
+                wm_invalidate(w);
+                return true;
+            }
+        }
+
         /* Click on Left Places / Bookmarks Sidebar (x < c.x + 140) */
-        if (mx >= c.x && mx < c.x + 140 && my >= c.y + 66 && my < c.y + 66 + FILE_PLACES_COUNT * 30) {
-            int place_idx = (my - (c.y + 66)) / 30;
+        if (mx >= c.x && mx < c.x + 140 && my >= c.y + 96 && my < c.y + 96 + FILE_PLACES_COUNT * 30) {
+            int place_idx = (my - (c.y + 96)) / 30;
             if (place_idx >= 0 && place_idx < FILE_PLACES_COUNT) {
                 strncpy(st->path, file_places[place_idx].path, sizeof(st->path) - 1);
                 st->path[sizeof(st->path) - 1] = '\0';
@@ -451,7 +843,7 @@ static bool files_event(wm_window_t *w, const gui_event_t *e) {
 
         /* Click on File Row in Main List View */
         int main_x = c.x + 140;
-        int list_y0 = c.y + 36 + 26;
+        int list_y0 = c.y + 66 + 26;
         if (mx >= main_x && mx < c.x + c.w && my >= list_y0 && my < c.y + c.h - 24) {
             int row = (my - list_y0) / 24;
             if (st->node && st->node->readdir) {
@@ -488,6 +880,57 @@ static bool files_event(wm_window_t *w, const gui_event_t *e) {
                     return true;
                 }
             }
+        }
+    }
+
+    /* Inline name editing swallows every key until Enter or Esc. */
+    if (e->type == EV_KEY_DOWN && st->editing) {
+        if (e->keycode == GUIKEY_ESCAPE) {
+            st->editing = false;
+            snprintf(st->status_msg, sizeof(st->status_msg),
+                     st->edit_new ? "New file cancelled" : "Rename cancelled");
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->keycode == GUIKEY_ENTER || e->ascii == '\r') {
+            bool new_file = st->edit_new;
+            bool done = new_file ? files_commit_new(w, st, st->edit_buf)
+                                 : files_commit_rename(w, st, st->edit_buf);
+            st->editing = !done;    /* keep the field open on a retryable error */
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->keycode == GUIKEY_BACKSPACE || e->ascii == '\b') {
+            int n = (int)strlen(st->edit_buf);
+            if (n > 0) st->edit_buf[n - 1] = '\0';
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->ascii >= 32 && e->ascii < 127) {
+            int n = (int)strlen(st->edit_buf);
+            if (n < (int)sizeof(st->edit_buf) - 1) {
+                st->edit_buf[n] = (char)e->ascii;
+                st->edit_buf[n + 1] = '\0';
+            }
+            wm_invalidate(w);
+            return true;
+        }
+        return true;    /* swallow the rest (arrows, tab, ...) */
+    }
+
+    /* Delete confirmation: Enter removes the selection, Esc cancels. */
+    if (e->type == EV_KEY_DOWN && st->confirm_delete) {
+        if (e->keycode == GUIKEY_ENTER || e->ascii == '\r') {
+            st->confirm_delete = false;
+            files_commit_delete(w, st);
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->keycode == GUIKEY_ESCAPE) {
+            st->confirm_delete = false;
+            snprintf(st->status_msg, sizeof(st->status_msg), "Delete cancelled");
+            wm_invalidate(w);
+            return true;
         }
     }
 
@@ -538,6 +981,10 @@ void app_open_files(void) {
     w->user = st;
     w->paint = files_paint;
     w->event = files_event;
+    /* Host the right-click menu: the bar itself has no tabs and stays blank,
+     * but the desktop paints and routes the open menu stack through it. */
+    wg_menubar_init(&files_bar, rect_make(0, 0, 1, WM_MENUBAR_H));
+    desktop_set_menu_bar(w, &files_bar);
 }
 
 /* ---- About --------------------------------------------------------------- */
