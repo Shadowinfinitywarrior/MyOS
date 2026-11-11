@@ -71,6 +71,27 @@
 - Known issue: About panel prints the boot resolution as a fixed string
   ("1024x768"); corrected in the Phase 4 About rewrite (live fb_get_info()).
 
+## Phase 3 — DESKTOP ENVIRONMENT: IN PROGRESS (2026-11-11)
+- 3.1a DONE: gui/widgets/ toolkit (wg_widget_t base + containers, label,
+  button, single-line UTF-8 text field, list row with icon delegate; Tab focus,
+  hover, per-widget event routing; theme tokens for paint). Start menu rebuilt
+  on it: live search filter (name+desc, case-insensitive), keyboard nav
+  (Up/Down/Enter), Esc clears-then-closes, working Lock button, opaque flat
+  card, @user badge. Build clean (-Werror). Evidence: docs/screens/after/
+  p3c_filtered.png ("cal" -> only Calculator), p3c_launched.png (Down x2 +
+  Enter -> Calculator opens), p3_menu.png (menu layout).
+- Bug found + fixed: widget painting did not clear the cached surface, so
+  filtered-out rows left ghost pixels; draw_menu now clears to the panel color
+  each frame.
+- Done earlier this phase-track: none (3.1a is the first slice).
+- STILL TO DO in Phase 3: menu bar/dropdowns with submenus + clamped
+  topmost z-order (3.1), panel/tray popups incl. volume slider + power menu
+  (3.2), pinned apps grid + recent files in the Start menu (3.3), dock with
+  running-app indicators + minimize/restore + right-click (3.4), WM snap
+  left/right + active/inactive chrome polish + min-size/clamp checks (3.5),
+  notifications center, lock screen via multi-user auth, clipboard, basic
+  drag-and-drop (3.6).
+
 ## Phases
 1. BASELINE
 2. RENDERING QUALITY + RESOLUTION
