@@ -95,6 +95,7 @@ extern int errno;
 #define OS_CMD_PKG_INSTALL_FILE 46
 #define OS_CMD_NOVAFS_STATUS  47
 #define OS_CMD_NOVAFS_FSCK    48
+#define OS_CMD_TTY_SIZE       49
 
 /* Signal handling syscalls */
 #define SYS_SIGACTION      100

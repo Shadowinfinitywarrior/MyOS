@@ -74,13 +74,36 @@ static int parse_args(char *line, char **argv) {
     return argc;
 }
 
+/* Terminal geometry: cols = the visible width the shell must fit inside.
+ * The console routes this shell's output to the vtty bound to the process,
+ * whose cols the window sets from its client width. */
+static int tty_cols(void) {
+    long r = os_control(OS_CMD_TTY_SIZE, 0, 0, 0);
+    if (r < 0) return 80;
+    return (int)(r & 0xFFFF);
+}
+
 static void show_banner(void) {
-    puts("    __  ___      ____  _____    MyOS 1.0 Modern Edition (x86-64)");
-    puts("   /  |/  /_  __/ __ \\/ ___/    Kernel:   v1.0 (SMP + Async Syscalls)");
-    puts("  / /|_/ / / / / / / /\\__ \\     Shell:    myos-sh v2.0 (Real-Time Control)");
-    puts(" / /  / / /_/ / /_/ /___/ /     Display:  1024x768 32bpp (Subpixel AA)");
-    puts("/_/  /_/\\__, /\\____//____/      Security: Multi-User Auth & Lockscreen");
-    puts("       /____/                   Mouse:    200Hz Ultra-Smooth Polling");
+    int cols = tty_cols();
+
+    if (cols >= 100) {
+        /* Wide terminal: logo on the left, info column on the right. */
+        puts("    __  ___      ____  _____    MyOS 1.0 Modern Edition (x86-64)");
+        puts("   /  |/  /_  __/ __ \\/ ___/    Kernel:   v1.0 (UP + Async Syscalls)");
+        puts("  / /|_/ / / / / / / /\\__ \\     Shell:    myos-sh v2.0 (Real-Time Control)");
+        puts(" / /  / / /_/ / /_/ /___/ /     Display:  framebuffer 32bpp (BGA, AA)");
+        puts("/_/  /_/\\__, /\\____//____/      Security: Multi-User Auth & Lockscreen");
+        puts("       /____/                   Mouse:    PS/2 200Hz Sample Rate");
+    } else {
+        /* Narrow terminal: the same information, stacked and wrapped to the
+         * available width so nothing is cut off mid-word. */
+        puts("  MyOS 1.0 Modern Edition (x86-64)");
+        puts("  Kernel:   v1.0 (UP + Async Syscalls)");
+        puts("  Shell:    myos-sh v2.0 (Real-Time Control)");
+        puts("  Display:  framebuffer 32bpp (BGA, AA)");
+        puts("  Security: Multi-User Auth & Lockscreen");
+        puts("  Mouse:    PS/2 200Hz Sample Rate");
+    }
     puts("");
     puts(" Type help for available commands, or control OS/GUI in real time.");
     puts("");

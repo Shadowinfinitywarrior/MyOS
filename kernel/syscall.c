@@ -1175,6 +1175,18 @@ static int32_t sys_os_control(uint64_t cmd, uint64_t a1, uint64_t a2, uint64_t a
         case OS_CMD_NOVAFS_FSCK: {
             return novafs_fsck();
         }
+        case OS_CMD_TTY_SIZE: {
+            /* Calling process's console size: cols in bits 0..15, rows in
+             * 16..31 (rows are the vtty default; the window height picks the
+             * visible rows, so apps that need rows ask the GUI). */
+            process_t *p = process_get_current();
+            vtty_t *v = p ? (p->vtty ? p->vtty : console_boot()) : NULL;
+            int cols = vtty_cols(v);
+            int rows = vtty_rows(v);
+            if (cols < 0) cols = 0;
+            if (rows < 0) rows = 0;
+            return (int32_t)(((uint32_t)rows << 16) | (uint32_t)cols);
+        }
         default:
             return -1;
     }
