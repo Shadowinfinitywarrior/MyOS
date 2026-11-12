@@ -1,5 +1,27 @@
 # MyOS — STATUS (running log)
 
+## Phase 5 — GAMES: DONE (2026-11-12)
+- Shared framework: gui/game.h + gui/game_base.c (game_t hooks, fixed 60Hz
+  timestep via game_clock_steps, high scores in /nova/games/<key>.hi with
+  ramfs fallback, Game/Help menu bar, status strip, speaker sound helpers),
+  gui/games.c registry + per-frame service wired into desktop_tick.
+- 11 games, one file each under gui/game_<name>.c, merged from w/g1..w/g5
+  (per-agent host ASan/UBSan harnesses, -Werror clean):
+  Snake, Minesweeper, Flappy, Tetris, 2048, Pong, Breakout, Tic-Tac-Toe,
+  Memory, Sudoku, Solitaire. All registered in apps[] (Game - ...) and the
+  Start menu (search + scroll for 27 entries).
+- Framework bugs fixed by the orchestrator after agent feedback:
+  gui/input.h GUIKEY_LEFT/RIGHT (and HOME/END/PGUP/PGDN) were transposed
+  vs the HID ids the driver emits; Start-menu key routing dropped keys
+  before the lazy widget build (now builds on demand); game_t gained a
+  reset hook for Game > New.
+- Verified in QEMU 1280x720: Snake and Tetris launch from the Start menu,
+  render board + menu bar + status strip, run and game-over
+  (docs/screens/phase5/). Other 9 games: compile-verified + host-logic
+  verified only — on-screen play-through UNVERIFIED.
+- Known gaps: Chess (optional game) not built; per-game high-score files
+  written to /nova (NovaFS) — persistence across reboots not re-tested.
+
 ## Phase 4 wave 2 — APPS: DONE (2026-11-12)
 - Five worktree agents (w/p5a..w/p5e) + orchestrator merges; all compile
   -Werror clean; verified by QEMU boot at 1280x720
