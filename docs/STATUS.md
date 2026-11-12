@@ -1,5 +1,25 @@
 # MyOS — STATUS (running log)
 
+## Phase 6 — NETSURF BROWSER: M1/M2 DONE, M3 CORE DONE (2026-11-13)
+- M1 (kernel-side architecture chosen, user-space libc blocked): docs/BROWSER.md.
+- M2 (dependency chain links): libnsutils, libwapcaplet, libparserutils,
+  libhubbub, libcss, libdom, libnsfb — 458 sources compile -Werror clean and
+  link into build/kernel.elf (Makefile per-library include sets; the two
+  perl-generated data tables checked in; exclusions per NSPORT_NOTES.md).
+- M3 (render core): gui/nscore.c — hubbub/libdom parse, libcss <style>
+  stylesheets, a minimal block/inline layout engine over the AA font
+  system, a flat display-op list (static .bss array, no heap), scroll/find/
+  link hit-testing. VERIFIED on serial: `browse /nova/index.html` ->
+  "[BROWSER] parsed: 7 ops, height 303, sheets 0, title 'MyOS Test Page'".
+- Browser window (gui/browser.c rewrite): tab strip, toolbar
+  (< > reload stop), address field, View/Go/File menus, scrollbar, per-tab
+  history; opens from the Start menu (screendump docs/screens/phase6/).
+- UNVERIFIED / blockers: the window's own page parse fails once the window
+  surface has taken the kernel heap (page-granular allocations x libdom's
+  ~300 nodes/page); second page loads in one session fail; on-link
+  navigation and scrolling untested. Full details + failed attempts:
+  docs/BROWSER.md "Known blocker".
+
 ## Phase 5 — GAMES: DONE (2026-11-12)
 - Shared framework: gui/game.h + gui/game_base.c (game_t hooks, fixed 60Hz
   timestep via game_clock_steps, high scores in /nova/games/<key>.hi with

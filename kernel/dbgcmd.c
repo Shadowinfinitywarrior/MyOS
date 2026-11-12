@@ -105,6 +105,41 @@ static void cmd_dbwin(void) {
     }
 }
 
+static void cmd_browse(const char *arg) {
+    if (!arg || !arg[0]) {
+        kprintf("[BROWSE] usage: browse /path | file:/path | http://host/path\n");
+        return;
+    }
+    while (*arg == ' ') arg++;
+    if (!*arg) {
+        kprintf("[BROWSE] usage: browse /path | file:/path | http://host/path\n");
+        return;
+    }
+    int cap = 256 * 1024;
+    char *buf = (char *)kmalloc((size_t)cap);
+    if (!buf) {
+        kprintf("[BROWSE] cannot allocate a %d-byte document buffer\n", cap);
+        return;
+    }
+    int len = 0;
+    if (!nsfetch_load(arg, buf, cap, &len)) {
+        kprintf("[BROWSE] fetch failed: %s\n", nsfetch_last_error());
+        kfree(buf);
+        return;
+    }
+    kprintf("[BROWSE] %s loaded %d bytes\n", arg, len);
+    ns_page_t *page = ns_page_parse(buf, (size_t)len, 1024);
+    if (!page) {
+        kprintf("[BROWSE] parse failed (out of memory)\n");
+        kfree(buf);
+        return;
+    }
+    kprintf("[BROWSE] title='%s' height=%d\n",
+            ns_page_title(page), ns_page_height(page));
+    ns_page_free(page);
+    kfree(buf);
+}
+
 static void cmd_dbtime(void) {
     if (sample_count == 0) {
         kprintf("[DBG][TIME] frames=%llu (no deltas yet)\n", frame_count);
@@ -125,60 +160,7 @@ static void cmd_dbtime(void) {
 /* Count <a ... href=...> tags in a fetched document. The render core owns the
  * link list; this only gives the serial log a link count without growing the
  * ns_page_t API. Every scan is bounded by len. */
-static int browse_count_links(const char *buf, int len) {
-    int links = 0;
-    for (int i = 0; i + 1 < len; i++) {
-        if (buf[i] != '<') continue;
-        char c = buf[i + 1];
-        if (c != 'a' && c != 'A') continue;
-        bool href = false;
-        for (int j = i + 2; j + 4 < len && buf[j] != '>' && j - i < 256; j++) {
-            if (strncasecmp(buf + j, "href", 4) == 0) {
-                href = true;
-                break;
-            }
-        }
-        if (href) links++;
-    }
-    return links;
-}
 
-static void cmd_browse(const char *arg) {
-    if (!arg || !arg[0]) {
-        kprintf("[BROWSE] usage: browse /path | file:/path | http://host/path\n");
-        return;
-    }
-    while (*arg == ' ') arg++;
-    if (!*arg) {
-        kprintf("[BROWSE] usage: browse /path | file:/path | http://host/path\n");
-        return;
-    }
-    int cap = 256 * 1024;   /* matches nsfetch's VFS cap */
-    char *buf = (char *)kmalloc((size_t)cap);
-    if (!buf) {
-        kprintf("[BROWSE] cannot allocate a %d-byte document buffer\n", cap);
-        return;
-    }
-    int len = 0;
-    if (!nsfetch_load(arg, buf, cap, &len)) {
-        kprintf("[BROWSE] fetch failed: %s\n", nsfetch_last_error());
-        kfree(buf);
-        return;
-    }
-    kprintf("[BROWSE] %s loaded %d bytes\n", arg, len);
-    ns_page_t *page = ns_page_parse(buf, (size_t)len, 1024);
-    if (!page) {
-        kprintf("[BROWSE] parse failed (out of memory)\n");
-        kfree(buf);
-        return;
-    }
-    const char *title = ns_page_title(page);
-    kprintf("[BROWSE] title='%s' height=%d links=%d\n",
-            title ? title : "", ns_page_height(page),
-            browse_count_links(buf, len));
-    ns_page_free(page);
-    kfree(buf);
-}
 
 static void dbg_exec(const char *cmd) {
     if (strcmp(cmd, "dbfb") == 0)        cmd_dbfb();
@@ -191,6 +173,8 @@ static void dbg_exec(const char *cmd) {
         login_unlock();
         kprintf("[DBG] lock screen dismissed\n");
     }
+    else if (strncmp(cmd, "browse ", 7) == 0) cmd_browse(cmd + 7);
+    else if (strcmp(cmd, "browse") == 0)      cmd_browse(NULL);
     else if (strncmp(cmd, "browse ", 7) == 0) cmd_browse(cmd + 7);
     else if (strcmp(cmd, "browse") == 0)      cmd_browse(NULL);
     else if (strcmp(cmd, "help") == 0)   cmd_help();

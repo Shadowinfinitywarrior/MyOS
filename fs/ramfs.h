@@ -3,6 +3,24 @@
 
 #include "../include/types.h"
 #include "vfs.h"
+/* Node layout shared with the VFS children-list linkers: devfs mounts its
+ * root as a ramfs-sized node so ramfs_add_child's link writes stay in
+ * bounds (a bare vfs_node_t overflows the heap block). */
+typedef struct ramfs_node {
+    vfs_node_t vfs;
+    uint8_t *data;
+    uint32_t size;
+    uint32_t capacity;
+    struct ramfs_node *children;
+    struct ramfs_node *next;
+    struct ramfs_node *parent;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t mode;
+    uint64_t atime;
+    uint64_t mtime;
+    uint64_t ctime;
+} ramfs_node_t;
 
 vfs_node_t *ramfs_init(void);
 void ramfs_mount_dev(vfs_node_t *root, vfs_node_t *dev);

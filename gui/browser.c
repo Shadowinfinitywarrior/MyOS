@@ -36,7 +36,7 @@
 #define BR_WHEEL_STEP  40
 #define BR_BTN         26
 #define BR_FETCH_CAP   65536
-#define BR_START_URL   "/nova/www/index.html"
+#define BR_START_URL   "/nova/index.html"
 
 /* Fetch layer (Phase 6 M4): resolve a URL into a caller buffer. Returns 0 and
  * fills *out_len on success, negative on failure. */
@@ -165,11 +165,6 @@ static bool br_is_local(const char *url) {
            strncmp(url, "file:", 5) == 0;
 }
 
-static const char *br_vfs_path(const char *url) {
-    if (strncmp(url, "file://", 7) == 0) return url + 7;
-    if (strncmp(url, "file:", 5) == 0) return url + 5;
-    return url;
-}
 
 /* ---- tab lifecycle ------------------------------------------------------ */
 
@@ -243,8 +238,24 @@ static void br_load(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
     err[0] = '\0';
 
     if (br_is_local(t->url)) {
-        page = ns_page_parse_file(br_vfs_path(t->url), st->view_w);
-        if (!page) br_copy(err, BR_STATUS_LEN, "Cannot open that file");
+        /* Local files go through the same fetch+parse path the debug console
+         * uses (ns_page_parse_file reserves a read buffer itself and fails
+         * once the desktop's surfaces have taken the kernel heap). */
+        char *fbuf = (char *)kmalloc(BR_FETCH_CAP);
+        if (!fbuf) {
+            br_copy(err, BR_STATUS_LEN, "Out of memory fetching the page");
+        } else {
+            int flen = 0;
+            if (!nsfetch_load(t->url, fbuf, BR_FETCH_CAP, &flen)) {
+                br_copy(err, BR_STATUS_LEN, "Cannot open that file");
+            } else if (flen <= 0 || flen > BR_FETCH_CAP) {
+                br_copy(err, BR_STATUS_LEN, "Empty response");
+            } else {
+                page = ns_page_parse(fbuf, (size_t)flen, st->view_w);
+                if (!page) br_copy(err, BR_STATUS_LEN, "Out of memory parsing the page");
+            }
+            kfree(fbuf);
+        }
     } else {
         char *buf = (char *)kmalloc(BR_FETCH_CAP);
         if (!buf) {
@@ -1017,7 +1028,7 @@ void app_open_browser(void) {
 
     br_win_t *st = kzalloc(sizeof(br_win_t));
     if (!st) return;
-    wm_window_t *w = wm_create("MyOS Browser", 120, 48, 760, 560);
+    wm_window_t *w = wm_create("MyOS Browser", 120, 48, 640, 420);
     if (!w) {
         kfree(st);
         return;

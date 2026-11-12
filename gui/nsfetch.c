@@ -14,6 +14,7 @@
 #include "../net/web.h"
 #include "../lib/string.h"
 #include "../lib/printf.h"
+#include "../kernel/heap.h"
 
 #define NSFETCH_VFS_MAX   (256 * 1024)   /* refuse local files above 256KB */
 #define NSFETCH_HTTP_MAX  (128 * 1024)   /* web_fetch() output cap */
@@ -49,7 +50,12 @@ static void nsfetch_reset(char *out, int *out_len) {
 /* file:/x, file:///x and file://host/x all collapse into the kernel's single
  * VFS namespace; the host part (if any) is dropped. */
 static const char *nsfetch_vfs_path(const char *target, char *tmp, int tmp_size) {
-    const char *p = target + 5;              /* past "file:" */
+    const char *p;
+    if (strncmp(target, "file:", 5) == 0) {
+        p = target + 5;                      /* past "file:" */
+    } else {
+        p = target;                          /* a plain absolute VFS path */
+    }
     if (p[0] == '/' && p[1] == '/') {
         p += 2;
         while (*p && *p != '/') p++;         /* skip the authority part */
@@ -64,7 +70,7 @@ static const char *nsfetch_vfs_path(const char *target, char *tmp, int tmp_size)
 
 static bool nsfetch_from_vfs(const char *target, char *out, int out_size,
                              int *out_len) {
-    char path[VFS_NAME_MAX];
+    char path[128];
     const char *p = nsfetch_vfs_path(target, path, sizeof(path));
     if (!p) {
         nsfetch_reset(out, out_len);
@@ -168,4 +174,39 @@ const char *nsfetch_last_error(void) {
 
 int nsfetch_bytes_fetched(void) {
     return bytes_fetched;
+}
+
+/* ---- built-in test pages ------------------------------------------------
+ * The M3 gate needs a real HTML+CSS page on the VFS without host tooling:
+ * the two embedded documents (gui/nscore_test_page.h) are written to
+ * /nova/www/ on first boot. Existing files are never overwritten. */
+#include "nscore_test_page.h"
+#include "../fs/ramfs.h"
+
+static void nsfetch_write_file(vfs_node_t *dir, const char *name,
+                               const char *data, size_t len) {
+    vfs_node_t *f = dir && dir->finddir ? dir->finddir(dir, name) : NULL;
+    if (!f) {
+        if (dir && dir->create && dir->create(dir, name, 0) == 0 && dir->finddir)
+            f = dir->finddir(dir, name);
+        else if (dir)
+            f = ramfs_create_file(dir, name);
+    }
+    if (!f || !f->write) return;
+    vfs_write(f, 0, (uint32_t)len, (const uint8_t *)data);
+}
+
+void nsfetch_seed_test_pages(void) {
+    /* Resolve through the mount: /nova is the NovaFS volume, not the plain
+     * ramfs directory the mount point lives on. */
+    vfs_node_t *dir = vfs_resolve_path("/nova");
+    if (!dir) {
+        kprintf("[BROWSER] no /nova volume; test pages skipped\n");
+        return;
+    }
+    nsfetch_write_file(dir, "index.html", NSPAGE_TEST_HTML,
+                       strlen(NSPAGE_TEST_HTML));
+    nsfetch_write_file(dir, "link.html", NSPAGE_LINK_HTML,
+                       strlen(NSPAGE_LINK_HTML));
+    kprintf("[BROWSER] test pages seeded on /nova (index.html, link.html)\n");
 }

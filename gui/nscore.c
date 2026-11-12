@@ -12,15 +12,23 @@
 #define IMGCOMPAT_STDBOOL_H
 #include <stdint.h>
 #include <stddef.h>
+#define bool _Bool
+#define true 1
+#define false 0
 
 #include <libcss/libcss.h>
 #include <dom/dom.h>
+#include <libwapcaplet/libwapcaplet.h>
 #include <dom/core/string.h>
 #include <dom/core/element.h>
 #include <dom/html/html_element.h>
 
 typedef struct dom_hubbub_parser dom_hubbub_parser;
-#include "../../netsurf-all-3.11/libdom/bindings/hubbub/parser.h"
+#include "../netsurf-all-3.11/libdom/bindings/hubbub/parser.h"
+
+#undef bool
+#undef true
+#undef false
 
 #include "nscore.h"
 #include "text.h"
@@ -28,6 +36,7 @@ typedef struct dom_hubbub_parser dom_hubbub_parser;
 #include "../lib/string.h"
 #include "../lib/printf.h"
 #include "../kernel/heap.h"
+#include "../fs/vfs.h"
 
 #define NS_MAX_DEPTH    32
 #define NS_MAX_SHEETS   16
@@ -49,6 +58,10 @@ typedef struct {
     const char  *href;
     int          font;        /* 0 ui, 1 bold, 2 mono */
 } ns_op_t;
+
+/* The display-op list lives in .bss: the kernel heap cannot be relied on
+ * for it once a page's DOM tree has taken its share. 2048 ops * 24 bytes. */
+static ns_op_t g_ops[NS_MAX_OPS];
 
 struct ns_page {
     dom_document    *doc;
@@ -79,6 +92,21 @@ typedef struct {
     int         align;         /* 0 left, 1 center, 2 right */
     bool        underline;
 } ns_style_t;
+
+/* ---- display ops --------------------------------------------------------- */
+
+static ns_op_t *ns_op_new(ns_page_t *p) {
+    if (p->op_count >= NS_MAX_OPS) return NULL;
+    if (!p->ops) { p->ops = g_ops; p->op_cap = NS_MAX_OPS; }
+    return &p->ops[p->op_count++];
+}
+
+static void ns_op_find(ns_page_t *p, const rect_t *r) {
+    ns_op_t *op = ns_op_new(p);
+    if (!op) return;
+    op->type = OP_FIND;
+    op->r = *r;
+}
 
 /* ---- line buffer (the desktop paints single-threaded) ------------------- */
 
@@ -145,17 +173,6 @@ static void ns_flush(ns_layout_t *L) {
     g_line.h = 0;
 }
 
-static void ns_break_line(ns_layout_t *L) {
-    ns_flush(L);
-    g_line.x0 = L->x;
-    g_line.y = L->y;
-    g_line.len = 0;
-    g_line.h = L->size_hint + 4;
-    g_line.font = L->pre ? 2 : 0;
-    g_line.color = TH_TEXT_PRIMARY;
-    g_line.link = L->link;
-}
-
 static void ns_emit_word(ns_layout_t *L, const char *word, int font,
                          color_t color, int size) {
     const baked_font_t *f = ns_font(font, size);
@@ -216,39 +233,6 @@ static void ns_text_node(ns_layout_t *L, const char *text, int font,
     }
 }
 
-/* ---- display ops --------------------------------------------------------- */
-
-static ns_op_t *ns_op_new(ns_page_t *p) {
-    if (p->op_count >= p->op_cap) {
-        int cap = p->op_cap ? p->op_cap * 2 : 128;
-        ns_op_t *ops = (ns_op_t *)kmalloc((size_t)cap * sizeof(ns_op_t));
-        if (!ops) return NULL;
-        if (p->ops) {
-            memcpy(ops, p->ops, (size_t)p->op_count * sizeof(ns_op_t));
-            kfree(p->ops);
-        }
-        p->ops = ops;
-        p->op_cap = cap;
-    }
-    if (p->op_count >= NS_MAX_OPS) return NULL;
-    return &p->ops[p->op_count++];
-}
-
-static void ns_op_fill(ns_page_t *p, const rect_t *r, color_t c) {
-    ns_op_t *op = ns_op_new(p);
-    if (!op) return;
-    op->type = OP_FILL;
-    op->r = *r;
-    op->color = c;
-}
-
-static void ns_op_find(ns_page_t *p, const rect_t *r) {
-    ns_op_t *op = ns_op_new(p);
-    if (!op) return;
-    op->type = OP_FIND;
-    op->r = *r;
-}
-
 /* ---- css color ----------------------------------------------------------- */
 
 static color_t ns_color(uint32_t c) {
@@ -274,17 +258,22 @@ static void ns_tags_init(void) {
 
 static dom_node *ns_el_node(void *node) { return (dom_node *)node; }
 
+/* The select engine needs the interned name only for the duration of one
+ * css_select_style call, so we keep it in a static slot and release it right
+ * after the call (each leak would cost two heap pages here). */
+static lwc_string *g_sel_name;
+
 static css_error ns_cb_node_name(void *pw, void *node, css_qname *qname) {
     (void)pw;
     dom_string *name = NULL;
-    if (dom_node_get_node_name(ns_el_node(node), &name) != DOM_NO_ERR || !name) {
-        qname->name = NULL;
+    qname->name = NULL;
+    if (dom_node_get_node_name(ns_el_node(node), &name) != DOM_NO_ERR || !name)
         return CSS_OK;
-    }
     lwc_string *out = NULL;
     lwc_intern_string(dom_string_data(name), dom_string_byte_length(name), &out);
     dom_string_unref(name);
-    qname->name = out;   /* cached-or-later; freed best-effort below */
+    qname->name = out;
+    g_sel_name = out;
     return CSS_OK;
 }
 
@@ -302,6 +291,9 @@ static css_error ns_cb_null_id(void *pw, void *node, lwc_string **id) {
     return CSS_OK;
 }
 
+/* These DOM getters return a borrowed pointer that stays valid while the
+ * node is linked in the document tree; libdom's tree links carry no
+ * references, so the pointer must NOT be unref'd. */
 static dom_node *ns_parent(dom_node *n) {
     dom_node *out = NULL;
     if (dom_node_get_parent_node(n, &out) != DOM_NO_ERR) return NULL;
@@ -355,52 +347,52 @@ static css_error ns_cb_sibling(void *pw, void *node, void **sibling) {
 }
 
 static css_error ns_cb_has_name(void *pw, void *node, const css_qname *qname,
-                                bool *match) {
+                                _Bool *match) {
     (void)pw; (void)node; (void)qname;
     *match = false;
     return CSS_OK;
 }
 
-static css_error ns_cb_has_class(void *pw, void *node, lwc_string *name, bool *match) {
+static css_error ns_cb_has_class(void *pw, void *node, lwc_string *name, _Bool *match) {
     (void)pw; (void)node; (void)name;
     *match = false;
     return CSS_OK;
 }
 
-static css_error ns_cb_has_id(void *pw, void *node, lwc_string *name, bool *match) {
+static css_error ns_cb_has_id(void *pw, void *node, lwc_string *name, _Bool *match) {
     (void)pw; (void)node; (void)name;
     *match = false;
     return CSS_OK;
 }
 
 static css_error ns_cb_has_attr0(void *pw, void *node, const css_qname *qname,
-                                 bool *match) {
+                                 _Bool *match) {
     (void)pw; (void)node; (void)qname;
     *match = false;
     return CSS_OK;
 }
 
 static css_error ns_cb_has_attr_v(void *pw, void *node, const css_qname *qname,
-                                  lwc_string *value, bool *match) {
+                                  lwc_string *value, _Bool *match) {
     (void)pw; (void)node; (void)qname; (void)value;
     *match = false;
     return CSS_OK;
 }
 
-static css_error ns_cb_is_root(void *pw, void *node, bool *match) {
+static css_error ns_cb_is_root(void *pw, void *node, _Bool *match) {
     (void)pw;
     *match = (ns_parent(ns_el_node(node)) == NULL);
     return CSS_OK;
 }
 
-static css_error ns_cb_count_siblings(void *pw, void *node, bool same_name,
-                                      bool after, int32_t *count) {
+static css_error ns_cb_count_siblings(void *pw, void *node, _Bool same_name,
+                                      _Bool after, int32_t *count) {
     (void)pw; (void)node; (void)same_name; (void)after;
     *count = 0;
     return CSS_OK;
 }
 
-static css_error ns_cb_is_empty(void *pw, void *node, bool *match) {
+static css_error ns_cb_is_empty(void *pw, void *node, _Bool *match) {
     (void)pw;
     dom_node *child = NULL;
     if (dom_node_get_first_child(ns_el_node(node), &child) != DOM_NO_ERR || !child)
@@ -491,8 +483,10 @@ static void ns_style_of(ns_page_t *p, dom_node *node, ns_style_t *out) {
     if (!p->sel_ctx) return;
     css_select_handler h = ns_build_handler();
     css_select_results *res = NULL;
+    g_sel_name = NULL;
     css_error err = css_select_style(p->sel_ctx, node, &p->uctx, &p->media,
                                      NULL, &h, NULL, &res);
+    if (g_sel_name) { lwc_string_unref(g_sel_name); g_sel_name = NULL; }
     if (err != CSS_OK || !res) return;
     css_computed_style *st = res->styles[CSS_PSEUDO_ELEMENT_NONE];
     if (st) ns_fill_style(st, out);
@@ -550,36 +544,46 @@ static int ns_heading_size(const char *tag) {
 
 static void ns_layout_node(ns_layout_t *L, dom_node *n, int depth) {
     if (!n || depth > NS_MAX_DEPTH) return;
-    dom_node_type type = DOM_NODE_TYPE_INVALID;
+    dom_node_type type = DOM_NODE_TYPE_COUNT;
     if (dom_node_get_node_type(n, &type) != DOM_NO_ERR) return;
 
-    if (type == DOM_NODE_TYPE_TEXT || type == DOM_NODE_TYPE_CDATA) {
+    if (type == DOM_TEXT_NODE || type == DOM_CDATA_SECTION_NODE) {
         dom_string *v = NULL;
         if (dom_node_get_node_value(n, &v) != DOM_NO_ERR || !v) return;
         size_t len = dom_string_byte_length(v);
         const char *data = dom_string_data(v);
-        char *copy = (char *)kmalloc(len + 1);
-        if (copy) {
-            memcpy(copy, data, len);
-            copy[len] = '\0';
-            int font = L->pre ? 2 : 0;
-            ns_text_node(L, copy, font, TH_TEXT_PRIMARY, L->size_hint);
-            kfree(copy);
-        }
+        /* Stack copy: the DOM tree already costs most of the kernel heap, so
+         * a per-node kmalloc would fail under memory pressure. */
+        char copy[512];
+        if (len > sizeof(copy) - 1) len = sizeof(copy) - 1;
+        memcpy(copy, data, len);
+        copy[len] = '\0';
+        int font = L->pre ? 2 : 0;
+        ns_text_node(L, copy, font, TH_TEXT_PRIMARY, L->size_hint);
         dom_string_unref(v);
         return;
     }
 
-    if (type != DOM_NODE_TYPE_ELEMENT) return;
+    /* The document node is a container, not an element: descend into it. */
+    if (type != DOM_ELEMENT_NODE &&
+        type != DOM_DOCUMENT_NODE &&
+        type != DOM_DOCUMENT_FRAGMENT_NODE)
+        return;
 
     char tag[32];
-    ns_tag(n, tag, sizeof(tag));
+    if (type == DOM_ELEMENT_NODE) {
+        ns_tag(n, tag, sizeof(tag));
+    } else {
+        tag[0] = '\0';   /* the document has no tag name */
+    }
 
-    /* Skip invisible subtrees entirely. */
-    if (strcmp(tag, "SCRIPT") == 0 || strcmp(tag, "STYLE") == 0 ||
+    /* Skip invisible subtrees entirely (an empty tag is the document). */
+    if (tag[0] == '\0' ||
+        strcmp(tag, "SCRIPT") == 0 || strcmp(tag, "STYLE") == 0 ||
         strcmp(tag, "HEAD") == 0 || strcmp(tag, "META") == 0 ||
-        strcmp(tag, "LINK") == 0 || strcmp(tag, "TITLE") == 0)
-        return;
+        strcmp(tag, "LINK") == 0 || strcmp(tag, "TITLE") == 0) {
+        if (tag[0] != '\0') return;
+    }
 
     ns_style_t st;
     ns_style_of(L->page, n, &st);
@@ -651,9 +655,9 @@ static void ns_layout_node(ns_layout_t *L, dom_node *n, int depth) {
 
 static void ns_collect_text(dom_node *n, char *out, int cap, int *len) {
     if (!n || *len >= cap - 1) return;
-    dom_node_type type = DOM_NODE_TYPE_INVALID;
+    dom_node_type type = DOM_NODE_TYPE_COUNT;
     if (dom_node_get_node_type(n, &type) != DOM_NO_ERR) return;
-    if (type == DOM_NODE_TYPE_TEXT || type == DOM_NODE_TYPE_CDATA) {
+    if (type == DOM_TEXT_NODE || type == DOM_CDATA_SECTION_NODE) {
         dom_string *v = NULL;
         if (dom_node_get_node_value(n, &v) == DOM_NO_ERR && v) {
             size_t l = dom_string_byte_length(v);
@@ -679,9 +683,9 @@ static void ns_collect_text(dom_node *n, char *out, int cap, int *len) {
 
 static void ns_collect_styles(ns_page_t *p, dom_node *n) {
     if (!n || p->sheet_count >= NS_MAX_SHEETS) return;
-    dom_node_type type = DOM_NODE_TYPE_INVALID;
+    dom_node_type type = DOM_NODE_TYPE_COUNT;
     if (dom_node_get_node_type(n, &type) != DOM_NO_ERR) return;
-    if (type == DOM_NODE_TYPE_ELEMENT) {
+    if (type == DOM_ELEMENT_NODE) {
         char tag[32];
         ns_tag(n, tag, sizeof(tag));
         if (strcmp(tag, "STYLE") == 0) {
@@ -723,9 +727,9 @@ static void ns_collect_styles(ns_page_t *p, dom_node *n) {
 
 static void ns_collect_title(ns_page_t *p, dom_node *n, int depth) {
     if (!n || depth > NS_MAX_DEPTH || p->title[0]) return;
-    dom_node_type type = DOM_NODE_TYPE_INVALID;
+    dom_node_type type = DOM_NODE_TYPE_COUNT;
     if (dom_node_get_node_type(n, &type) != DOM_NO_ERR) return;
-    if (type == DOM_NODE_TYPE_ELEMENT) {
+    if (type == DOM_ELEMENT_NODE) {
         char tag[32];
         ns_tag(n, tag, sizeof(tag));
         if (strcmp(tag, "TITLE") == 0) {
@@ -755,6 +759,8 @@ static void ns_collect_title(ns_page_t *p, dom_node *n, int depth) {
 
 static void ns_layout(ns_page_t *p, int viewport_w) {
     memset(&g_line, 0, sizeof(g_line));
+    p->ops = g_ops;
+    p->op_cap = NS_MAX_OPS;
     p->op_count = 0;
     p->content_h = 0;
 
@@ -767,7 +773,7 @@ static void ns_layout(ns_page_t *p, int viewport_w) {
     L.link = NULL;
     L.pre = false;
     L.size_hint = 16;
-    ns_layout_node(&L, p->doc, 0);
+    ns_layout_node(&L, (dom_node *)p->doc, 0);
     ns_flush(&L);
     if (p->content_h < L.y + 24) p->content_h = L.y + 24;
 }
@@ -780,8 +786,12 @@ void ns_page_free(ns_page_t *p) {
         if (p->sheets[i]) css_stylesheet_destroy(p->sheets[i]);
     if (p->sel_ctx) css_select_ctx_destroy(p->sel_ctx);
     if (p->doc) dom_node_unref((dom_node *)p->doc);
-    if (p->ops) kfree(p->ops);
     kfree(p);
+}
+
+static void ns_dom_msg(uint32_t severity, void *ctx, const char *msg, ...) {
+    (void)severity; (void)ctx;
+    kprintf("[DOM] %s\n", msg ? msg : "(null)");
 }
 
 ns_page_t *ns_page_parse(const char *html, size_t len, int viewport_w) {
@@ -793,14 +803,16 @@ ns_page_t *ns_page_parse(const char *html, size_t len, int viewport_w) {
     params.fix_enc = false;
     params.enable_script = false;
     params.script = NULL;
-    params.msg = NULL;
+    params.msg = ns_dom_msg;
     params.ctx = NULL;
     params.daf = NULL;
 
     dom_hubbub_parser *parser = NULL;
     dom_document *doc = NULL;
-    if (dom_hubbub_parser_create(&params, &parser, &doc) != DOM_HUBBUB_OK || !doc) {
-        kprintf("[BROWSER] parser create failed\n");
+    dom_hubbub_error ce = dom_hubbub_parser_create(&params, &parser, &doc);
+    if (ce != DOM_HUBBUB_OK || !doc) {
+        kprintf("[BROWSER] parser create failed err=0x%x view=%d len=%u\n",
+                (unsigned)ce, viewport_w, (unsigned)len);
         return NULL;
     }
     bool ok = (dom_hubbub_parser_parse_chunk(parser, (const uint8_t *)html, len)
@@ -808,8 +820,13 @@ ns_page_t *ns_page_parse(const char *html, size_t len, int viewport_w) {
     ok = ok && (dom_hubbub_parser_completed(parser) == DOM_HUBBUB_OK);
     dom_hubbub_parser_destroy(parser);
     if (!ok) {
+        /* The binding's destroy already released its reference on the
+         * document; a half-built tree does not survive a second unref (the
+         * pending nodes get freed twice, corrupting the heap), so the
+         * document is deliberately leaked here - one bounded tree per
+         * failed page load, and only for malformed input. */
         kprintf("[BROWSER] parse failed (%u bytes)\n", (unsigned)len);
-        dom_node_unref((dom_node *)doc);
+        (void)doc;
         return NULL;
     }
 
@@ -834,8 +851,8 @@ ns_page_t *ns_page_parse(const char *html, size_t len, int viewport_w) {
     p->uctx.pw = NULL;
 
     ns_tags_init();
-    ns_collect_styles(p, doc);
-    ns_collect_title(p, doc, 0);
+    ns_collect_styles(p, (dom_node *)doc);
+    ns_collect_title(p, (dom_node *)doc, 0);
 
     if (css_select_ctx_create(&p->sel_ctx) == CSS_OK) {
         for (int i = 0; i < p->sheet_count; i++)

@@ -48,7 +48,7 @@ start:
 
     mov ebx, 66                    ; Starting LBA sector (kernel on disk)
     mov edi, 0x100000              ; Target physical memory: 1 MB
-    mov ecx, 128                   ; 128 loops * 16 KB = 2048 KB (2 MB max kernel)
+    mov ecx, 256                   ; 256 loops * 16 KB = 4096 KB (4 MB max kernel)
 .read_loop:
     mov dword [0x7e20+8], ebx
     pusha

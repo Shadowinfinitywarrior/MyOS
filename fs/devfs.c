@@ -1,4 +1,5 @@
 #include "devfs.h"
+#include "ramfs.h"
 #include "../kernel/heap.h"
 #include "../kernel/timer.h"
 #include "../lib/string.h"
@@ -194,7 +195,11 @@ vfs_node_t *devfs_init(void) {
         g_dev_nodes[i] = dev;
     }
 
-    vfs_node_t *root_dev = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+    /* The VFS root (ramfs) links this node into its children list as a
+     * ramfs_node_t, so the allocation must cover ramfs's trailing link
+     * fields; a bare vfs_node_t overflows the heap block. The extra fields
+     * stay zero - devfs resolves children by name, not by the child list. */
+    vfs_node_t *root_dev = (vfs_node_t *)kzalloc(sizeof(ramfs_node_t));
     strcpy(root_dev->name, "dev");
     root_dev->flags = VFS_DIRECTORY;
     root_dev->finddir = devfs_finddir;

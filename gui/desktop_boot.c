@@ -40,6 +40,9 @@ void desktop_boot(void) {
         kprintf("[GUI] No back buffer; staying on the text console.\n");
         return;
     }
+    /* Seed the built-in browser test pages (M3 verification content). */
+    extern void nsfetch_seed_test_pages(void);
+    nsfetch_seed_test_pages();
 
     kprintf("[GUI] Starting desktop at %ux%u\n", fb->width, fb->height);
 

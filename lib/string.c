@@ -204,3 +204,35 @@ int snprintf(char *str, size_t size, const char *format, ...) {
     __builtin_va_end(args);
     return written;
 }
+
+int atoi(const char *s) {
+    int res = 0;
+    int sign = 1;
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\n') s++;
+    if (*s == '-' || *s == '+') {
+        if (*s == '-') sign = -1;
+        s++;
+    }
+    while (*s >= '0' && *s <= '9') {
+        res = res * 10 + (*s - '0');
+        s++;
+    }
+    return res * sign;
+}
+
+long atol(const char *s) {
+    long res = 0;
+    int sign = 1;
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\n') s++;
+    if (*s == '-' || *s == '+') {
+        if (*s == '-') sign = -1;
+        s++;
+    }
+    while (*s >= '0' && *s <= '9') {
+        res = res * 10 + (*s - '0');
+        s++;
+    }
+    return res * sign;
+}
