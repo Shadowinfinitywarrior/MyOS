@@ -9,6 +9,7 @@
 
 static virtio_device_t *g_net_dev = NULL;
 static uint8_t g_mac[6] = {0};
+#define VIRTIO_NET_HDRLEN 12
 static uint8_t *g_rx_buffers[16];
 static uint32_t g_rx_buffer_phys[16];
 static uint8_t g_tx_buffer[2048];
@@ -80,6 +81,20 @@ int virtio_net_init(void) {
     }
 
     virtio_device_ready(g_net_dev);
+
+    /* Register with the protocol stack so net_send/net_recv reach this NIC. */
+    {
+        static net_driver_t drv;
+        drv.init = 0;
+        drv.send = virtio_net_send;
+        drv.recv = virtio_net_receive;
+        net_register_driver(&drv);
+    }
+
+    if (g_net_dev->irq) {
+        isr_register_handler(g_net_dev->irq + 32, virtio_net_irq);
+    }
+
     kprintf("[VIRTIO-NET] init complete\n");
     return 0;
 }
@@ -90,12 +105,13 @@ int virtio_net_send(uint8_t *data, uint16_t len) {
     if (!txq) return -1;
 
     stac();
-    memcpy(g_tx_buffer, data, len);
+    memset(g_tx_buffer, 0, VIRTIO_NET_HDRLEN);
+    memcpy(g_tx_buffer + VIRTIO_NET_HDRLEN, data, len);
     clac();
 
     vring_desc_t sg;
     sg.addr = paging_get_physical((uint64_t)(uintptr_t)g_tx_buffer);
-    sg.len = len;
+    sg.len = len + VIRTIO_NET_HDRLEN;
     sg.flags = 0;
     virtqueue_add_buf(g_net_dev->queues[1], &sg, 1, 0);
     virtqueue_kick(g_net_dev, 1);
@@ -110,11 +126,22 @@ int virtio_net_receive(uint8_t *buf, uint16_t max_len) {
     uint32_t len = 0;
     int id = virtqueue_get_buf(rxq, &len);
     if (id < 0) return 0;
+    if (len <= VIRTIO_NET_HDRLEN) {
+        virtqueue_release_buf(rxq, (uint16_t)id);
+        vring_desc_t sg0;
+        sg0.addr = g_rx_buffer_phys[id % 16];
+        sg0.len = 2048;
+        sg0.flags = VRING_DESC_F_WRITE;
+        virtqueue_add_buf(rxq, &sg0, 0, 1);
+        virtqueue_kick(g_net_dev, 0);
+        return 0;
+    }
+    len -= VIRTIO_NET_HDRLEN;
     if (len > (uint32_t)max_len) len = max_len;
 
     uint16_t idx = id % 16;
     stac();
-    memcpy(buf, g_rx_buffers[idx], len);
+    memcpy(buf, g_rx_buffers[idx] + VIRTIO_NET_HDRLEN, len);
     clac();
 
     virtqueue_release_buf(rxq, (uint16_t)id);

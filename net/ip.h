@@ -28,4 +28,7 @@ int ip_init(void);
 int ip_send(uint32_t dst, uint8_t proto, uint8_t *payload, uint16_t len);
 int ip_recv(uint8_t *buf, uint16_t max_len, uint32_t *src);
 
+uint32_t ip_get_my_ip(void);
+void ip_set_my_ip(uint32_t ip);
+
 #endif

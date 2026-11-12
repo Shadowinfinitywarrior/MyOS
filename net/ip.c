@@ -5,6 +5,8 @@
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
 
 static uint32_t my_ip = 0xC0A80001;
+uint32_t ip_get_my_ip(void) { return my_ip; }
+void ip_set_my_ip(uint32_t ip) { my_ip = ip; }
 
 int ip_init(void) { return 0; }
 

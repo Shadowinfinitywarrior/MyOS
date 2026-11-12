@@ -1,6 +1,22 @@
 #include "dhcp.h"
 #include "udp.h"
 #include "../lib/string.h"
+#include "../kernel/timer.h"
+extern void kprintf(const char *fmt, ...);
+
+/* The NIC driver's receive is non-blocking, so a DHCP reply that has not
+ * arrived yet reads as "no packet". Wait for it with a bounded spin. */
+static int udp_recv_wait(uint8_t *buf, uint16_t max_len, uint32_t *src_ip,
+                         uint16_t *src_port, uint32_t timeout_ms) {
+    /* Bound by an iteration count rather than the clock: this runs early in
+     * boot with interrupts disabled, so the PIT tick cannot advance. */
+    (void)timeout_ms;
+    for (int spin = 0; spin < 40000000; spin++) {
+        int len = udp_recv(buf, max_len, src_ip, src_port);
+        if (len > 0) return len;
+    }
+    return -1;
+}
 
 static uint32_t dhcp_ip = 0;
 static uint32_t dhcp_server = 0;
@@ -110,11 +126,14 @@ int dhcp_discover(void)
     pkt[idx++] = 1;
     pkt[idx++] = 1;
     pkt[idx++] = 255;
-    if (udp_send(0xFFFFFFFF, 68, 67, pkt, idx) < 0) return -1;
+    int sret = udp_send(0xFFFFFFFF, 68, 67, pkt, idx);
+    kprintf("[DHCP] discover send rc=%d\n", sret);
+    if (sret < 0) return -1;
     uint8_t resp[548];
     uint32_t src_ip;
     uint16_t src_port;
-    int len = udp_recv(resp, sizeof(resp), &src_ip, &src_port);
+    int len = udp_recv_wait(resp, sizeof(resp), &src_ip, &src_port, 1000);
+    kprintf("[DHCP] discover recv len=%d\n", len);
     if (len <= 0) return -1;
     if (resp[0] != 2) return -1;
     if (resp[4] != pkt[4] || resp[5] != pkt[5] || resp[6] != pkt[6] || resp[7] != pkt[7]) return -1;
@@ -124,7 +143,7 @@ int dhcp_discover(void)
     dhcp_server = src_ip;
     dhcp_xid++;
     if (dhcp_send_request(3, offered, dhcp_server, dhcp_server) < 0) return -1;
-    len = udp_recv(resp, sizeof(resp), &src_ip, &src_port);
+    len = udp_recv_wait(resp, sizeof(resp), &src_ip, &src_port, 1000);
     if (len <= 0) return -1;
     if (resp[0] != 2) return -1;
     mtype = dhcp_parse_msg_type(resp, len);
