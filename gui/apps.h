@@ -21,6 +21,7 @@ void app_open_screenshot(void); /* framebuffer capture to /screens/<n>.ppm */
 void app_open_notes(void);      /* notes persisted under /home/notes/ */
 void app_open_diskusage(void);  /* per-directory VFS storage usage bars */
 void app_open_packagemanager(void); /* installed packages + .deb install */
+void app_open_imageviewer(void); /* BMP/GIF viewer with scaled blit */
 
 /* Drag-and-drop target (gui/desktop.c drop hook): copy the file at the VFS
  * path `src` into the directory the Files window has open. If no Files window

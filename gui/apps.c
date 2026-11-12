@@ -5131,3 +5131,363 @@ void app_open_packagemanager(void) {
     w->event = pkg_event;
 }
 
+/* ---- Image Viewer --------------------------------------------------------- */
+
+/* Decoding is done by libnsbmp (BMP) and libnsgif (GIF), vendored under
+ * netsurf-all-3.11/ and compiled in by the Makefile's IMGLIB_SRCS rule. The
+ * decoder TU (imgcompat/src/imgviewer_decode.c) owns the lib headers, so this
+ * file only sees a flat, integer-only entry point. */
+#define IV_TEST_PATH  "/home/pics/test.bmp" /* pre-filled sample path         */
+
+/* Decode the image at `path` into a freshly kmalloc'd 0xAARRGGBB buffer
+ * (top-down rows; free it with kfree). `info` receives a short "BMP 800x600"
+ * style summary. Returns 0 on success, or 1 unreadable, 2 unsupported format,
+ * 3 decode failed, 4 out of memory. */
+int iv_decode_file(const char *path, uint32_t **pixels_out, int *w_out,
+                   int *h_out, char *info, int info_cap);
+
+typedef struct {
+    uint32_t *pixels;
+    int       w, h;
+} iv_image_t;
+
+typedef struct {
+    wg_widget_t    root;
+    wg_textfield_t path;
+    wg_button_t    btn_open;
+    wg_button_t    btn_mode;
+    iv_image_t     img;
+    bool           bilinear;   /* false = nearest neighbour when upscaling */
+    char           mode_label[16];
+    char           status[96];
+    wm_window_t   *win;
+} iv_state_t;
+
+static void iv_image_free(iv_image_t *img) {
+    if (img->pixels) kfree(img->pixels);
+    img->pixels = NULL;
+    img->w = img->h = 0;
+}
+
+/* Replace the decoded image with the file at the current path. The previous
+ * bitmap is released first, so a failed load never leaks it. */
+static bool iv_load(iv_state_t *st) {
+    iv_image_free(&st->img);
+
+    uint32_t *pixels = NULL;
+    int w = 0, h = 0;
+    char info[48];
+    switch (iv_decode_file(wg_textfield_text(&st->path), &pixels, &w, &h,
+                           info, (int)sizeof(info))) {
+        case 0:
+            st->img.pixels = pixels;
+            st->img.w = w;
+            st->img.h = h;
+            snprintf(st->status, sizeof(st->status), "Decoded %s", info);
+            return true;
+        case 2:
+            ui_strcpy(st->status, sizeof(st->status),
+                      "Unsupported format (BMP/GIF only)");
+            return false;
+        case 4:
+            ui_strcpy(st->status, sizeof(st->status), "Out of memory");
+            return false;
+        case 1:
+            ui_strcpy(st->status, sizeof(st->status),
+                      "Cannot read file (missing, empty or over 4 MiB)");
+            return false;
+        default:
+            snprintf(st->status, sizeof(st->status), "Decode failed (%s)", info);
+            return false;
+    }
+}
+
+/* --- scaling --------------------------------------------------------------- */
+
+/* Average every source pixel of the block a destination pixel covers (area
+ * filter). Blocks are capped so a heavy downscale cannot stall the compositor. */
+#define IV_BLOCK_MAX 64
+
+static uint32_t iv_sample_area(const iv_image_t *img, int x, int y,
+                               int dw, int dh) {
+    int iw = img->w, ih = img->h;
+    int x0 = (int)((uint64_t)x * (uint64_t)iw / (uint64_t)dw);
+    int x1 = (int)((uint64_t)(x + 1) * (uint64_t)iw / (uint64_t)dw);
+    int y0 = (int)((uint64_t)y * (uint64_t)ih / (uint64_t)dh);
+    int y1 = (int)((uint64_t)(y + 1) * (uint64_t)ih / (uint64_t)dh);
+    if (x1 <= x0) x1 = x0 + 1;
+    if (y1 <= y0) y1 = y0 + 1;
+    if (x1 > iw) x1 = iw;
+    if (y1 > ih) y1 = ih;
+    if (x1 - x0 > IV_BLOCK_MAX) x1 = x0 + IV_BLOCK_MAX;
+    if (y1 - y0 > IV_BLOCK_MAX) y1 = y0 + IV_BLOCK_MAX;
+
+    uint64_t r = 0, g = 0, b = 0, a = 0;
+    uint32_t n = 0;
+    for (int sy = y0; sy < y1; sy++) {
+        const uint32_t *row = img->pixels + (size_t)sy * iw;
+        for (int sx = x0; sx < x1; sx++) {
+            uint32_t p = row[sx];
+            a += (p >> 24) & 0xff;
+            r += (p >> 16) & 0xff;
+            g += (p >> 8) & 0xff;
+            b += p & 0xff;
+            n++;
+        }
+    }
+    if (!n) return 0;
+    return ((a / n) << 24) | (((r / n) & 0xff) << 16) |
+           (((g / n) & 0xff) << 8) | ((b / n) & 0xff);
+}
+
+/* Bilinear sample of the 2x2 neighbourhood, 24.8 fixed-point source position. */
+static uint32_t iv_sample_bilinear(const iv_image_t *img, int x, int y,
+                                   int dw, int dh) {
+    int iw = img->w, ih = img->h;
+    int fx = (int)(((int64_t)x * iw << 8) / dw);
+    int fy = (int)(((int64_t)y * ih << 8) / dh);
+    int sx = fx >> 8, sy = fy >> 8;
+    if (sx > iw - 2) sx = iw - 2;
+    if (sy > ih - 2) sy = ih - 2;
+    if (sx < 0) sx = 0;
+    if (sy < 0) sy = 0;
+    int wx = fx & 0xff, wy = fy & 0xff;
+
+    const uint32_t *row0 = img->pixels + (size_t)sy * iw;
+    const uint32_t *row1 = row0 + iw;
+    uint32_t p00 = row0[sx], p01 = row0[sx + 1];
+    uint32_t p10 = row1[sx], p11 = row1[sx + 1];
+
+    uint32_t out = 0;
+    for (int shift = 0; shift < 32; shift += 8) {
+        uint32_t top = ((p00 >> shift) & 0xff) * (256 - wx) +
+                       ((p01 >> shift) & 0xff) * wx;
+        uint32_t bot = ((p10 >> shift) & 0xff) * (256 - wx) +
+                       ((p11 >> shift) & 0xff) * wx;
+        uint32_t v = (top * (256 - wy) + bot * wy) >> 16;
+        out |= (v & 0xff) << shift;
+    }
+    return out;
+}
+
+/* Blit `img` into the destination rect (surface coordinates, already fitted).
+ * Source pixels with alpha < 128 are skipped so transparent areas let the
+ * panel behind the image show through. */
+static void iv_blit(surface_t *s, const iv_image_t *img, const rect_t *d,
+                    bool bilinear) {
+    if (!img->pixels || img->w <= 0 || img->h <= 0) return;
+    if (d->w <= 0 || d->h <= 0) return;
+    bool shrink = (d->w < img->w) || (d->h < img->h);
+
+    for (int y = 0; y < d->h; y++) {
+        int py = d->y + y;
+        if (py < 0 || py >= s->h) continue;
+        uint32_t *dst = (uint32_t *)((uint8_t *)s->pixels + (size_t)py * s->pitch);
+        for (int x = 0; x < d->w; x++) {
+            int px = d->x + x;
+            if (px < 0 || px >= s->w) continue;
+            uint32_t c;
+            if (shrink) {
+                c = iv_sample_area(img, x, y, d->w, d->h);
+            } else if (bilinear) {
+                c = iv_sample_bilinear(img, x, y, d->w, d->h);
+            } else {
+                int sx = x * img->w / d->w;
+                int sy = y * img->h / d->h;
+                c = img->pixels[(size_t)sy * img->w + sx];
+            }
+            if ((c >> 24) < 128) continue;
+            dst[px] = c & 0x00ffffffu;
+        }
+    }
+}
+
+/* Scale-to-fit rect, centered in `avail`, integer math only (20.12 fixed
+ * point) so the viewer never pulls in floating point. */
+static rect_t iv_fit(const iv_image_t *img, const rect_t *avail) {
+    rect_t d = *avail;
+    d.w = d.h = 0;
+    if (!img->pixels || img->w <= 0 || img->h <= 0) return d;
+    if (avail->w <= 0 || avail->h <= 0) return d;
+
+    int32_t sw = (int32_t)(((int64_t)avail->w << 12) / img->w);
+    int32_t sh = (int32_t)(((int64_t)avail->h << 12) / img->h);
+    int32_t k = sw < sh ? sw : sh;
+    d.w = (int)(((int64_t)img->w * k) >> 12);
+    d.h = (int)(((int64_t)img->h * k) >> 12);
+    if (d.w < 1) d.w = 1;
+    if (d.h < 1) d.h = 1;
+    if (d.w > avail->w) d.w = avail->w;
+    if (d.h > avail->h) d.h = avail->h;
+    d.x = avail->x + (avail->w - d.w) / 2;
+    d.y = avail->y + (avail->h - d.h) / 2;
+    return d;
+}
+
+/* --- layout / painting ----------------------------------------------------- */
+
+static rect_t iv_image_rect(const rect_t *c) {
+    return rect_make(c->x + 12, c->y + 78, c->w - 24, c->h - 78 - 30);
+}
+
+static void iv_layout(iv_state_t *st, const rect_t *c) {
+    int ox = c->x, oy = c->y;
+    st->root.r = rect_make(ox, oy, c->w, c->h);
+
+    int fw = c->w - 12 - 48 - 12 - 64 - 12;
+    if (fw < 40) fw = 40;
+    st->path.w.r      = rect_make(ox + 48, oy + 10, fw, 26);
+    st->btn_open.w.r  = rect_make(ox + 48 + fw + 12, oy + 10, 64, 26);
+    st->btn_mode.w.r  = rect_make(ox + 48, oy + 44, 96, 24);
+}
+
+static void iv_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
+    iv_state_t *st = (iv_state_t *)w->user;
+    if (!st) return;
+    surface_fill_rect(s, c, TH_BG_LOW);
+    iv_layout(st, c);
+
+    text_draw(s, font_ui(), c->x + 12, c->y + 16, "Path", TH_TEXT_SECONDARY);
+    text_draw(s, font_ui(), c->x + 12, c->y + 50, "Scale", TH_TEXT_SECONDARY);
+
+    char info[48];
+    if (st->img.pixels) {
+        snprintf(info, sizeof(info), "%dx%d px", st->img.w, st->img.h);
+    } else {
+        ui_strcpy(info, sizeof(info), "no image");
+    }
+    text_draw(s, font_ui(), c->x + 156, c->y + 50, info, TH_TEXT_MUTED);
+
+    rect_t card = iv_image_rect(c);
+    if (card.w > 0 && card.h > 0) {
+        panel(s, &card, "Image");
+        if (st->img.pixels) {
+            rect_t avail = rect_make(card.x + 8, card.y + 24,
+                                     card.w - 16, card.h - 32);
+            rect_t d = iv_fit(&st->img, &avail);
+            iv_blit(s, &st->img, &d, st->bilinear);
+        } else {
+            text_draw(s, font_ui(), card.x + 12, card.y + 28,
+                      "No image loaded", TH_TEXT_MUTED);
+        }
+    }
+
+    wg_paint(&st->root, s);
+
+    rect_t bar = { c->x, c->y + c->h - 28, c->w, 28 };
+    surface_fill_rect(s, &bar, TH_SURFACE);
+    surface_fill_rect(s, &(rect_t){ c->x, c->y + c->h - 28, c->w, 1 }, TH_BORDER);
+    text_draw(s, font_ui(), c->x + 12, c->y + c->h - 21, st->status,
+              TH_ACCENT_PRIMARY);
+}
+
+/* --- events ---------------------------------------------------------------- */
+
+static void iv_btn_open_click(wg_widget_t *w, void *user) {
+    (void)w;
+    iv_state_t *st = (iv_state_t *)user;
+    iv_load(st);
+    if (st->win) wm_invalidate(st->win);
+    sound_play_click();
+}
+
+static void iv_btn_mode_click(wg_widget_t *w, void *user) {
+    (void)w;
+    iv_state_t *st = (iv_state_t *)user;
+    st->bilinear = !st->bilinear;
+    ui_strcpy(st->mode_label, sizeof(st->mode_label),
+              st->bilinear ? "Bilinear" : "Nearest");
+    if (st->win) wm_invalidate(st->win);
+    sound_play_click();
+}
+
+static void iv_path_changed(wg_widget_t *w, void *user) {
+    (void)w;
+    (void)user;
+}
+
+static bool iv_event(wm_window_t *w, const gui_event_t *e) {
+    iv_state_t *st = (iv_state_t *)w->user;
+    if (!st) return false;
+    rect_t sc;
+    wm_client_screen_rect(w, &sc);
+
+    /* Widget rects live in window-surface space. */
+    gui_event_t sev = *e;
+    sev.x = e->x - sc.x + WM_BORDER_W;
+    sev.y = e->y - sc.y + WM_BORDER_W + WM_TITLEBAR_H;
+
+    if (e->type == EV_KEY_DOWN) {
+        if (e->keycode == GUIKEY_ESCAPE) {
+            wm_close(w);
+            return true;
+        }
+        if (e->keycode == GUIKEY_ENTER) {
+            iv_load(st);
+            wm_invalidate(w);
+            return true;
+        }
+        if (wg_event(&st->root, &sev)) {
+            wm_invalidate(w);
+            return true;
+        }
+        return false;
+    }
+
+    if (wg_event(&st->root, &sev)) {
+        wm_invalidate(w);
+        return true;
+    }
+
+    if (e->type == EV_MOUSE_DOWN && e->button == 0) {
+        /* A click outside the path field drops its keyboard focus. */
+        st->path.w.focused = false;
+        wm_invalidate(w);
+        return true;
+    }
+    return false;
+}
+
+static void iv_on_close(wm_window_t *w) {
+    iv_state_t *st = (iv_state_t *)w->user;
+    if (!st) return;
+    w->user = NULL;
+    iv_image_free(&st->img);
+    kfree(st);
+}
+
+void app_open_imageviewer(void) {
+    wm_window_t *existing = wm_find("Images");
+    if (existing) {
+        wm_focus(existing);
+        return;
+    }
+    wm_window_t *w = wm_create("Images", 220, 100, 560, 430);
+    if (!w) return;
+    iv_state_t *st = (iv_state_t *)kmalloc(sizeof(iv_state_t));
+    if (!st) return;
+    memset(st, 0, sizeof(iv_state_t));
+    st->bilinear = true;
+    ui_strcpy(st->mode_label, sizeof(st->mode_label), "Bilinear");
+    ui_strcpy(st->status, sizeof(st->status),
+              "Enter a .bmp or .gif path, then press Open");
+    st->win = w;
+
+    wg_init(&st->root, rect_make(0, 0, 1, 1));
+    wg_textfield_init(&st->path, rect_make(0, 0, 1, 1), "/path/image.bmp",
+                      iv_path_changed, st);
+    wg_textfield_set(&st->path, IV_TEST_PATH);
+    wg_button_init(&st->btn_open, rect_make(0, 0, 64, 26), "Open",
+                   iv_btn_open_click, st);
+    wg_button_init(&st->btn_mode, rect_make(0, 0, 96, 24), st->mode_label,
+                   iv_btn_mode_click, st);
+    wg_add(&st->root, &st->path.w);
+    wg_add(&st->root, &st->btn_open.w);
+    wg_add(&st->root, &st->btn_mode.w);
+
+    w->user = st;
+    w->paint = iv_paint;
+    w->event = iv_event;
+    w->on_close = iv_on_close;
+}
+

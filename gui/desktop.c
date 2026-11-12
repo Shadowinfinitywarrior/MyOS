@@ -457,6 +457,7 @@ static app_entry_t apps[] = {
     { "Notes",      "Notes kept under /home",    app_open_notes,    icon_editor,     NULL },
     { "Disk",       "Storage usage per folder",  app_open_diskusage, icon_files,     NULL },
     { "Packages",   "Package manager",           app_open_packagemanager, icon_settings, NULL },
+    { "Images",     "Picture viewer",            app_open_imageviewer, icon_editor,  NULL },
 };
 
 #define APP_COUNT ((int)ARRAY_SIZE(apps))
