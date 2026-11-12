@@ -33,6 +33,7 @@ DRIVER_SRCS = drivers/driver.c drivers/ide.c drivers/e1000.c drivers/hda.c drive
 FS_SRCS = fs/vfs.c fs/ramfs.c fs/devfs.c fs/fat16.c fs/ext2.c fs/ext4.c fs/procfs.c fs/ext4_journal.c fs/novafs.c
 NET_SRCS = net/net.c net/eth.c net/arp.c net/ip.c net/icmp.c net/udp.c net/tcp.c net/socket.c net/dhcp.c net/dns.c
 GUI_SRCS = gui/widgets/widget.c gui/widgets/menu.c gui/widgets/popup.c gui/clipboard.c gui/rect.c gui/blit.c gui/surface.c gui/text.c gui/theme.c gui/input.c gui/cursor.c gui/wm.c gui/desktop.c gui/term.c gui/apps.c gui/desktop_boot.c gui/login.c gui/logo.c gui/browser.c gui/java_binding.c gui/fonts/font_ptrs.c
+GAME_SRCS = gui/game_base.c gui/games.c gui/game_snake.c gui/game_tetris.c gui/game_2048.c gui/game_pong.c gui/game_breakout.c gui/game_mines.c gui/game_tictactoe.c gui/game_memory.c gui/game_sudoku.c gui/game_solitaire.c gui/game_flappy.c
 # Image decoders for the Image Viewer: netsurf's BMP (libnsbmp) and GIF
 # (libnsgif) libraries, plus the freestanding shims they need (an allocator
 # over kmalloc and stand-ins for the hosted headers they include).
@@ -443,9 +444,10 @@ FILE_EXPLORER_OBJS = $(FILE_EXPLORER_SRCS:user/%.c=$(BUILD)/%.o)
 SETTINGS_OBJS = $(SETTINGS_SRCS:user/%.c=$(BUILD)/%.o)
 BROWSER_OBJS = $(BROWSER_SRCS:user/%.c=$(BUILD)/%.o)
 GUI_OBJS = $(GUI_SRCS:gui/%.c=$(BUILD)/gui/%.o)
+GAME_OBJS = $(GAME_SRCS:gui/%.c=$(BUILD)/gui/%.o)
 IMGLIB_OBJS = $(IMGLIB_SRCS:netsurf-all-3.11/%.c=$(BUILD)/netsurf/%.o)
 
-ALL_OBJS = $(KERNEL_OBJS) $(DRIVER_OBJS) $(FS_OBJS) $(NET_OBJS) $(LIB_OBJS) $(GUI_OBJS) $(IMGLIB_OBJS) $(GUI_RUST_LIB) $(TERMINAL_OBJS) $(FILE_EXPLORER_OBJS) $(SETTINGS_OBJS) $(BROWSER_OBJS) $(BUILD)/smp_trampoline_stub.o $(BUILD)/context_switch.o $(BUILD)/isr_stubs.o
+ALL_OBJS = $(KERNEL_OBJS) $(DRIVER_OBJS) $(FS_OBJS) $(NET_OBJS) $(LIB_OBJS) $(GUI_OBJS) $(GAME_OBJS) $(IMGLIB_OBJS) $(GUI_RUST_LIB) $(TERMINAL_OBJS) $(FILE_EXPLORER_OBJS) $(SETTINGS_OBJS) $(BROWSER_OBJS) $(BUILD)/smp_trampoline_stub.o $(BUILD)/context_switch.o $(BUILD)/isr_stubs.o
 
 $(BUILD)/kernel.elf: $(BUILD)/kernel_entry.o $(ALL_OBJS) \
     $(BUILD)/user_hello_embed.o $(BUILD)/user_forkdemo_embed.o $(BUILD)/user_stacktrip_embed.o \

@@ -7,6 +7,7 @@
 #include "term.h"
 #include "clipboard.h"
 #include "apps.h"
+#include "games.h"
 #include "login.h"
 #include "widgets/widget.h"
 #include "widgets/popup.h"
@@ -380,6 +381,19 @@ static void launch_sysinfo(void)    { app_open_sysinfo(); }
 static void launch_help(void)       { app_open_help(); }
 static void launch_about(void)      { app_open_about(); }
 
+/* Games: one launcher for the whole registry; the name in apps[] selects. */
+static void launch_game_snake(void)      { games_launch("Snake"); }
+static void launch_game_tetris(void)     { games_launch("Tetris"); }
+static void launch_game_2048(void)       { games_launch("2048"); }
+static void launch_game_pong(void)       { games_launch("Pong"); }
+static void launch_game_breakout(void)   { games_launch("Breakout"); }
+static void launch_game_mines(void)      { games_launch("Minesweeper"); }
+static void launch_game_tictactoe(void)  { games_launch("Tic-Tac-Toe"); }
+static void launch_game_memory(void)     { games_launch("Memory"); }
+static void launch_game_sudoku(void)     { games_launch("Sudoku"); }
+static void launch_game_solitaire(void)  { games_launch("Solitaire"); }
+static void launch_game_flappy(void)     { games_launch("Flappy"); }
+
 /* 16x16 1bpp icons, two bytes per row */
 static const uint8_t icon_terminal[32] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00,
@@ -458,6 +472,18 @@ static app_entry_t apps[] = {
     { "Disk",       "Storage usage per folder",  app_open_diskusage, icon_files,     NULL },
     { "Packages",   "Package manager",           app_open_packagemanager, icon_settings, NULL },
     { "Images",     "Picture viewer",            app_open_imageviewer, icon_editor,  NULL },
+    /* Phase 5 games (Games category in the Start menu) */
+    { "Snake",       "Game - arcade snake",         launch_game_snake,      icon_about,    NULL },
+    { "Tetris",      "Game - falling blocks",       launch_game_tetris,     icon_about,    NULL },
+    { "2048",        "Game - number merge",         launch_game_2048,       icon_about,    NULL },
+    { "Pong",        "Game - classic paddle",       launch_game_pong,       icon_about,    NULL },
+    { "Breakout",    "Game - brick breaker",        launch_game_breakout,   icon_about,    NULL },
+    { "Minesweeper", "Game - mine field",           launch_game_mines,      icon_about,    NULL },
+    { "Tic-Tac-Toe", "Game - vs simple AI",         launch_game_tictactoe,  icon_about,    NULL },
+    { "Memory",      "Game - match pairs",          launch_game_memory,     icon_about,    NULL },
+    { "Sudoku",      "Game - number puzzle",        launch_game_sudoku,     icon_about,    NULL },
+    { "Solitaire",   "Game - Klondike cards",       launch_game_solitaire,  icon_about,    NULL },
+    { "Flappy",      "Game - tap to fly",           launch_game_flappy,     icon_about,    NULL },
 };
 
 #define APP_COUNT ((int)ARRAY_SIZE(apps))
@@ -1478,6 +1504,9 @@ static void draw_dock(uint32_t *bb, int stride) {
 #define MENU_H 580
 #define MENU_PAD 8
 #define MENU_ROW_H 36
+#define MENU_LIST_Y 52
+#define MENU_LIST_BOTTOM (MENU_H - 44)      /* the Lock button strip below */
+#define MENU_VIS_ROWS ((MENU_LIST_BOTTOM - MENU_LIST_Y) / MENU_ROW_H)
 
 static surface_t *menu_surf;
 static wg_widget_t   menu_root;
@@ -1486,6 +1515,7 @@ static wg_row_t      menu_rows[APP_COUNT];
 static wg_button_t   menu_lock_btn;
 static int           menu_visible[APP_COUNT];
 static int           menu_visible_count;
+static int           menu_scroll;        /* first visible row index */
 static bool          menu_widgets_ready;
 
 static void menu_card_rect(rect_t *out) {
@@ -1526,12 +1556,29 @@ static void menu_filter_rebuild(void) {
             menu_visible_count++;
         }
     }
-    int y = 52;
+    int y = MENU_LIST_Y;
+    int shown = 0;
     for (int i = 0; i < APP_COUNT; i++) {
         if (!menu_rows[i].w.visible) continue;
-        menu_rows[i].w.r.y = y;
-        menu_rows[i].w.r.h = MENU_ROW_H;
-        y += MENU_ROW_H;
+        /* Only the rows inside the scroll window get real positions; the rest
+         * park far below so hit-testing never sees them. */
+        if (shown >= menu_scroll && shown < menu_scroll + MENU_VIS_ROWS) {
+            menu_rows[i].w.r.y = y;
+            menu_rows[i].w.r.h = MENU_ROW_H;
+            y += MENU_ROW_H;
+        } else {
+            menu_rows[i].w.r.y = 100000;
+        }
+        shown++;
+    }
+    int scroll_max = menu_visible_count > MENU_VIS_ROWS
+                       ? menu_visible_count - MENU_VIS_ROWS : 0;
+    if (menu_scroll > scroll_max) menu_scroll = scroll_max;
+    /* Keep the hot row inside the visible window. */
+    if (menu_hot >= 0 && menu_visible_count > 0) {
+        if (menu_hot < menu_scroll) menu_scroll = menu_hot;
+        if (menu_hot >= menu_scroll + MENU_VIS_ROWS)
+            menu_scroll = menu_hot - MENU_VIS_ROWS + 1;
     }
     if (menu_hot >= menu_visible_count) menu_hot = menu_visible_count - 1;
     if (menu_hot < 0 && menu_visible_count > 0) menu_hot = 0;
@@ -1609,6 +1656,20 @@ static void draw_menu(uint32_t *bb, int stride) {
     blit_copy_offset(bb, stride * 4, card.x + 1, card.y + 1,
                      menu_surf->pixels, menu_surf->pitch,
                      0, 0, MENU_W, MENU_H);
+
+    /* Scrollbar thumb when the list overflows the card. */
+    if (menu_visible_count > MENU_VIS_ROWS) {
+        int track_y = card.y + MENU_LIST_Y;
+        int track_h = MENU_LIST_BOTTOM - MENU_LIST_Y;
+        rect_t track = { card.x + MENU_W - 8, track_y, 3, track_h };
+        draw_round_rect(bb, stride, &track, 2, TH_SURFACE_ALT, 255);
+        int thumb_h = track_h * MENU_VIS_ROWS / menu_visible_count;
+        if (thumb_h < 12) thumb_h = 12;
+        int thumb_y = track_y + (track_h - thumb_h) * menu_scroll /
+                      (menu_visible_count - MENU_VIS_ROWS);
+        rect_t thumb = { card.x + MENU_W - 8, thumb_y, 3, thumb_h };
+        draw_round_rect(bb, stride, &thumb, 2, TH_ACCENT_PRIMARY, 255);
+    }
 
     /* user badge on the footer's left */
     const char *cur_u = auth_get_current_user();
@@ -1980,6 +2041,7 @@ void desktop_init(int w, int h) {
 
     auth_init();
     term_register_service();
+    games_register_service();
     desktop_format_clock(clock_buf, sizeof(clock_buf), false);
     last_clock_s = 1;
 }
@@ -2061,6 +2123,7 @@ static void dock_activate(int slot) {
     if (slot < 0 || slot >= 7) return;
     if (slot == 0) {
         menu_open = !menu_open;
+        if (menu_open) { menu_scroll = 0; menu_hot = 0; }
         if (menu_open && menu_widgets_ready) {
             wg_textfield_set(&menu_search, "");
             menu_filter_rebuild();
@@ -2189,7 +2252,7 @@ static bool desktop_click(int x, int y) {
     if (in_left_nav(x, y, &lslot)) {
         switch (lslot) {
             case 0: wm_minimize_all(); break;
-            case 1: menu_open = !menu_open; break;
+            case 1: menu_open = !menu_open; if (menu_open) { menu_scroll = 0; menu_hot = 0; } break;
             case 2: launch_terminal(); break;
             case 3: launch_files(); break;
             case 4: launch_browser(); break;
@@ -2282,6 +2345,22 @@ void desktop_tick(void) {
 
     gui_event_t ev;
     while (input_poll(&ev)) {
+        /* Wheel over the open Start menu pages the app list. */
+        if (menu_open && ev.type == EV_MOUSE_SCROLL) {
+            rect_t card;
+            menu_card_rect(&card);
+            if (ev.x >= card.x && ev.x < card.x + card.w &&
+                ev.y >= card.y && ev.y < card.y + card.h) {
+                int maxs = menu_visible_count > MENU_VIS_ROWS
+                             ? menu_visible_count - MENU_VIS_ROWS : 0;
+                menu_scroll -= ev.scroll * 3;
+                if (menu_scroll < 0) menu_scroll = 0;
+                if (menu_scroll > maxs) menu_scroll = maxs;
+                menu_filter_rebuild();
+                fb_add_damage(card.x, card.y, card.w, card.h);
+                continue;
+            }
+        }
         if (ev.type == EV_MOUSE_UP && ev.button == 0) {
             /* Drop on Files window happens here; highlight already set on hover.
              * If not over Files, the ghost just disappears. */
@@ -2384,7 +2463,7 @@ void desktop_tick(void) {
             if (((ev.modifiers & KMOD_META) && ev.keycode == KEY_SPACE) ||
                 ev.keycode == KEY_F1) {
                 menu_open = !menu_open;
-                if (menu_open && menu_hot < 0) menu_hot = 0;
+                if (menu_open) { menu_scroll = 0; menu_hot = 0; }
                 continue;
             }
             if (menu_open) {
@@ -2505,6 +2584,7 @@ void desktop_tick(void) {
     speaker_poll();
 
     if (term_service_ptr) term_service_ptr();
+    if (games_service_ptr) games_service_ptr();
 
     /* The clock only needs redrawing once a second */
     uint32_t secs = timer_get_seconds();
