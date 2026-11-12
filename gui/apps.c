@@ -25,7 +25,10 @@
 #include "../kernel/power_net.h"
 #include "../drivers/keyboard.h"
 #include "desktop.h"
+#include "login.h"
 #include "widgets/widget.h"
+#include "../net/dhcp.h"
+#include "../drivers/virtio_net.h"
 /***** file copy state *****/
 typedef struct files_state {
     char        path[128];
@@ -2928,8 +2931,12 @@ void app_open_player(void) {
 
 /* ---- Settings / Control Center ------------------------------------------- */
 
+#define SETTINGS_TABS      6
+#define SETTINGS_USER_ROWS 6   /* account rows visible on the Users page */
+
 typedef struct {
-    int  tab; /* 0: Display & DPI, 1: Audio, 2: Mouse & Input, 3: Storage */
+    int  tab; /* 0: Display & DPI, 1: Audio, 2: Mouse & Input, 3: Storage,
+                 4: Network, 5: Users */
     int  hover_btn;
     char msg[64];
     /* Appearance section (tab 0) — toolkit widgets in card space. */
@@ -2941,6 +2948,25 @@ typedef struct {
     char mode_text[24];
     char btn_text[32];
     char fb_text[64];
+    /* Sound page (tab 1) — master volume driven by the real sound layer. */
+    int  vol_drag;                /* a slider drag is in progress            */
+    char vol_text[8];             /* "80%"                                  */
+    /* Network page (tab 4) — live link + DHCP lease. */
+    wg_widget_t net_root;
+    wg_button_t  net_renew_btn;   /* real dhcp_renew()/dhcp_discover()       */
+    /* Users page (tab 5) — accounts over the auth layer. */
+    wg_widget_t    users_root;
+    wg_label_t     add_title;      /* "Add user"                          */
+    wg_label_t     pw_title;       /* "Change password for '<user>'"      */
+    wg_row_t       users_rows[SETTINGS_USER_ROWS];
+    wg_textfield_t add_user_field;
+    wg_textfield_t add_pass_field;
+    wg_button_t    add_user_btn;
+    wg_textfield_t newpass_field;
+    wg_button_t    change_pass_btn;
+    char user_names[SETTINGS_USER_ROWS][AUTH_NAME_MAX];
+    char user_desc[SETTINGS_USER_ROWS][24];
+    char pw_title_text[64];
 } settings_state_t;
 
 /* theme toggle: theme_toggle_mode() is not in this tree's theme.h, so use the
@@ -2989,6 +3015,192 @@ static void settings_layout_appearance(settings_state_t *st, const rect_t *card,
     st->appear_root.r = *card;
 }
 
+/* ---- Settings: master volume (tab 1) ------------------------------------- */
+
+/* Offset (from the card top) of the volume groove on the Sound page: the
+ * codec block, the chime button, the sample-rate line and the volume title. */
+#define SETTINGS_VOL_OY 200
+
+/* Groove rect of the volume slider, in whatever space `card` is in. */
+static rect_t settings_vol_groove(const rect_t *card, int oy) {
+    rect_t g = { card->x + 20, card->y + oy, card->w - 40, 14 };
+    return g;
+}
+
+/* Map a pointer x onto the groove to a 0..100 volume level. */
+static int settings_vol_from_x(const rect_t *groove, int x) {
+    int inset = 7, span = groove->w - inset * 2;
+    int rel = x - (groove->x + inset);
+    if (span <= 0) return 0;
+    if (rel < 0) rel = 0;
+    if (rel > span) rel = span;
+    return (rel * 100 + span / 2) / span;
+}
+
+/* Apply a level through the real sound layer and report it on the status line. */
+static void settings_set_volume(settings_state_t *st, int v) {
+    if (!st) return;
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    sound_set_volume(v);
+    snprintf(st->msg, sizeof(st->msg), "Master volume set to %d%%", v);
+}
+
+/* ---- Settings: network page (tab 4) -------------------------------------- */
+
+/* The DHCP parser keeps addresses in network order, so the first octet is the
+ * most significant byte of the value. */
+static void settings_ipv4(uint32_t ip, char *out, int cap) {
+    snprintf(out, cap, "%u.%u.%u.%u",
+             (unsigned)((ip >> 24) & 0xFF), (unsigned)((ip >> 16) & 0xFF),
+             (unsigned)((ip >> 8) & 0xFF), (unsigned)(ip & 0xFF));
+}
+
+static void settings_dhcp_click(wg_widget_t *w, void *user) {
+    (void)w;
+    settings_state_t *st = (settings_state_t *)user;
+    if (!st) return;
+    /* dhcp_renew() is the real refresh path; with no live lease there is
+     * nothing to renew, so fall back to a full discover and say so. */
+    if (dhcp_renew() == 0) {
+        ui_strcpy(st->msg, sizeof(st->msg), "DHCP lease renewed");
+        return;
+    }
+    if (dhcp_discover() == 0) {
+        char quad[20];
+        settings_ipv4(dhcp_get_ip(), quad, sizeof(quad));
+        snprintf(st->msg, sizeof(st->msg), "DHCP lease acquired: %s", quad);
+        return;
+    }
+    ui_strcpy(st->msg, sizeof(st->msg), "DHCP: no server response");
+}
+
+/* Place the Renew DHCP button inside `card` (window-surface coordinates). */
+static void settings_layout_net(settings_state_t *st, const rect_t *card, int y) {
+    rect_t r = rect_make(card->x + 20, y, 176, 32);
+    st->net_renew_btn.w.r = r;
+    st->net_renew_btn.w.visible = true;
+    st->net_root.r = *card;
+}
+
+/* Offset (from the card top) of the Renew DHCP button on the Network page:
+ * the page title, the six kv rows and the gap before the button. */
+static int settings_net_btn_oy(void) {
+    return 20 + 28 + 6 * 19 + 18;
+}
+
+/* Offset (from the card top) where the Users widget block starts: page title,
+ * signed-in line, and the "Registered accounts" section label. */
+static int settings_users_oy(void) {
+    return 20 + 26 + 30 + 20;
+}
+
+/* ---- Settings: users page (tab 5) ---------------------------------------- */
+
+static void settings_add_user_click(wg_widget_t *w, void *user) {
+    (void)w;
+    settings_state_t *st = (settings_state_t *)user;
+    if (!st) return;
+    const char *name = wg_textfield_text(&st->add_user_field);
+    const char *pass = wg_textfield_text(&st->add_pass_field);
+    if (!name[0] || !pass[0]) {
+        ui_strcpy(st->msg, sizeof(st->msg), "Enter a username and password");
+        return;
+    }
+    if (auth_add_user(name, pass)) {
+        storage_save_users();
+        wg_textfield_set(&st->add_user_field, "");
+        wg_textfield_set(&st->add_pass_field, "");
+        snprintf(st->msg, sizeof(st->msg), "User '%s' saved", name);
+    } else {
+        ui_strcpy(st->msg, sizeof(st->msg), "User table is full (16 max)");
+    }
+}
+
+static void settings_change_pass_click(wg_widget_t *w, void *user) {
+    (void)w;
+    settings_state_t *st = (settings_state_t *)user;
+    if (!st) return;
+    const char *user_name = auth_get_current_user();
+    const char *pass = wg_textfield_text(&st->newpass_field);
+    if (!user_name || !user_name[0]) {
+        ui_strcpy(st->msg, sizeof(st->msg), "No user is signed in");
+        return;
+    }
+    if (!pass[0]) {
+        ui_strcpy(st->msg, sizeof(st->msg), "Enter a new password");
+        return;
+    }
+    if (auth_change_password(user_name, pass)) {
+        wg_textfield_set(&st->newpass_field, "");
+        snprintf(st->msg, sizeof(st->msg), "Password changed for '%s'", user_name);
+    } else {
+        ui_strcpy(st->msg, sizeof(st->msg), "Password change failed");
+    }
+}
+
+/* Lay out the toolkit block of the Users page inside `card` (window-surface
+ * coordinates) and return the y just past it. Live strings are refreshed here
+ * so the account list never goes stale. */
+static int settings_layout_users(settings_state_t *st, const rect_t *card, int y) {
+    const char *cur = auth_get_current_user();
+    int count = auth_get_users(st->user_names, SETTINGS_USER_ROWS);
+
+    for (int i = 0; i < SETTINGS_USER_ROWS; i++) {
+        bool live = (i < count);
+        st->users_rows[i].w.visible = live;
+        st->users_rows[i].w.r = rect_make(card->x + 20, y, card->w - 40, 36);
+        if (!live) st->users_rows[i].w.hovered = false;
+        if (live) {
+            st->users_rows[i].title = st->user_names[i];
+            ui_strcpy(st->user_desc[i], sizeof(st->user_desc[i]),
+                      (cur && strcmp(cur, st->user_names[i]) == 0)
+                          ? "Signed-in account" : "Local account");
+            st->users_rows[i].desc = st->user_desc[i];
+        }
+    }
+    int rows_h = SETTINGS_USER_ROWS * 36;
+    y += rows_h + 14;
+
+    st->add_user_field.w.visible = true;
+    st->add_pass_field.w.visible = true;
+    st->add_user_btn.w.visible  = true;
+    st->newpass_field.w.visible = true;
+    st->change_pass_btn.w.visible = true;
+
+    ui_strcpy(st->pw_title_text, sizeof(st->pw_title_text), "Change password for '");
+    if (cur && cur[0]) ui_cat(st->pw_title_text, sizeof(st->pw_title_text), cur);
+    else               ui_cat(st->pw_title_text, sizeof(st->pw_title_text), "nobody");
+    ui_cat(st->pw_title_text, sizeof(st->pw_title_text), "'");
+    st->add_title.text = "Add user";
+    st->add_title.w.r = rect_make(card->x + 20, y, card->w - 40, 16);
+    st->add_title.w.visible = true;
+    st->pw_title.text = st->pw_title_text;
+    y += 20;
+
+    int fw = (card->w - 40 - 20) / 3;
+    rect_t r = rect_make(card->x + 20, y, fw, 30);
+    st->add_user_field.w.r = r;
+    r = rect_make(card->x + 20 + fw + 10, y, fw, 30);
+    st->add_pass_field.w.r = r;
+    r = rect_make(card->x + 20 + (fw + 10) * 2, y, card->w - 40 - (fw + 10) * 2, 30);
+    st->add_user_btn.w.r = r;
+    y += 30 + 16;
+
+    st->pw_title.w.r = rect_make(card->x + 20, y, card->w - 40, 16);
+    st->pw_title.w.visible = true;
+    y += 20;
+
+    r = rect_make(card->x + 20, y, fw * 2 + 10, 30);
+    st->newpass_field.w.r = r;
+    r = rect_make(card->x + 20 + (fw + 10) * 2, y, card->w - 40 - (fw + 10) * 2, 30);
+    st->change_pass_btn.w.r = r;
+    y += 30;
+
+    st->users_root.r = *card;
+    return y;
+}
+
 static void settings_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     settings_state_t *st = (settings_state_t *)w->user;
     surface_fill_rect(s, c, RGB(0x13, 0x17, 0x22));
@@ -3004,14 +3216,33 @@ static void settings_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
         st->wallpaper_row.w.hovered = false;
     }
 
+    /* Page widgets of the newer tabs only live on their own tab. */
+    bool on_net   = (st->tab == 4);
+    bool on_users = (st->tab == 5);
+    st->net_renew_btn.w.visible  = on_net;
+    st->add_title.w.visible      = on_users;
+    st->pw_title.w.visible       = on_users;
+    st->add_user_field.w.visible  = on_users;
+    st->add_pass_field.w.visible  = on_users;
+    st->add_user_btn.w.visible    = on_users;
+    st->newpass_field.w.visible   = on_users;
+    st->change_pass_btn.w.visible = on_users;
+    if (!on_users) {
+        for (int i = 0; i < SETTINGS_USER_ROWS; i++)
+            st->users_rows[i].w.hovered = false;
+    }
+
     /* Top Tab Strip */
     rect_t tab_bar = { c->x, c->y, c->w, 38 };
     surface_fill_rect(s, &tab_bar, RGB(0x1C, 0x22, 0x30));
     surface_rect_outline(s, &tab_bar, RGB(0x2B, 0x35, 0x48), 1);
 
-    const char *tab_names[4] = { "Display & DPI", "Audio & Sound", "Mouse & Input", "Storage & HW" };
+    const char *tab_names[SETTINGS_TABS] = {
+        "Display & DPI", "Audio & Sound", "Mouse & Input",
+        "Storage & HW", "Network", "Users"
+    };
     int tab_w = c->w / 4;
-    for (int t = 0; t < 4; t++) {
+    for (int t = 0; t < SETTINGS_TABS; t++) {
         rect_t tr = { c->x + t * tab_w, c->y + 4, tab_w - 4, 30 };
         bool active = (st->tab == t);
         if (active) {
@@ -3085,6 +3316,27 @@ static void settings_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
 
         y += 56;
         text_draw(s, font_bold(), card.x + 20, y, "Sample Rate: 48,000 Hz | 16-Bit PCM DAC", TH_TEXT_SECONDARY);
+
+        /* Master volume: same sound_set_volume() the tray slider drives. */
+        y = card.y + SETTINGS_VOL_OY - 24;
+        snprintf(st->vol_text, sizeof(st->vol_text), "%d%%", sound_get_volume());
+        text_draw(s, font_bold(), card.x + 20, y, "Master Volume", TH_ACCENT_PRIMARY);
+        int vol_w = text_width(font_mono(), st->vol_text);
+        text_draw(s, font_mono(), card.x + card.w - 20 - vol_w, y, st->vol_text,
+                  TH_TEXT_PRIMARY);
+
+        rect_t groove = settings_vol_groove(&card, SETTINGS_VOL_OY);
+        int vol = sound_get_volume();
+        int fillw = ((groove.w - 4) * vol) / 100;
+        surface_rounded_fill(s, &groove, 7, TH_BORDER);
+        if (fillw > 0) {
+            rect_t fill = { groove.x + 2, groove.y + 2, fillw, groove.h - 4 };
+            surface_rounded_fill(s, &fill, 5, TH_ACCENT_PRIMARY);
+        }
+        surface_rounded_outline(s, &groove, 7, TH_BORDER, 1);
+        text_draw(s, font_ui(), card.x + 20, groove.y + 30,
+                  "Click or drag the track to set the output level (0% mutes)",
+                  TH_TEXT_SECONDARY);
     } else if (st->tab == 2) {
         /* Mouse & Input settings */
         text_draw(s, font_bold(), card.x + 20, y, "Pointer & Mouse Control", TH_ACCENT_PRIMARY);
@@ -3103,7 +3355,7 @@ static void settings_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
 
         y += 54;
         text_draw(s, font_bold(), card.x + 20, y, "Hardware Reporting Rate: 200 Hz (Smooth Streaming)", TH_TEXT_SECONDARY);
-    } else {
+    } else if (st->tab == 3) {
         /* Storage & HW */
         text_draw(s, font_bold(), card.x + 20, y, "Storage & Hardware Registry", TH_ACCENT_PRIMARY);
         y += 26;
@@ -3123,6 +3375,91 @@ static void settings_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
         char drv_str[64];
         snprintf(drv_str, sizeof(drv_str), "Loaded Kernel Drivers: %d drivers registered", driver_count());
         text_draw(s, font_ui(), card.x + 20, y, drv_str, TH_TEXT_PRIMARY);
+    } else if (st->tab == 4) {
+        /* Network page — link state + DHCP lease from the real drivers. */
+        text_draw(s, font_bold(), card.x + 20, y, "Network & Connectivity", TH_ACCENT_PRIMARY);
+        y += 28;
+
+        net_state_t net;
+        net_get_state(&net);
+        char nv[80];
+
+        ui_strcpy(nv, sizeof(nv), net.eth_connected ? "Up - " : "Down - ");
+        if (net.eth_connected) {
+            ui_cat(nv, sizeof(nv), net.eth_speed);
+            ui_cat(nv, sizeof(nv), " Full Duplex");
+        } else {
+            ui_cat(nv, sizeof(nv), "cable disconnected");
+        }
+        y = kv_line(s, y, "Link State", nv, card.x + 20, card.w - 40);
+
+        y = kv_line(s, y, "IPv4 Address",
+                    net.eth_ip[0] ? net.eth_ip : "unassigned", card.x + 20, card.w - 40);
+
+        uint32_t lease = dhcp_get_ip();
+        if (lease) settings_ipv4(lease, nv, sizeof(nv));
+        else       ui_strcpy(nv, sizeof(nv), "no lease");
+        y = kv_line(s, y, "DHCP Lease", nv, card.x + 20, card.w - 40);
+
+        const uint8_t *mac = virtio_net_mac();
+        bool mac_live = false;
+        if (mac) {
+            for (int i = 0; i < 6; i++) {
+                if (mac[i]) { mac_live = true; break; }
+            }
+        }
+        if (mac_live) {
+            snprintf(nv, sizeof(nv), "%02x:%02x:%02x:%02x:%02x:%02x",
+                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        } else {
+            ui_strcpy(nv, sizeof(nv), "virtio-net device not found");
+        }
+        y = kv_line(s, y, "MAC Address", nv, card.x + 20, card.w - 40);
+
+        if (net.wifi_enabled) {
+            snprintf(nv, sizeof(nv), "%s (%d%%, %d dBm)", net.wifi_ssid,
+                     net.wifi_signal_pct, net.wifi_dbm);
+        } else {
+            ui_strcpy(nv, sizeof(nv), "disabled");
+        }
+        y = kv_line(s, y, "Wi-Fi", nv, card.x + 20, card.w - 40);
+
+        if (net.bt_enabled) {
+            snprintf(nv, sizeof(nv), "%s (%d paired)", net.bt_device, net.bt_paired_count);
+        } else {
+            ui_strcpy(nv, sizeof(nv), "disabled");
+        }
+        y = kv_line(s, y, "Bluetooth", nv, card.x + 20, card.w - 40);
+
+        y = card.y + settings_net_btn_oy() - 18;
+        rect_t scard = { WM_BORDER_W + 16, WM_BORDER_W + WM_TITLEBAR_H + 54,
+                         c->w - 32, c->h - 70 };
+        settings_layout_net(st, &scard, scard.y + settings_net_btn_oy());
+        wg_paint(&st->net_root, s);
+        text_draw(s, font_ui(), card.x + 20, y + 48,
+                  "Renew Lease re-runs the DHCP client against the current server.",
+                  TH_TEXT_SECONDARY);
+    } else if (st->tab == 5) {
+        /* Users page — accounts over the auth layer. */
+        text_draw(s, font_bold(), card.x + 20, y, "Users & Accounts", TH_ACCENT_PRIMARY);
+        y += 26;
+        const char *cur = auth_get_current_user();
+        char cur_line[80];
+        snprintf(cur_line, sizeof(cur_line), "Signed in as: %s",
+                  (cur && cur[0]) ? cur : "(none)");
+        text_draw(s, font_ui(), card.x + 20, y, cur_line, TH_TEXT_PRIMARY);
+        y += 30;
+
+        text_draw(s, font_bold(), card.x + 20, y, "Registered accounts", TH_TEXT_SECONDARY);
+
+        rect_t scard = { WM_BORDER_W + 16, WM_BORDER_W + WM_TITLEBAR_H + 54,
+                         c->w - 32, c->h - 70 };
+        y = settings_layout_users(st, &scard, scard.y + settings_users_oy());
+        wg_paint(&st->users_root, s);
+        y += 16;
+        text_draw(s, font_ui(), card.x + 20, y,
+                  "New accounts are written straight into the stored user table.",
+                  TH_TEXT_SECONDARY);
     }
 
     if (st->msg[0]) {
@@ -3135,13 +3472,13 @@ static bool settings_event(wm_window_t *w, const gui_event_t *e) {
     rect_t c;
     wm_client_screen_rect(w, &c);
 
-    int tab_w = c.w / 4;
+    int tab_w = c.w / SETTINGS_TABS;
 
     if (e->type == EV_MOUSE_DOWN && e->button == 0) {
         /* Tab switching */
         if (e->y >= c.y && e->y <= c.y + 38) {
             int clicked_tab = (e->x - c.x) / tab_w;
-            if (clicked_tab >= 0 && clicked_tab < 4) {
+            if (clicked_tab >= 0 && clicked_tab < SETTINGS_TABS) {
                 st->tab = clicked_tab;
                 sound_play_click();
                 wm_invalidate(w);
@@ -3207,6 +3544,14 @@ static bool settings_event(wm_window_t *w, const gui_event_t *e) {
                 wm_invalidate(w);
                 return true;
             }
+            /* Master volume groove: click to jump, then drag to fine-tune. */
+            rect_t groove = settings_vol_groove(&card, SETTINGS_VOL_OY);
+            if (rect_contains_point(&groove, e->x, e->y)) {
+                st->vol_drag = true;
+                settings_set_volume(st, settings_vol_from_x(&groove, e->x));
+                wm_invalidate(w);
+                return true;
+            }
         } else if (st->tab == 2) {
             /* Mouse speed buttons */
             rect_t btn_slower = { card.x + 20, y + 56, 110, 32 };
@@ -3225,22 +3570,61 @@ static bool settings_event(wm_window_t *w, const gui_event_t *e) {
                 wm_invalidate(w);
                 return true;
             }
+        } else if (st->tab == 4) {
+            /* Network widgets (rects are in window-surface space). */
+            rect_t scard = { WM_BORDER_W + 16, WM_BORDER_W + WM_TITLEBAR_H + 54,
+                             c.w - 32, c.h - 70 };
+            settings_layout_net(st, &scard, scard.y + settings_net_btn_oy());
+            gui_event_t ev = *e;
+            ev.x = e->x - c.x + WM_BORDER_W;
+            ev.y = e->y - c.y + WM_BORDER_W + WM_TITLEBAR_H;
+            if (wg_event(&st->net_root, &ev)) {
+                sound_play_click();
+                wm_invalidate(w);
+                return true;
+            }
+        } else if (st->tab == 5) {
+            /* User widgets (rects are in window-surface space). */
+            rect_t scard = { WM_BORDER_W + 16, WM_BORDER_W + WM_TITLEBAR_H + 54,
+                             c.w - 32, c.h - 70 };
+            settings_layout_users(st, &scard, scard.y + settings_users_oy());
+            gui_event_t ev = *e;
+            ev.x = e->x - c.x + WM_BORDER_W;
+            ev.y = e->y - c.y + WM_BORDER_W + WM_TITLEBAR_H;
+            if (wg_event(&st->users_root, &ev)) {
+                sound_play_click();
+                wm_invalidate(w);
+                return true;
+            }
         }
     }
 
-    if (e->type == EV_MOUSE_MOVE && st->tab == 0) {
-        /* Keep toolkit hover state fresh; repaint only on real changes. */
-        rect_t scard = { WM_BORDER_W + 16, WM_BORDER_W + WM_TITLEBAR_H + 54,
-                         c.w - 32, c.h - 70 };
-        settings_layout_appearance(st, &scard, scard.y + 148);
-        bool hot = st->theme_btn.w.hovered || st->wallpaper_row.w.hovered;
-        gui_event_t ev = *e;
-        ev.x = e->x - c.x + WM_BORDER_W;
-        ev.y = e->y - c.y + WM_BORDER_W + WM_TITLEBAR_H;
-        wg_event(&st->appear_root, &ev);
-        if (hot != (st->theme_btn.w.hovered || st->wallpaper_row.w.hovered))
+    /* Volume drag keeps tracking while the button stays down. */
+    if (e->type == EV_MOUSE_MOVE && st->tab == 1 && st->vol_drag) {
+        rect_t card = { c.x + 16, c.y + 54, c.w - 32, c.h - 70 };
+        rect_t groove = settings_vol_groove(&card, SETTINGS_VOL_OY);
+        if (input_button_down(0)) {
+            settings_set_volume(st, settings_vol_from_x(&groove, e->x));
+        } else {
+            st->vol_drag = false;
+        }
+        wm_invalidate(w);
+        return true;
+    }
+
+    if (e->type == EV_MOUSE_UP && e->button == 0)
+        st->vol_drag = false;
+
+    /* Wheel over the volume track nudges the level by 5. */
+    if (e->type == EV_MOUSE_SCROLL && st->tab == 1) {
+        rect_t card = { c.x + 16, c.y + 54, c.w - 32, c.h - 70 };
+        rect_t groove = settings_vol_groove(&card, SETTINGS_VOL_OY);
+        if (rect_contains_point(&groove, e->x, e->y) && e->scroll != 0) {
+            int step = (e->scroll > 0) ? 5 : -5;
+            settings_set_volume(st, sound_get_volume() + step);
             wm_invalidate(w);
-        return false;
+            return true;
+        }
     }
 
     if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
@@ -3248,11 +3632,38 @@ static bool settings_event(wm_window_t *w, const gui_event_t *e) {
         return true;
     }
 
+    if ((e->type == EV_MOUSE_MOVE || e->type == EV_KEY_DOWN) &&
+        (st->tab == 0 || st->tab == 4 || st->tab == 5)) {
+        /* Keep toolkit hover and focus state fresh; repaint only on real
+         * changes (the routing below is what the text fields need for keys). */
+        rect_t scard = { WM_BORDER_W + 16, WM_BORDER_W + WM_TITLEBAR_H + 54,
+                         c.w - 32, c.h - 70 };
+        wg_widget_t *root = (st->tab == 0) ? &st->appear_root
+                         : (st->tab == 4) ? &st->net_root
+                                          : &st->users_root;
+        if (st->tab == 0)      settings_layout_appearance(st, &scard, scard.y + 148);
+        else if (st->tab == 4) settings_layout_net(st, &scard, scard.y + settings_net_btn_oy());
+        else                   settings_layout_users(st, &scard, scard.y + settings_users_oy());
+
+        bool hot = st->theme_btn.w.hovered || st->wallpaper_row.w.hovered ||
+                   st->net_renew_btn.w.hovered || st->add_user_btn.w.hovered ||
+                   st->change_pass_btn.w.hovered;
+        gui_event_t ev = *e;
+        ev.x = e->x - c.x + WM_BORDER_W;
+        ev.y = e->y - c.y + WM_BORDER_W + WM_TITLEBAR_H;
+        wg_event(root, &ev);
+        bool hot_after = st->theme_btn.w.hovered || st->wallpaper_row.w.hovered ||
+                         st->net_renew_btn.w.hovered || st->add_user_btn.w.hovered ||
+                         st->change_pass_btn.w.hovered;
+        if (hot != hot_after) wm_invalidate(w);
+        return false;
+    }
+
     return false;
 }
 
 void app_open_settings(void) {
-    wm_window_t *w = wm_create("Settings & Control Center", 160, 80, 520, 490);
+    wm_window_t *w = wm_create("Settings & Control Center", 160, 80, 660, 520);
     if (!w) return;
     settings_state_t *st = (settings_state_t *)kmalloc(sizeof(settings_state_t));
     if (!st) return;
@@ -3277,6 +3688,50 @@ void app_open_settings(void) {
     st->theme_btn.w.visible     = false;
     st->wallpaper_row.w.visible = false;
     st->fb_label.w.visible      = false;
+
+    /* Network page: one action over the real DHCP client. */
+    wg_init(&st->net_root, rect_make(0, 0, 1, 1));
+    wg_button_init(&st->net_renew_btn, rect_make(0, 0, 1, 1), "Renew DHCP Lease",
+                   settings_dhcp_click, st);
+    wg_add(&st->net_root, &st->net_renew_btn.w);
+    st->net_renew_btn.w.visible = false;
+
+    /* Users page: account list, create account and change password. */
+    wg_init(&st->users_root, rect_make(0, 0, 1, 1));
+    wg_label_init(&st->add_title, rect_make(0, 0, 1, 1), "Add user", TH_TEXT_SECONDARY);
+    wg_label_init(&st->pw_title, rect_make(0, 0, 1, 1), st->pw_title_text, TH_TEXT_SECONDARY);
+    for (int i = 0; i < SETTINGS_USER_ROWS; i++) {
+        wg_row_init(&st->users_rows[i], rect_make(0, 0, 1, 1), "", "", i,
+                    NULL, NULL, NULL, st);
+        wg_add(&st->users_root, &st->users_rows[i].w);
+        st->users_rows[i].w.visible = false;
+    }
+    wg_textfield_init(&st->add_user_field, rect_make(0, 0, 1, 1), "Username",
+                      NULL, st);
+    wg_textfield_init(&st->add_pass_field, rect_make(0, 0, 1, 1), "Password",
+                      NULL, st);
+    wg_button_init(&st->add_user_btn, rect_make(0, 0, 1, 1), "Create User",
+                   settings_add_user_click, st);
+    wg_textfield_init(&st->newpass_field, rect_make(0, 0, 1, 1),
+                      "New password", NULL, st);
+    wg_button_init(&st->change_pass_btn, rect_make(0, 0, 1, 1), "Change Password",
+                   settings_change_pass_click, st);
+    wg_add(&st->users_root, &st->add_title.w);
+    wg_add(&st->users_root, &st->add_user_field.w);
+    wg_add(&st->users_root, &st->add_pass_field.w);
+    wg_add(&st->users_root, &st->add_user_btn.w);
+    wg_add(&st->users_root, &st->pw_title.w);
+    wg_add(&st->users_root, &st->newpass_field.w);
+    wg_add(&st->users_root, &st->change_pass_btn.w);
+    st->add_title.w.visible      = false;
+    st->pw_title.w.visible       = false;
+    st->add_user_field.w.visible = false;
+    st->add_pass_field.w.visible = false;
+    st->add_user_btn.w.visible   = false;
+    st->newpass_field.w.visible  = false;
+    st->change_pass_btn.w.visible = false;
+
+    snprintf(st->vol_text, sizeof(st->vol_text), "%d%%", sound_get_volume());
 }
 
 /* ---- Calendar App ------------------------------------------------------- */
