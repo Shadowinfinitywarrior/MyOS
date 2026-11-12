@@ -33,6 +33,13 @@ DRIVER_SRCS = drivers/driver.c drivers/ide.c drivers/e1000.c drivers/hda.c drive
 FS_SRCS = fs/vfs.c fs/ramfs.c fs/devfs.c fs/fat16.c fs/ext2.c fs/ext4.c fs/procfs.c fs/ext4_journal.c fs/novafs.c
 NET_SRCS = net/net.c net/eth.c net/arp.c net/ip.c net/icmp.c net/udp.c net/tcp.c net/socket.c net/dhcp.c net/dns.c
 GUI_SRCS = gui/widgets/widget.c gui/widgets/menu.c gui/widgets/popup.c gui/clipboard.c gui/rect.c gui/blit.c gui/surface.c gui/text.c gui/theme.c gui/input.c gui/cursor.c gui/wm.c gui/desktop.c gui/term.c gui/apps.c gui/desktop_boot.c gui/login.c gui/logo.c gui/browser.c gui/java_binding.c gui/fonts/font_ptrs.c
+# Image decoders for the Image Viewer: netsurf's BMP (libnsbmp) and GIF
+# (libnsgif) libraries, plus the freestanding shims they need (an allocator
+# over kmalloc and stand-ins for the hosted headers they include).
+IMGLIB_SRCS = netsurf-all-3.11/libnsbmp/src/libnsbmp.c netsurf-all-3.11/libnsgif/src/gif.c netsurf-all-3.11/libnsgif/src/lzw.c netsurf-all-3.11/imgcompat/src/imglib_alloc.c netsurf-all-3.11/imgcompat/src/imgviewer_decode.c
+# Freestanding-stand-in dir comes first so its stdlib.h (malloc/calloc/realloc/
+# free) shadows include/stdlib.h for these translation units only.
+IMGLIB_CFLAGS = -Inetsurf-all-3.11/imgcompat/include -Inetsurf-all-3.11/libnsbmp/include -Inetsurf-all-3.11/libnsgif/include
 
 BUILD = build
 
@@ -330,6 +337,10 @@ $(BUILD)/gui/%.o: gui/%.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(BUILD)/netsurf/%.o: netsurf-all-3.11/%.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(IMGLIB_CFLAGS) $(CFLAGS) -c $< -o $@
+
 # The baked font headers must exist (and be regenerated when mkbake changes)
 # before the font registry compiles.
 $(BUILD)/gui/fonts/font_ptrs.o: $(FONT_HEADERS)
@@ -432,8 +443,9 @@ FILE_EXPLORER_OBJS = $(FILE_EXPLORER_SRCS:user/%.c=$(BUILD)/%.o)
 SETTINGS_OBJS = $(SETTINGS_SRCS:user/%.c=$(BUILD)/%.o)
 BROWSER_OBJS = $(BROWSER_SRCS:user/%.c=$(BUILD)/%.o)
 GUI_OBJS = $(GUI_SRCS:gui/%.c=$(BUILD)/gui/%.o)
+IMGLIB_OBJS = $(IMGLIB_SRCS:netsurf-all-3.11/%.c=$(BUILD)/netsurf/%.o)
 
-ALL_OBJS = $(KERNEL_OBJS) $(DRIVER_OBJS) $(FS_OBJS) $(NET_OBJS) $(LIB_OBJS) $(GUI_OBJS) $(GUI_RUST_LIB) $(TERMINAL_OBJS) $(FILE_EXPLORER_OBJS) $(SETTINGS_OBJS) $(BROWSER_OBJS) $(BUILD)/smp_trampoline_stub.o $(BUILD)/context_switch.o $(BUILD)/isr_stubs.o
+ALL_OBJS = $(KERNEL_OBJS) $(DRIVER_OBJS) $(FS_OBJS) $(NET_OBJS) $(LIB_OBJS) $(GUI_OBJS) $(IMGLIB_OBJS) $(GUI_RUST_LIB) $(TERMINAL_OBJS) $(FILE_EXPLORER_OBJS) $(SETTINGS_OBJS) $(BROWSER_OBJS) $(BUILD)/smp_trampoline_stub.o $(BUILD)/context_switch.o $(BUILD)/isr_stubs.o
 
 $(BUILD)/kernel.elf: $(BUILD)/kernel_entry.o $(ALL_OBJS) \
     $(BUILD)/user_hello_embed.o $(BUILD)/user_forkdemo_embed.o $(BUILD)/user_stacktrip_embed.o \
