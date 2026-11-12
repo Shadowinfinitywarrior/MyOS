@@ -1656,6 +1656,14 @@ typedef struct {
     int    sel_anchor;     /* selection start (caret may be either end)          */
     wg_textfield_t path_field;
     wm_window_t   *win;
+    /* Syntax highlighting (View > Syntax Highlighting). The per-character
+     * classes are re-scanned only when the text (or the mode) changes. */
+    bool     syntax_on;
+    bool     hl_valid;
+    bool     hl_on;        /* highlighting was applied for the last scan     */
+    uint32_t hl_hash;      /* FNV-1a of the buffer that produced hl_kind[]   */
+    int      hl_len;
+    uint8_t  hl_kind[ED_TEXT_MAX];
     /* Undo / redo rings: lazily allocated text snapshots. */
     char  *undo_text[ED_UNDO_MAX];
     int    undo_len[ED_UNDO_MAX];
@@ -1672,6 +1680,8 @@ static wm_window_t *editor_win;
 static wg_menubar_t editor_bar;
 static wg_menu_t    editor_file_menu;
 static wg_menu_t    editor_edit_menu;
+static wg_menu_t    editor_view_menu;
+static char         editor_view_lang[24];
 
 /* Window chrome layout, client-relative (origin 0,0 = client top-left). */
 typedef struct {
@@ -1716,6 +1726,223 @@ static int editor_button_at(const editor_layout_t *L, int x, int y) {
     if (rect_contains_point(&L->r_undo, x, y)) return 6;
     if (rect_contains_point(&L->r_redo, x, y)) return 7;
     return 0;
+}
+
+/* ---- syntax highlighting -------------------------------------------------- */
+
+/* Per-character class, painted with a theme token. Plain keeps TH_TEXT_PRIMARY. */
+#define ED_HL_PLAIN    0
+#define ED_HL_KEYWORD  1
+#define ED_HL_TYPE     2
+#define ED_HL_STRING   3
+#define ED_HL_COMMENT  4
+#define ED_HL_NUMBER   5
+#define ED_HL_PREPROC  6
+
+static const char *const ed_keywords[] = {
+    "int", "char", "void", "if", "else", "for", "while", "return", "struct",
+    "typedef", "static", "const", "unsigned", "sizeof", "break", "continue",
+    "switch", "case", "default", "do", "enum", "union", "goto",
+};
+
+static const char *const ed_types[] = {
+    "uint8_t", "uint16_t", "uint32_t", "uint64_t", "size_t", "bool",
+    "true", "false", "NULL",
+};
+
+static bool ed_ident_start(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
+}
+
+static bool ed_ident_char(char ch) {
+    return ed_ident_start(ch) || (ch >= '0' && ch <= '9');
+}
+
+static bool ed_hex_digit(char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+           (ch >= 'A' && ch <= 'F') || ch == 'x' || ch == 'X';
+}
+
+static bool ed_word_in(const char *const *list, int n, const char *w, int len) {
+    for (int i = 0; i < n; i++) {
+        if ((int)strlen(list[i]) == len && strncmp(list[i], w, (size_t)len) == 0)
+            return true;
+    }
+    return false;
+}
+
+static void ed_mark(uint8_t *hl, int from, int to, uint8_t kind) {
+    for (int k = from; k < to; k++) hl[k] = kind;
+}
+
+/* Cheap content fingerprint so an unchanged buffer is not re-scanned. */
+static uint32_t ed_hash(const char *t, int n) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < n; i++) {
+        h ^= (uint8_t)t[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* Highlighting applies to C sources only: .c / .h, with the toggle on. */
+static bool editor_source_is_c(const editor_state_t *st) {
+    const char *dot = strrchr(st->path, '.');
+    if (!dot) return false;
+    return strcmp(dot, ".c") == 0 || strcmp(dot, ".h") == 0 ||
+           strcmp(dot, ".C") == 0 || strcmp(dot, ".H") == 0;
+}
+
+static bool editor_highlight_on(const editor_state_t *st) {
+    return st->syntax_on && editor_source_is_c(st);
+}
+
+/* One pass over the buffer: comments, strings, numbers, preprocessor lines,
+ * and word classification. Everything else stays ED_HL_PLAIN. */
+static void editor_hl_scan(editor_state_t *st) {
+    const char *t = st->text;
+    int n = st->len;
+    uint8_t *hl = st->hl_kind;
+    if (n > (int)sizeof(st->hl_kind)) n = (int)sizeof(st->hl_kind);
+    for (int i = 0; i < n; i++) hl[i] = ED_HL_PLAIN;
+
+    int i = 0;
+    while (i < n) {
+        if (t[i] == ' ' || t[i] == '\t' || t[i] == '\r' || t[i] == '\n') {
+            i++;
+            continue;
+        }
+
+        /* Preprocessor directive: '#' preceded only by whitespace on its line,
+         * joined across backslash-continued physical lines. */
+        if (t[i] == '#') {
+            int ls = i;
+            while (ls > 0 && t[ls - 1] != '\n') ls--;
+            bool lead_only = true;
+            for (int k = ls; k < i; k++) {
+                if (t[k] != ' ' && t[k] != '\t') { lead_only = false; break; }
+            }
+            if (lead_only) {
+                int j = i, e = i;
+                for (;;) {
+                    while (e < n && t[e] != '\n') e++;
+                    ed_mark(hl, j, e, ED_HL_PREPROC);
+                    if (e < n && e > j && t[e - 1] == '\\') {
+                        hl[e] = ED_HL_PREPROC;
+                        e = j = e + 1;
+                        continue;
+                    }
+                    break;
+                }
+                i = e;
+                continue;
+            }
+        }
+
+        if (t[i] == '/' && i + 1 < n && t[i + 1] == '/') {
+            int e = i;
+            while (e < n && t[e] != '\n') e++;
+            ed_mark(hl, i, e, ED_HL_COMMENT);
+            i = e;
+            continue;
+        }
+        if (t[i] == '/' && i + 1 < n && t[i + 1] == '*') {
+            int e = i + 2;
+            while (e + 1 < n && !(t[e] == '*' && t[e + 1] == '/')) e++;
+            e = (e + 1 < n) ? e + 2 : n;
+            ed_mark(hl, i, e, ED_HL_COMMENT);
+            i = e;
+            continue;
+        }
+
+        if (t[i] == '"' || t[i] == '\'') {
+            char q = t[i];
+            int e = i + 1;
+            while (e < n && t[e] != q && t[e] != '\n') {
+                if (t[e] == '\\' && e + 1 < n && t[e + 1] != '\n') e++;
+                e++;
+            }
+            if (e < n && t[e] == q) e++;
+            ed_mark(hl, i, e, ED_HL_STRING);
+            i = e;
+            continue;
+        }
+
+        if (t[i] >= '0' && t[i] <= '9') {
+            int e = i;
+            while (e < n && t[e] >= '0' && t[e] <= '9') e++;
+            if (e < n && (t[e] == 'x' || t[e] == 'X')) {
+                e++;
+                while (e < n && ed_hex_digit(t[e])) e++;
+            } else {
+                if (e < n && t[e] == '.') {
+                    e++;
+                    while (e < n && t[e] >= '0' && t[e] <= '9') e++;
+                }
+                if (e < n && (t[e] == 'e' || t[e] == 'E')) {
+                    e++;
+                    if (e < n && (t[e] == '+' || t[e] == '-')) e++;
+                    while (e < n && t[e] >= '0' && t[e] <= '9') e++;
+                }
+            }
+            while (e < n && (t[e] == 'u' || t[e] == 'U' || t[e] == 'l' ||
+                             t[e] == 'L' || t[e] == 'f' || t[e] == 'F')) e++;
+            ed_mark(hl, i, e, ED_HL_NUMBER);
+            i = e;
+            continue;
+        }
+
+        if (ed_ident_start(t[i])) {
+            int e = i;
+            while (e < n && ed_ident_char(t[e])) e++;
+            int wlen = e - i;
+            if (ed_word_in(ed_keywords, (int)(sizeof(ed_keywords) / sizeof(ed_keywords[0])),
+                           t + i, wlen))
+                ed_mark(hl, i, e, ED_HL_KEYWORD);
+            else if (ed_word_in(ed_types, (int)(sizeof(ed_types) / sizeof(ed_types[0])),
+                                t + i, wlen))
+                ed_mark(hl, i, e, ED_HL_TYPE);
+            i = e;
+            continue;
+        }
+
+        i++;
+    }
+}
+
+/* Re-scan on edit only: the fingerprint plus the mode decide staleness. */
+static void editor_hl_refresh(editor_state_t *st) {
+    int n = st->len;
+    if (n > (int)sizeof(st->hl_kind)) n = (int)sizeof(st->hl_kind);
+    bool want = editor_highlight_on(st);
+    if (st->hl_valid && st->hl_on == want) {
+        uint32_t h = ed_hash(st->text, n);
+        if (h == st->hl_hash) return;
+        st->hl_hash = h;
+    }
+    if (want) {
+        editor_hl_scan(st);
+        int cap = (int)sizeof(st->hl_kind);
+        st->hl_len = st->len;
+        if (st->hl_len > cap) st->hl_len = cap;
+    } else {
+        st->hl_len = 0;
+    }
+    st->hl_on = want;
+    st->hl_valid = true;
+}
+
+static color_t editor_char_color(const editor_state_t *st, int i) {
+    if (!st->hl_on || i < 0 || i >= st->hl_len) return TH_TEXT_PRIMARY;
+    switch (st->hl_kind[i]) {
+        case ED_HL_KEYWORD: return TH_ACCENT_PRIMARY;
+        case ED_HL_TYPE:    return TH_TERM_WARN;
+        case ED_HL_STRING:  return TH_TERM_OK;
+        case ED_HL_COMMENT: return TH_TEXT_MUTED;
+        case ED_HL_NUMBER:  return TH_TERM_ERR;
+        case ED_HL_PREPROC: return TH_TEXT_DIM;
+        default:            return TH_TEXT_PRIMARY;
+    }
 }
 
 /* ---- undo / redo ring buffers -------------------------------------------- */
@@ -2121,6 +2348,8 @@ static void editor_path_changed(wg_widget_t *w, void *user) {
     (void)w;
     editor_state_t *st = (editor_state_t *)user;
     ui_strcpy(st->path, sizeof(st->path), wg_textfield_text(&st->path_field));
+    ui_strcpy(editor_view_lang, sizeof(editor_view_lang),
+              editor_source_is_c(st) ? "Language: C source" : "Language: Plain text");
 }
 
 /* ---- lifecycle ----------------------------------------------------------- */
@@ -2238,6 +2467,24 @@ static void editor_menu_select_all(wg_widget_t *w, void *user) {
     editor_after_action(st);
 }
 
+static void editor_menu_syntax_toggle(wg_widget_t *w, void *user) {
+    (void)w;
+    editor_state_t *st = (editor_state_t *)user;
+    st->syntax_on = !st->syntax_on;
+    st->hl_valid = false;
+    for (int i = 0; i < editor_view_menu.item_count; i++)
+        if (strcmp(editor_view_menu.items[i].label, "Syntax Highlighting") == 0)
+            editor_view_menu.items[i].checkmark = st->syntax_on;
+    if (editor_highlight_on(st))
+        ui_strcpy(st->status, sizeof(st->status), "Syntax highlighting on");
+    else if (st->syntax_on)
+        ui_strcpy(st->status, sizeof(st->status), "Syntax highlighting on (C sources only)");
+    else
+        ui_strcpy(st->status, sizeof(st->status), "Syntax highlighting off");
+    sound_play_click();
+    editor_after_action(st);
+}
+
 static void editor_build_menus(editor_state_t *st) {
     wg_menubar_init(&editor_bar, rect_make(0, 0, 1, WM_MENUBAR_H));
 
@@ -2264,6 +2511,16 @@ static void editor_build_menus(editor_state_t *st) {
     m->items[m->item_count++] = (wg_menu_item_t){ "", NULL, true, false, true, NULL, NULL, NULL };
     m->items[m->item_count++] = (wg_menu_item_t){ "Select All", "Ctrl+A", false, false, true, NULL, editor_menu_select_all, st };
     wg_menubar_add(&editor_bar, "Edit", m);
+
+    m = &editor_view_menu;
+    m->title = "View";
+    m->item_count = 0;
+    m->items[m->item_count++] = (wg_menu_item_t){ "Syntax Highlighting", NULL, false, st->syntax_on, true, NULL, editor_menu_syntax_toggle, st };
+    m->items[m->item_count++] = (wg_menu_item_t){ "", NULL, true, false, true, NULL, NULL, NULL };
+    ui_strcpy(editor_view_lang, sizeof(editor_view_lang),
+              editor_source_is_c(st) ? "Language: C source" : "Language: Plain text");
+    m->items[m->item_count++] = (wg_menu_item_t){ editor_view_lang, NULL, false, false, false, NULL, NULL, NULL };
+    wg_menubar_add(&editor_bar, "View", m);
 }
 
 /* ---- painting ------------------------------------------------------------ */
@@ -2334,6 +2591,9 @@ static void editor_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     editor_sel_range(st, &sel_lo, &sel_hi);
     bool sel_on = st->sel_active && sel_hi > sel_lo;
 
+    /* Syntax highlighting: rescanned only when the buffer changed. */
+    editor_hl_refresh(st);
+
     char lno_buf[8];
     if (cur_y < body.y + body.h) {
         ui_utoa((uint64_t)line_no, lno_buf, sizeof(lno_buf));
@@ -2363,7 +2623,7 @@ static void editor_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
                 if (sel_on && i >= sel_lo && i < sel_hi)
                     surface_fill_rect(s, &(rect_t){ cur_x, cur_y, 8, ED_LINE_H }, TH_SELECTION);
                 char s_one[2] = { ch, 0 };
-                text_draw(s, font_mono(), cur_x, cur_y, s_one, TH_TEXT_PRIMARY);
+                text_draw(s, font_mono(), cur_x, cur_y, s_one, editor_char_color(st, i));
             }
             cur_x += 8; /* monospace character width */
         }
@@ -2658,6 +2918,7 @@ void app_open_editor(void) {
     memset(st, 0, sizeof(editor_state_t));
     ui_strcpy(st->path, sizeof(st->path), "/notes.txt");
     ui_strcpy(st->status, sizeof(st->status), "Ready");
+    st->syntax_on = true;
 
     wg_textfield_init(&st->path_field, rect_make(0, 0, 1, 1),
                       "/path/to/file.txt", editor_path_changed, st);
