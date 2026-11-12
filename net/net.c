@@ -11,12 +11,6 @@
 
 net_driver_t *net_current_driver = NULL;
 
-/* A NIC driver calls this once its device is live. */
-void net_register_driver(net_driver_t *drv) {
-    net_current_driver = drv;
-    kprintf("[NET] driver registered\n");
-}
-
 int net_init(void) {
     kprintf("[NET] Stack initialized\n");
     eth_init();

@@ -221,33 +221,6 @@ void init_phase8(void) {
         }
     }
     virtio_net_init();
-
-    /* Bring up the network now that the NIC is live: a DHCP lease (QEMU user
-     * networking hands out 10.0.2.15) plus its DNS forwarder at 10.0.2.3. */
-    {
-        extern void dhcp_init(void);
-        extern int  dhcp_discover(void);
-        extern uint32_t dhcp_get_ip(void);
-        extern void dns_set_server(uint32_t ip);
-        extern void ip_set_my_ip(uint32_t ip);
-        extern void arp_set_my_ip(uint32_t ip);
-        ip_set_my_ip(0);            /* DHCP discovers from 0.0.0.0 */
-        arp_set_my_ip(0);
-        dhcp_init();
-        if (dhcp_discover() == 0) {
-            uint32_t ip = dhcp_get_ip();
-            ip_set_my_ip(ip);
-            arp_set_my_ip(ip);
-            kprintf("[NET] DHCP lease %u.%u.%u.%u\n",
-                    (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
-                    (ip >> 8) & 0xFF, ip & 0xFF);
-            dns_set_server(0x0A000203u);   /* QEMU user-net DNS: 10.0.2.3 */
-            kprintf("[NET] DNS server 10.0.2.3\n");
-        } else {
-            kprintf("[NET] DHCP failed (no lease)\n");
-        }
-    }
-
     socket_init();
 
     keyboard_init();

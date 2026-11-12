@@ -6,8 +6,7 @@
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
 static uint8_t my_mac[6] = {0xDE,0xAD,0xBE,0xEF,0x00,0x01};
-static uint32_t my_ip = 0;
-void arp_set_my_ip(uint32_t ip) { my_ip = ip; }
+static uint32_t my_ip = 0xC0A80001;
 #define ARP_TABLE_SIZE 32
 #define ARP_TIMEOUT_MS 30000
 typedef struct {

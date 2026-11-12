@@ -24,6 +24,5 @@ int net_recv(uint8_t *buf, uint16_t max_len);
 void net_poll(void);
 
 extern net_driver_t *net_current_driver;
-void net_register_driver(net_driver_t *drv);
 
 #endif
