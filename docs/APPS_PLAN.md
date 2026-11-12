@@ -118,13 +118,15 @@ drives the desktop shortcuts column and the Start menu app list.
 
 ### About (`gui/apps.c:602-660`) — WORKS but FALSE CLAIMS
 Exact locations and replacement text:
-- `gui/apps.c:638` "x86-64 Long Mode (SMP)" → SMP is not enabled in the
-  default boot config (`-smp 1`); replace with "x86-64 Long Mode".
+- `gui/apps.c:638` "x86-64 Long Mode (SMP)" → boot log says
+  "[SMP] Uniprocessor mode active" (1 CPU in the default config). Replace
+  with "x86-64 Long Mode (UP)".
 - `gui/apps.c:640` "Display: 1024x768 32bpp Anti-Aliased" → actual mode is
   configurable BGA, default 1280x720 (`-DMYOS_FB_WIDTH=1280`). Replace with
   the live `fb_get_info()` values: "1280x720 32bpp (BGA, configurable)".
-- `gui/apps.c:641` "Mouse: 200Hz Ultra-Smooth Polling" → no evidence of a
-  200Hz mouse timer; replace with "PS/2 + USB HID mouse".
+- `gui/apps.c:641` "Mouse: 200Hz Ultra-Smooth Polling" → TRUE for the PS/2
+  path (sample rate 200 is written at init, `drivers/mouse.c:402`). Reword to
+  "PS/2 200Hz Sample Rate" to be precise about what it measures.
 - `gui/apps.c:647` "Privacy First: Built-In Tor Onion Browser" → the browser
   is NetSurf (Phase 6 target); Tor is not implemented. Replace with
   "NetSurf Browser (no Tor; open web only)".

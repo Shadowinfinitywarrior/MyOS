@@ -51,6 +51,7 @@ typedef struct game {
     void  (*paint)(struct game *g, surface_t *s, const rect_t *c);
     bool  (*event)(struct game *g, const gui_event_t *e);
     void  (*tick)(struct game *g);          /* one fixed step            */
+    void  (*reset)(struct game *g);         /* Game > New: rebuild board  */
     void  (*on_close)(struct game *g);      /* optional                  */
     void  *state;                           /* game-private, kzalloc'd   */
 } game_t;

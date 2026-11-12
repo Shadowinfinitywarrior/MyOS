@@ -114,10 +114,10 @@ static void gm_new(wg_widget_t *w, void *user) {
     (void)w; (void)user;
     game_t *g = g_self;
     if (!g) return;
+    if (g->reset) g->reset(g);
     g->score = 0;
     g->paused = false;
     g->over = false;
-    if (g->tick) { /* reset happens in the game's own event for Space */ }
     wm_invalidate(g->win);
 }
 

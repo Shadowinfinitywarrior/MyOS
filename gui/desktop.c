@@ -2467,6 +2467,9 @@ void desktop_tick(void) {
                 continue;
             }
             if (menu_open) {
+                /* The widgets build lazily on first paint; keys can arrive
+                 * before that first frame, so make sure they exist. */
+                if (!menu_widgets_ready) menu_build_widgets();
                 if (ev.keycode == KEY_DOWN) {
                     if (menu_visible_count > 0)
                         menu_hot = (menu_hot + 1) % menu_visible_count;
