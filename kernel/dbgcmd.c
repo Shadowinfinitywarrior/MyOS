@@ -7,6 +7,8 @@
  *   dbgon  - print a dbtime line every 2s from the frame loop
  *   dbgoff - stop periodic frame logging
  *   dbgunlock - dismiss the lock screen (auth bypass for automated tests)
+ *   browse - load a page (/path, file:/path or http://host/path) through the
+ *            NetSurf render core and report title/height/link count
  */
 #include "timer.h"
 #include "../include/dbgcmd.h"
@@ -16,7 +18,14 @@
 #include "../gui/wm.h"
 #include "../gui/desktop.h"
 #include "../gui/login.h"
+#include "../gui/nscore.h"
+#include "../kernel/heap.h"
 #include "../lib/printf.h"
+
+/* gui/nsfetch.c - fetch layer for the render core (Phase 6, M2). */
+bool        nsfetch_load(const char *target, char *out, int out_size, int *out_len);
+const char *nsfetch_last_error(void);
+int         nsfetch_bytes_fetched(void);
 
 #define DBG_LINE_MAX 64
 #define DBG_SAMPLES  32
@@ -33,7 +42,8 @@ static uint32_t last_periodic_ms;
 
 static void cmd_help(void) {
     kprintf("[DBG] commands: dbfb framebuffer | dbwin windows | dbtime frame time |"
-            " dbgon/dbgoff periodic frame log | fbmode WxH switch display mode | dbgunlock\n");
+            " dbgon/dbgoff periodic frame log | fbmode WxH switch display mode |"
+            " dbgunlock | browse /path-or-url\n");
 }
 
 /* Minimal "600x480" parser (no libc stdio in the freestanding kernel). */
@@ -112,6 +122,64 @@ static void cmd_dbtime(void) {
             frame_count, last, mn, sum / (uint32_t)sample_count, mx, sample_count);
 }
 
+/* Count <a ... href=...> tags in a fetched document. The render core owns the
+ * link list; this only gives the serial log a link count without growing the
+ * ns_page_t API. Every scan is bounded by len. */
+static int browse_count_links(const char *buf, int len) {
+    int links = 0;
+    for (int i = 0; i + 1 < len; i++) {
+        if (buf[i] != '<') continue;
+        char c = buf[i + 1];
+        if (c != 'a' && c != 'A') continue;
+        bool href = false;
+        for (int j = i + 2; j + 4 < len && buf[j] != '>' && j - i < 256; j++) {
+            if (strncasecmp(buf + j, "href", 4) == 0) {
+                href = true;
+                break;
+            }
+        }
+        if (href) links++;
+    }
+    return links;
+}
+
+static void cmd_browse(const char *arg) {
+    if (!arg || !arg[0]) {
+        kprintf("[BROWSE] usage: browse /path | file:/path | http://host/path\n");
+        return;
+    }
+    while (*arg == ' ') arg++;
+    if (!*arg) {
+        kprintf("[BROWSE] usage: browse /path | file:/path | http://host/path\n");
+        return;
+    }
+    int cap = 256 * 1024;   /* matches nsfetch's VFS cap */
+    char *buf = (char *)kmalloc((size_t)cap);
+    if (!buf) {
+        kprintf("[BROWSE] cannot allocate a %d-byte document buffer\n", cap);
+        return;
+    }
+    int len = 0;
+    if (!nsfetch_load(arg, buf, cap, &len)) {
+        kprintf("[BROWSE] fetch failed: %s\n", nsfetch_last_error());
+        kfree(buf);
+        return;
+    }
+    kprintf("[BROWSE] %s loaded %d bytes\n", arg, len);
+    ns_page_t *page = ns_page_parse(buf, (size_t)len, 1024);
+    if (!page) {
+        kprintf("[BROWSE] parse failed (out of memory)\n");
+        kfree(buf);
+        return;
+    }
+    const char *title = ns_page_title(page);
+    kprintf("[BROWSE] title='%s' height=%d links=%d\n",
+            title ? title : "", ns_page_height(page),
+            browse_count_links(buf, len));
+    ns_page_free(page);
+    kfree(buf);
+}
+
 static void dbg_exec(const char *cmd) {
     if (strcmp(cmd, "dbfb") == 0)        cmd_dbfb();
     else if (strcmp(cmd, "dbwin") == 0)  cmd_dbwin();
@@ -123,6 +191,8 @@ static void dbg_exec(const char *cmd) {
         login_unlock();
         kprintf("[DBG] lock screen dismissed\n");
     }
+    else if (strncmp(cmd, "browse ", 7) == 0) cmd_browse(cmd + 7);
+    else if (strcmp(cmd, "browse") == 0)      cmd_browse(NULL);
     else if (strcmp(cmd, "help") == 0)   cmd_help();
     else if (cmd[0])                     kprintf("[DBG] unknown '%s' (try help)\n", cmd);
 }
