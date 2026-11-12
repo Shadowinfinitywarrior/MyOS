@@ -1,5 +1,26 @@
 # MyOS — STATUS (running log)
 
+## Phase 6 — M4 NETWORK: partial (2026-11-13)
+- Four real defects fixed and serial-verified (all boots stable, no panics):
+  1. `net_current_driver` was never assigned — every net_send() returned -1.
+     net_register_driver() added; virtio_net_init() registers itself.
+  2. The virtio-net driver never handled the device's 12-byte header:
+     frames went out as raw IP/ARP payloads and QEMU's slirp dropped them
+     (proven with QEMU's -object filter-dump: pcap shows stripped frames).
+     TX now prepends and RX now skips the header.
+  3. DHCP ran with the NIC down (init order) and its wait was clock-bounded
+     in a context where the PIT never ticks (interrupts off at boot) — it
+     hung forever. Moved after virtio_net_init(), iteration-bounded wait.
+  4. The IP layer's source address was a hardcoded 192.168.0.1 in two files;
+     added ip_set_my_ip/arp_set_my_ip so the DHCP lease is published.
+- kernel/dbgcmd.c: 'netstat' and 'fetch <http://host/path>' commands.
+- REMAINING BLOCKER for the M4 gate: the whole send path writes host-endian
+  multi-byte fields (the filter-dump pcap proves it: our ARP goes out with
+  ethertype 0x0608 instead of 0x0806). Applying htons/htonl fixes the wire
+  format (pcap shows QEMU accepting the ARP) but reproducibly page-faults
+  the idle context during the boot spin — a scheduler/IRQ interaction that
+  needs its own pass. Left unapplied; M4 remains UNVERIFIED end-to-end.
+
 ## Phase 6 — NETSURF BROWSER: M1/M2 DONE, M3 CORE DONE (2026-11-13)
 - M1 (kernel-side architecture chosen, user-space libc blocked): docs/BROWSER.md.
 - M2 (dependency chain links): libnsutils, libwapcaplet, libparserutils,
