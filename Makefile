@@ -32,7 +32,7 @@ KERNEL_SRCS = kernel/kernel.c kernel/idt.c kernel/isr.c kernel/irq.c kernel/pic.
 DRIVER_SRCS = drivers/driver.c drivers/ide.c drivers/e1000.c drivers/hda.c drivers/serial.c drivers/keyboard.c drivers/ata.c drivers/pci.c drivers/rtc.c drivers/screen.c drivers/mouse.c drivers/speaker.c drivers/vga_gfx.c drivers/framebuffer.c drivers/ne2k.c drivers/ahci.c drivers/ac97.c drivers/fbcon.c drivers/virtio.c drivers/virtio_blk.c drivers/virtio_net.c drivers/nvme.c drivers/xhci.c drivers/usb.c drivers/usb_hid.c drivers/fbterm.c drivers/virtio_gpu.c drivers/pci_ecam.c drivers/pci_msi.c
 FS_SRCS = fs/vfs.c fs/ramfs.c fs/devfs.c fs/fat16.c fs/ext2.c fs/ext4.c fs/procfs.c fs/ext4_journal.c fs/novafs.c
 NET_SRCS = net/net.c net/eth.c net/arp.c net/ip.c net/icmp.c net/udp.c net/tcp.c net/socket.c net/dhcp.c net/dns.c
-GUI_SRCS = gui/widgets/widget.c gui/widgets/menu.c gui/widgets/popup.c gui/clipboard.c gui/rect.c gui/blit.c gui/surface.c gui/text.c gui/theme.c gui/input.c gui/cursor.c gui/wm.c gui/desktop.c gui/term.c gui/apps.c gui/desktop_boot.c gui/login.c gui/logo.c gui/browser.c gui/java_binding.c gui/fonts/font_ptrs.c
+GUI_SRCS = gui/widgets/widget.c gui/widgets/menu.c gui/widgets/popup.c gui/clipboard.c gui/rect.c gui/blit.c gui/surface.c gui/text.c gui/theme.c gui/input.c gui/cursor.c gui/wm.c gui/desktop.c gui/term.c gui/apps.c gui/desktop_boot.c gui/login.c gui/logo.c gui/browser.c gui/java_binding.c gui/fonts/font_ptrs.c gui/nscore.c gui/nsfetch.c
 GAME_SRCS = gui/game_base.c gui/games.c gui/game_snake.c gui/game_tetris.c gui/game_2048.c gui/game_pong.c gui/game_breakout.c gui/game_mines.c gui/game_tictactoe.c gui/game_memory.c gui/game_sudoku.c gui/game_solitaire.c gui/game_flappy.c
 # Image decoders for the Image Viewer: netsurf's BMP (libnsbmp) and GIF
 # (libnsgif) libraries, plus the freestanding shims they need (an allocator
@@ -378,6 +378,11 @@ $(BUILD)/%.o: lib/%.c | $(BUILD)
 $(BUILD)/gui/%.o: gui/%.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# The render core links the netsurf libs: it compiles with their include set.
+$(BUILD)/gui/nscore.o: gui/nscore.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(NS_CDEFS) $(NSCSS_CFLAGS) -Inetsurf-all-3.11/libdom/include -Inetsurf-all-3.11/libdom/bindings/hubbub -Inetsurf-all-3.11/libhubbub/include $(CFLAGS) -c $< -o $@
 
 NSUTILS_O = $(NSUTILS:netsurf-all-3.11/%.c=$(BUILD)/netsurf/%.o)
 NSWAPC_O  = $(NSWAPC:netsurf-all-3.11/%.c=$(BUILD)/netsurf/%.o)
