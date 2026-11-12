@@ -1,5 +1,34 @@
 # MyOS — STATUS (running log)
 
+## Phase 4 wave 2 — APPS: DONE (2026-11-12)
+- Five worktree agents (w/p5a..w/p5e) + orchestrator merges; all compile
+  -Werror clean; verified by QEMU boot at 1280x720
+  (docs/screens/phase4/wave2_desktop.png):
+  - About: all five false claims replaced with live/true values
+  - Terminal: adaptive banner — wide (cols>=100) side-by-side logo/info,
+    narrow stacked; new OS_CMD_TTY_SIZE syscall (49) reports the caller's
+    console cols/rows; banner claims corrected (UP not SMP etc.)
+  - Files CRUD: New/Rename/Delete toolbar + wg_menu_t context menu (no VFS
+    rename hook exists — rename = create+copy+unlink; degrades with a status
+    message when unlink is missing)
+  - Editor: real path open/save, 64-snapshot undo/redo, clipboard
+    (Ctrl+C/X/V/A), File/Edit menu bar, shift+arrows selection, C syntax
+    highlighting + View menu toggle
+  - System Monitor: 1Hz auto-refresh, row select + Kill (kernel PIDs
+    refused), memory bar; Calculator: keyboard input, pending-op machine,
+    int64 scientific row
+  - New apps: Screenshot (PPM to /screens/<n>.ppm + notification), Notes
+    (/home/notes), Disk usage, Package Manager (kernel/pkg.c), Image Viewer
+    (BMP/GIF via netsurf libnsbmp/libnsgif + freestanding imgcompat shims)
+  - Settings: 6 tabs incl. Network (link/DHCP), Users (auth list/add),
+    Audio volume; Appearance wired to the real theme toggle
+  - apps[] now registers 16 apps; Start menu height fixed for 16 rows;
+    files_paint NULL-readdir crash fixed
+- Remaining Phase 4 gaps: Terminal tabs, Image Viewer PNG/JPG formats
+  (no decoder in tree), Media Player WAV playback, editor state restore,
+  per-app 20x open/close leak test (needs QEMU mouse input). See
+  docs/APPS_PLAN.md.
+
 ## Phase 4 — plan ready (2026-11-11)
 - docs/APPS_PLAN.md: per-app state/gaps with file:line, toolkit reuse
   (widget.h/menu/popup), apps[] registration, dependency-ordered work queue,
