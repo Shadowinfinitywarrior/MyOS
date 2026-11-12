@@ -1,5 +1,18 @@
 # MyOS — STATUS (running log)
 
+## Phase 6 — M4 NETWORK: ATTEMPTED THEN REVERTED (2026-11-13)
+Four real defects were found and fixed (net_current_driver never set so every
+net_send returned -1; the virtio-net driver ignoring the device's 12-byte
+header; DHCP running before the NIC was up with a clock-bounded wait that
+hung forever with interrupts off; a hardcoded 192.168.0.1 IP layer source).
+But the resulting image PAINTED A BLACK SCREEN and the serial debug console
+went dead after boot — a regression from those changes (pre-M4 6e35efa
+renders fine, the patched build does not). Since the working GUI outranks a
+partial network bring-up, the change was reverted (147f46d) and the tree
+re-verified rendering + `dbgunlock` (docs/screens/phase6/final_state.png).
+The net-stack work is documented below for a follow-up pass that should
+isolate which of the four edits breaks the desktop frame loop.
+
 ## Phase 6 — M4 NETWORK: partial (2026-11-13)
 - Four real defects fixed and serial-verified (all boots stable, no panics):
   1. `net_current_driver` was never assigned — every net_send() returned -1.
