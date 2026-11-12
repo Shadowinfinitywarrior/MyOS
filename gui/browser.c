@@ -1,576 +1,888 @@
 #include "browser.h"
-#include "theme.h"
+#include "desktop.h"
+#include "nscore.h"
 #include "text.h"
+#include "theme.h"
 #include "util.h"
-#include "../lib/string.h"
-#include "../lib/printf.h"
+#include "widgets/widget.h"
+#include "../drivers/keyboard.h"
 #include "../kernel/heap.h"
-#include "../kernel/timer.h"
-#include "../kernel/power_net.h"
+#include "../lib/string.h"
 
-#define MAX_URL_LEN 160
-#define MAX_SEARCH_LEN 64
+/* =========================================================================
+ * MyOS Browser — a window on top of the NetSurf render core (gui/nscore.h).
+ *
+ * One window owns a tab strip; each tab owns its own ns_page_t, scroll offset,
+ * url, title and back/forward history. The chrome (menu bar, tab strip,
+ * toolbar, viewport, status line) is drawn from theme tokens and AA shapes,
+ * the same way gui/apps.c and gui/term.c draw theirs.
+ *
+ * Fetching is delegated: http(s) URLs go through the fetch layer
+ * (nsfetch_load), local paths through ns_page_parse_file, and the render core
+ * does the layout and the painting. This file never touches the network.
+ * ====================================================================== */
 
-typedef enum {
-    PAGE_DUCKDUCKGO = 0,
-    PAGE_TOR_CHECK,
-    PAGE_HIDDEN_WIKI,
-    PAGE_MYOS_DOCS,
-    PAGE_SEARCH_RESULTS
-} browser_page_t;
+#define BR_MAX_TABS    4
+#define BR_URL_LEN     192
+#define BR_TITLE_LEN   64
+#define BR_STATUS_LEN  160
+#define BR_HISTORY     12
+#define BR_TABS_H      28
+#define BR_TOOLBAR_H   36
+#define BR_STATUS_H    22
+#define BR_FIND_H      26
+#define BR_SCROLL_W    10
+#define BR_THUMB_MIN   18
+#define BR_WHEEL_STEP  40
+#define BR_BTN         26
+#define BR_FETCH_CAP   65536
+#define BR_START_URL   "/nova/www/index.html"
+
+/* Fetch layer (Phase 6 M4): resolve a URL into a caller buffer. Returns 0 and
+ * fills *out_len on success, negative on failure. */
+extern int nsfetch_load(const char *url, char *buf, int cap, int *out_len);
+
+static void browser_paint(wm_window_t *w, surface_t *s, const rect_t *client);
+
+/* ---- per-tab state ------------------------------------------------------ */
 
 typedef struct {
-    char url[MAX_URL_LEN];
-    char search_query[MAX_SEARCH_LEN];
-    browser_page_t current_page;
-    int circuit_id;
-    int scroll_y;
-    int focused_input; /* 0 = none, 1 = url bar, 2 = search input */
-    bool circuit_expanded;
-    uint32_t last_action_time;
-} browser_state_t;
+    ns_page_t *page;
+    char   url[BR_URL_LEN];
+    char   title[BR_TITLE_LEN];
+    char   status[BR_STATUS_LEN];
+    int    scroll_y;
+    int    content_h;
+    bool   error;
+    bool   loading;
+    bool   stop;
+    char   back[BR_HISTORY][BR_URL_LEN];
+    int    back_len;
+    char   fwd[BR_HISTORY][BR_URL_LEN];
+    int    fwd_len;
+} br_tab_t;
 
-/* Relay definitions for simulated multi-hop circuit */
-static const char *guards[] = {
-    "DE: 185.220.101.5 (ChaosTor-DE)",
-    "CH: 194.26.29.112 (PrivaSwiss-ZH)",
-    "IS: 194.36.108.12 (NordicOnion-IS)",
-    "SE: 185.220.100.242 (VikingRelay-SE)"
-};
-static const char *relays[] = {
-    "NL: 198.51.100.24 (Amsterdam-IX)",
-    "NO: 185.165.171.18 (OsloMiddleRelay)",
-    "FR: 176.31.120.45 (ParisPrivacyHop)",
-    "CA: 192.0.2.144 (MontrealFreedom)"
-};
-static const char *exits[] = {
-    "IS: 194.36.108.88 (ReykjavikExit)",
-    "CH: 185.220.102.8 (ZurichGuardExit)",
-    "RO: 178.17.170.99 (BucharestExitHop)",
-    "SE: 185.220.101.3 (StockholmExitNode)"
-};
+typedef struct {
+    br_tab_t *tabs[BR_MAX_TABS];
+    int       tab_count;
+    int       active;
+    int       view_w, view_h;      /* viewport size the pages were laid out for */
+    int       hover;
+    bool      sb_drag;
+    int       sb_grab;             /* pointer offset inside the scroll thumb   */
+    bool      find_on;
+    int       find_count;
+    wg_textfield_t addr;
+    wg_textfield_t find;
+} br_win_t;
 
-static void draw_onion_icon(surface_t *s, int cx, int cy, int size, color_t c) {
-    /* Stylized concentric onion layers */
-    int r = size / 2;
-    rect_t out = { cx - r, cy - r, size, size };
-    surface_rounded_outline(s, &out, r, c, 2);
-    rect_t mid = { cx - r * 65 / 100, cy - r * 65 / 100, size * 65 / 100, size * 65 / 100 };
-    surface_rounded_outline(s, &mid, r * 65 / 100, c, 1);
-    rect_t inn = { cx - r * 30 / 100, cy - r * 30 / 100, size * 30 / 100, size * 30 / 100 };
-    surface_rounded_fill(s, &inn, r * 30 / 100, c);
+/* The window state outlives the window: wm_destroy() runs no on_close hook,
+ * so the tabs are reclaimed on the next open instead of being leaked. */
+static br_win_t *g_br;
+static wm_window_t *g_br_win;
+static wg_menubar_t g_br_bar;
+static wg_menu_t g_br_file_menu;
+static wg_menu_t g_br_go_menu;
+static wg_menu_t g_br_view_menu;
+
+/* ---- small helpers ------------------------------------------------------ */
+
+static br_win_t *br_of(wm_window_t *w) { return (br_win_t *)w->user; }
+
+static br_tab_t *br_tab(br_win_t *st) {
+    if (!st || st->active < 0 || st->active >= st->tab_count) return NULL;
+    return st->tabs[st->active];
 }
+
+static void br_copy(char *dst, int cap, const char *src) {
+    if (!dst || cap <= 0) return;
+    int n = 0;
+    if (src) for (; src[n] && n < cap - 1; n++) dst[n] = src[n];
+    dst[n] = '\0';
+}
+
+/* Copy at most `bytes` of src, which keeps a long label inside a control. */
+static void br_copy_n(char *dst, int cap, const char *src, int bytes) {
+    if (!dst || cap <= 0) return;
+    if (bytes > cap - 1) bytes = cap - 1;
+    int n = 0;
+    if (src) for (; src[n] && n < bytes; n++) dst[n] = src[n];
+    dst[n] = '\0';
+}
+
+static bool br_alive(wm_window_t *w) {
+    if (!w) return false;
+    for (int i = 0; i < wm_window_count(); i++) {
+        wm_window_t *cand = wm_window_at(i);
+        /* Match on the paint hook, not the pointer alone: freed window memory
+         * can be handed to a different window at the same address. */
+        if (cand == w && cand->paint == browser_paint) return true;
+    }
+    return false;
+}
+
+static void br_invalidate(void) {
+    if (g_br_win && br_alive(g_br_win)) wm_invalidate(g_br_win);
+}
+
+static int br_scroll_max(const br_tab_t *t, int vh) {
+    if (t->content_h <= vh) return 0;
+    return t->content_h - vh;
+}
+
+static void br_tab_clamp(br_tab_t *t, int vh) {
+    int m = br_scroll_max(t, vh);
+    if (t->scroll_y < 0) t->scroll_y = 0;
+    if (t->scroll_y > m) t->scroll_y = m;
+}
+
+static void br_set_status(br_tab_t *t, const char *msg) {
+    if (!t) return;
+    br_copy(t->status, BR_STATUS_LEN, msg);
+}
+
+/* ---- history ------------------------------------------------------------ */
+
+static void br_hist_push(char stack[BR_HISTORY][BR_URL_LEN], int *len,
+                         const char *url) {
+    if (!url || !url[0] || *len >= BR_HISTORY) return;
+    br_copy(stack[*len], BR_URL_LEN, url);
+    (*len)++;
+}
+
+static bool br_hist_pop(char stack[BR_HISTORY][BR_URL_LEN], int *len, char *out) {
+    if (!len || !out || *len <= 0) return false;
+    (*len)--;
+    br_copy(out, BR_URL_LEN, stack[*len]);
+    return true;
+}
+
+/* ---- url forms ---------------------------------------------------------- */
+
+static bool br_is_local(const char *url) {
+    if (!url || !url[0]) return false;
+    return url[0] == '/' || strncmp(url, "file://", 7) == 0 ||
+           strncmp(url, "file:", 5) == 0;
+}
+
+static const char *br_vfs_path(const char *url) {
+    if (strncmp(url, "file://", 7) == 0) return url + 7;
+    if (strncmp(url, "file:", 5) == 0) return url + 5;
+    return url;
+}
+
+/* ---- tab lifecycle ------------------------------------------------------ */
+
+static void br_tab_free(br_tab_t *t) {
+    if (!t) return;
+    if (t->page) ns_page_free(t->page);
+    kfree(t);
+}
+
+static void br_state_free(br_win_t *st) {
+    if (!st) return;
+    for (int i = 0; i < BR_MAX_TABS; i++) br_tab_free(st->tabs[i]);
+    kfree(st);
+}
+
+static br_tab_t *br_tab_new(br_win_t *st) {
+    if (!st || st->tab_count >= BR_MAX_TABS) return NULL;
+    br_tab_t *t = kzalloc(sizeof(br_tab_t));
+    if (!t) return NULL;
+    st->tabs[st->tab_count++] = t;
+    st->active = st->tab_count - 1;
+    return t;
+}
+
+static void br_tab_close(br_win_t *st, int idx) {
+    if (!st || idx < 0 || idx >= st->tab_count) return;
+    br_tab_free(st->tabs[idx]);
+    for (int i = idx; i < st->tab_count - 1; i++) st->tabs[i] = st->tabs[i + 1];
+    st->tab_count--;
+    st->tabs[st->tab_count] = NULL;
+    if (st->active >= st->tab_count) st->active = st->tab_count - 1;
+    if (st->tab_count <= 0) br_tab_new(st);   /* a browser always has a tab */
+}
+
+/* ---- navigation --------------------------------------------------------- */
+
+static void br_refresh_title(wm_window_t *w, br_win_t *st) {
+    if (!w) return;
+    br_tab_t *t = br_tab(st);
+    if (t && t->title[0]) br_copy(w->title, WM_TITLE_MAX, t->title);
+    else br_copy(w->title, WM_TITLE_MAX, "MyOS Browser");
+}
+
+/* The address field always shows the active tab's url. */
+static void br_addr_sync(br_win_t *st) {
+    br_tab_t *t = br_tab(st);
+    if (st && t) wg_textfield_set(&st->addr, t->url);
+}
+
+/* Fetch + parse one document into the tab. push_hist records the previous url
+ * on the tab's back stack; back/forward manage their own stacks. */
+static void br_load(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
+                    bool push_hist) {
+    if (!w || !st || !t || !url || !url[0]) return;
+
+    if (push_hist && t->url[0]) {
+        br_hist_push(t->back, &t->back_len, t->url);
+        t->fwd_len = 0;
+    }
+    br_copy(t->url, BR_URL_LEN, url);
+    br_addr_sync(st);
+    t->title[0] = '\0';
+    t->scroll_y = 0;
+    t->content_h = 0;
+    t->error = false;
+    t->loading = true;
+    t->stop = false;
+
+    ns_page_t *page = NULL;
+    char err[BR_STATUS_LEN];
+    err[0] = '\0';
+
+    if (br_is_local(t->url)) {
+        page = ns_page_parse_file(br_vfs_path(t->url), st->view_w);
+        if (!page) br_copy(err, BR_STATUS_LEN, "Cannot open that file");
+    } else {
+        char *buf = (char *)kmalloc(BR_FETCH_CAP);
+        if (!buf) {
+            br_copy(err, BR_STATUS_LEN, "Out of memory fetching the page");
+        } else {
+            int len = 0;
+            int rc = nsfetch_load(t->url, buf, BR_FETCH_CAP, &len);
+            if (rc != 0) {
+                br_copy(err, BR_STATUS_LEN, "Fetch failed");
+            } else if (len <= 0 || len > BR_FETCH_CAP) {
+                br_copy(err, BR_STATUS_LEN, "Empty response");
+            } else {
+                page = ns_page_parse(buf, (size_t)len, st->view_w);
+                if (!page) br_copy(err, BR_STATUS_LEN, "Out of memory parsing the page");
+            }
+            kfree(buf);
+        }
+    }
+
+    if (t->stop) {
+        if (page) ns_page_free(page);
+        br_set_status(t, "Stopped");
+        t->loading = false;
+        br_refresh_title(w, st);
+        wm_invalidate(w);
+        return;
+    }
+
+    if (!page) {
+        t->loading = false;
+        t->error = true;
+        br_set_status(t, err);
+        desktop_show_notification("Browser", err, TH_BTN_CLOSE);
+        br_refresh_title(w, st);
+        wm_invalidate(w);
+        return;
+    }
+
+    if (t->page) ns_page_free(t->page);
+    t->page = page;
+    t->loading = false;
+    t->content_h = ns_page_height(page);
+    br_copy(t->title, BR_TITLE_LEN, ns_page_title(page));
+    br_tab_clamp(t, st->view_h);
+    br_set_status(t, t->url);
+    br_refresh_title(w, st);
+    wm_invalidate(w);
+}
+
+static void br_go(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
+                  bool push_hist) {
+    if (!t) return;
+    if (!url || !url[0]) {
+        br_set_status(t, "No address");
+        br_invalidate();
+        return;
+    }
+    br_load(w, st, t, url, push_hist);
+}
+
+static void br_go_back(wm_window_t *w, br_win_t *st, br_tab_t *t) {
+    if (!t || t->back_len <= 0) return;
+    char url[BR_URL_LEN];
+    if (!br_hist_pop(t->back, &t->back_len, url)) return;
+    if (t->url[0]) br_hist_push(t->fwd, &t->fwd_len, t->url);
+    br_go(w, st, t, url, false);
+}
+
+static void br_go_forward(wm_window_t *w, br_win_t *st, br_tab_t *t) {
+    if (!t || t->fwd_len <= 0) return;
+    char url[BR_URL_LEN];
+    if (!br_hist_pop(t->fwd, &t->fwd_len, url)) return;
+    if (t->url[0]) br_hist_push(t->back, &t->back_len, t->url);
+    br_go(w, st, t, url, false);
+}
+
+static void br_reload(wm_window_t *w, br_win_t *st, br_tab_t *t) {
+    if (!t) return;
+    if (!t->url[0]) {
+        br_go(w, st, t, BR_START_URL, false);
+        return;
+    }
+    br_load(w, st, t, t->url, false);
+}
+
+static void br_stop_load(br_tab_t *t) {
+    if (!t) return;
+    t->stop = true;
+    t->loading = false;
+    br_set_status(t, "Stopped");
+    br_invalidate();
+}
+
+static void br_new_tab(wm_window_t *w, br_win_t *st) {
+    if (!st) return;
+    br_tab_t *cur = br_tab(st);
+    if (st->tab_count >= BR_MAX_TABS) {
+        br_set_status(cur, "Tab strip is full (4 tabs)");
+        br_invalidate();
+        return;
+    }
+    br_tab_t *t = br_tab_new(st);
+    if (!t) {
+        br_set_status(cur, "Out of memory opening a tab");
+        br_invalidate();
+        return;
+    }
+    br_load(w, st, t, BR_START_URL, false);
+}
+
+static void br_close_tab(br_win_t *st) {
+    if (!st || st->tab_count <= 0) return;
+    br_tab_close(st, st->active);
+    br_refresh_title(g_br_win, st);
+    br_addr_sync(st);
+    br_invalidate();
+}
+
+static void br_find_open(br_win_t *st) {
+    if (!st) return;
+    st->find_on = true;
+    st->find_count = 0;
+    st->find.w.focused = true;
+    st->addr.w.focused = false;
+    br_invalidate();
+}
+
+static void br_find_close(br_win_t *st) {
+    if (!st) return;
+    st->find_on = false;
+    st->find.w.focused = false;
+    br_invalidate();
+}
+
+static void br_find_run(br_win_t *st) {
+    if (!st) return;
+    br_tab_t *t = br_tab(st);
+    const char *needle = t && t->page ? wg_textfield_text(&st->find) : NULL;
+    st->find_count = (needle && needle[0]) ? ns_page_find(t->page, needle) : 0;
+    br_invalidate();
+}
+
+/* ---- chrome geometry ---------------------------------------------------- */
+
+enum {
+    BR_HIT_NONE = 0,
+    BR_HIT_BACK,
+    BR_HIT_FWD,
+    BR_HIT_RELOAD,
+    BR_HIT_STOP,
+    BR_HIT_ADDR,
+    BR_HIT_NEWTAB,
+    BR_HIT_FIND,
+    BR_HIT_FINDX,
+    BR_HIT_SB,
+    BR_HIT_PAGE,
+    BR_HIT_TAB,                 /* + tab index (0..BR_MAX_TABS-1) */
+    BR_HIT_TABX                 /* + tab index, so the ranges never collide */
+};
+
+typedef struct {
+    rect_t band, tabs, toolbar, find, viewport, status;
+    rect_t b_back, b_fwd, b_reload, b_stop, b_addr;
+    rect_t b_newtab, tab[BR_MAX_TABS], tabx[BR_MAX_TABS];
+    rect_t b_find, b_findx, sb;
+} br_geom_t;
+
+/* Every rect is derived from the client rect, so a small window can only
+ * shrink the chrome; nothing is ever drawn outside the client surface. */
+static rect_t br_fit(const rect_t *r, const rect_t *c) {
+    rect_t o = *r;
+    if (o.x < c->x) { o.w -= c->x - o.x; o.x = c->x; }
+    if (o.y < c->y) { o.h -= c->y - o.y; o.y = c->y; }
+    if (o.x + o.w > c->x + c->w) o.w = c->x + c->w - o.x;
+    if (o.y + o.h > c->y + c->h) o.h = c->y + c->h - o.y;
+    if (o.w < 0) o.w = 0;
+    if (o.h < 0) o.h = 0;
+    return o;
+}
+
+static void br_geom(br_geom_t *G, const rect_t *c, bool find_on) {
+    memset(G, 0, sizeof(*G));
+    if (!c || c->w <= 0 || c->h <= 0) return;
+
+    int y = c->y;
+    G->band = rect_make(c->x, y, c->w, WM_MENUBAR_H);
+    y += WM_MENUBAR_H;
+    G->tabs = rect_make(c->x, y, c->w, BR_TABS_H);
+    y += BR_TABS_H;
+    G->toolbar = rect_make(c->x, y, c->w, BR_TOOLBAR_H);
+    y += BR_TOOLBAR_H;
+    G->status = rect_make(c->x, c->y + c->h - BR_STATUS_H, c->w, BR_STATUS_H);
+    if (find_on) G->find = rect_make(c->x, G->status.y - BR_FIND_H, c->w, BR_FIND_H);
+    else G->find = rect_make(c->x, G->status.y, c->w, 0);
+
+    int vh = G->find.y - y;
+    G->viewport = rect_make(c->x, y, c->w, vh > 8 ? vh : 8);
+
+    /* Toolbar: back, forward, reload, stop, then the address field. */
+    int by = G->toolbar.y + (BR_TOOLBAR_H - BR_BTN) / 2;
+    int bx = G->toolbar.x + 8;
+    G->b_back = rect_make(bx, by, BR_BTN, BR_BTN);
+    bx += BR_BTN + 4;
+    G->b_fwd = rect_make(bx, by, BR_BTN, BR_BTN);
+    bx += BR_BTN + 4;
+    G->b_reload = rect_make(bx, by, BR_BTN, BR_BTN);
+    bx += BR_BTN + 4;
+    G->b_stop = rect_make(bx, by, BR_BTN, BR_BTN);
+    bx += BR_BTN + 8;
+    int aw = G->toolbar.x + G->toolbar.w - 10 - bx;
+    G->b_addr = rect_make(bx, G->toolbar.y + 4, aw > 60 ? aw : 60, 28);
+
+    /* Tab strip: fixed slots plus the [+] button at the right edge. */
+    int slot = (G->tabs.w - 38) / BR_MAX_TABS;
+    if (slot < 44) slot = 44;
+    for (int i = 0; i < BR_MAX_TABS; i++) {
+        rect_t tr = rect_make(G->tabs.x + 6 + i * slot, G->tabs.y + 3,
+                              slot - 4, BR_TABS_H - 7);
+        G->tab[i] = tr;
+        G->tabx[i] = rect_make(tr.x + tr.w - 17, tr.y + 4, 14, 14);
+    }
+    G->b_newtab = rect_make(G->tabs.x + G->tabs.w - 30, G->tabs.y + 3, 24,
+                            BR_TABS_H - 7);
+
+    /* Find row: field, match count, close button. */
+    int fw = G->find.w - 16 - 84;
+    G->b_find = rect_make(c->x + 8, G->find.y + 3, fw > 60 ? fw : 60, BR_FIND_H - 6);
+    G->b_findx = rect_make(c->x + c->w - 30, G->find.y + 3, 22, BR_FIND_H - 6);
+
+    G->sb = rect_make(c->x + c->w - BR_SCROLL_W - 3, G->viewport.y + 2,
+                      BR_SCROLL_W, G->viewport.h - 4);
+
+    /* blit_fill() does not clip, so keep every rect inside the client. */
+    rect_t *all[] = {
+        &G->band, &G->tabs, &G->toolbar, &G->find, &G->viewport, &G->status,
+        &G->b_back, &G->b_fwd, &G->b_reload, &G->b_stop, &G->b_addr,
+        &G->b_newtab, &G->b_find, &G->b_findx, &G->sb,
+        &G->tab[0], &G->tab[1], &G->tab[2], &G->tab[3],
+        &G->tabx[0], &G->tabx[1], &G->tabx[2], &G->tabx[3]
+    };
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
+        *all[i] = br_fit(all[i], c);
+}
+
+static int br_hit(const br_geom_t *G, int x, int y) {
+    if (rect_contains_point(&G->b_find, x, y)) return BR_HIT_FIND;
+    if (rect_contains_point(&G->b_findx, x, y)) return BR_HIT_FINDX;
+    if (rect_contains_point(&G->b_back, x, y)) return BR_HIT_BACK;
+    if (rect_contains_point(&G->b_fwd, x, y)) return BR_HIT_FWD;
+    if (rect_contains_point(&G->b_reload, x, y)) return BR_HIT_RELOAD;
+    if (rect_contains_point(&G->b_stop, x, y)) return BR_HIT_STOP;
+    if (rect_contains_point(&G->b_addr, x, y)) return BR_HIT_ADDR;
+    if (rect_contains_point(&G->b_newtab, x, y)) return BR_HIT_NEWTAB;
+    for (int i = 0; i < BR_MAX_TABS; i++) {
+        if (rect_contains_point(&G->tabx[i], x, y)) return BR_HIT_TABX + i;
+        if (rect_contains_point(&G->tab[i], x, y)) return BR_HIT_TAB + i;
+    }
+    if (rect_contains_point(&G->sb, x, y)) return BR_HIT_SB;
+    if (rect_contains_point(&G->viewport, x, y)) return BR_HIT_PAGE;
+    return BR_HIT_NONE;
+}
+
+/* Scroll thumb for the current tab; only meaningful when it overflows. */
+static rect_t br_thumb(const br_geom_t *G, const br_tab_t *t) {
+    int th = G->sb.h * G->viewport.h / t->content_h;
+    if (th < BR_THUMB_MIN) th = BR_THUMB_MIN;
+    if (th > G->sb.h) th = G->sb.h;
+    int travel = G->sb.h - th;
+    int pos = 0;
+    if (travel > 0 && t->content_h > G->viewport.h)
+        pos = travel * t->scroll_y / (t->content_h - G->viewport.h);
+    return rect_make(G->sb.x, G->sb.y + pos, G->sb.w, th);
+}
+
+/* ---- chrome drawing ----------------------------------------------------- */
+
+static void br_btn(surface_t *s, const rect_t *r, bool hover, const char *label,
+                   color_t col) {
+    surface_rounded_fill(s, r, RADIUS_BUTTON, hover ? TH_BTN_HOVER : TH_SURFACE_ALT);
+    surface_rounded_outline(s, r, RADIUS_BUTTON, TH_BORDER, 1);
+    if (label && label[0]) {
+        int tw = text_width(font_bold(), label);
+        text_draw(s, font_bold(), r->x + (r->w - tw) / 2, r->y + (r->h - 15) / 2,
+                  label, col);
+    }
+}
+
+static void br_icon_reload(surface_t *s, const rect_t *r, color_t col, color_t bg) {
+    int side = 16;
+    rect_t ring = rect_make(r->x + (r->w - side) / 2, r->y + (r->h - side) / 2,
+                            side, side);
+    surface_rounded_outline(s, &ring, side / 2, col, 2);
+    /* Break the ring above its top and drop a dot there: reads as "fetch again". */
+    rect_t gap = rect_make(ring.x + ring.w - 6, ring.y - 2, 8, 5);
+    surface_fill_rect(s, &gap, bg);
+    rect_t dot = rect_make(ring.x + ring.w - 5, ring.y - 1, 4, 4);
+    surface_rounded_fill(s, &dot, 2, col);
+}
+
+static void br_icon_stop(surface_t *s, const rect_t *r, color_t col) {
+    rect_t sq = rect_make(r->x + (r->w - 10) / 2, r->y + (r->h - 10) / 2, 10, 10);
+    surface_rounded_fill(s, &sq, 2, col);
+}
+
+static void br_sync_menus(br_win_t *st) {
+    br_tab_t *t = br_tab(st);
+    bool have_page = (t && t->page);
+    g_br_go_menu.items[0].enabled = (t && t->back_len > 0);
+    g_br_go_menu.items[1].enabled = (t && t->fwd_len > 0);
+    g_br_view_menu.items[0].enabled = have_page;
+}
+
+/* ---- painting ----------------------------------------------------------- */
 
 static void browser_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
-    browser_state_t *st = (browser_state_t *)w->user;
-    if (!st) return;
+    br_win_t *st = br_of(w);
+    if (!st || !s || !c || c->w <= 0 || c->h <= 0) return;
+    br_tab_t *t = br_tab(st);
 
-    /* Background */
-    surface_fill_rect(s, c, RGB(0x11, 0x14, 0x1C));
+    br_geom_t G;
+    br_geom(&G, c, st->find_on);
 
-    /* 1. Window Navigation & URL Toolbar */
-    rect_t toolbar = { c->x, c->y, c->w, 42 };
-    surface_fill_rect(s, &toolbar, RGB(0x18, 0x1C, 0x27));
-    rect_t tb_line = { c->x, c->y + 41, c->w, 1 };
-    surface_fill_rect(s, &tb_line, RGB(0x28, 0x30, 0x40));
-
-    /* Back & Forward buttons */
-    rect_t btn_back = { c->x + 10, c->y + 8, 26, 26 };
-    surface_rounded_fill(s, &btn_back, 5, RGB(0x22, 0x28, 0x36));
-    text_draw(s, font_bold(), btn_back.x + 9, btn_back.y + 5, "<", TH_TEXT_DIM);
-
-    rect_t btn_fwd = { c->x + 42, c->y + 8, 26, 26 };
-    surface_rounded_fill(s, &btn_fwd, 5, RGB(0x22, 0x28, 0x36));
-    text_draw(s, font_bold(), btn_fwd.x + 9, btn_fwd.y + 5, ">", TH_TEXT_DIM);
-
-    rect_t btn_refresh = { c->x + 74, c->y + 8, 26, 26 };
-    surface_rounded_fill(s, &btn_refresh, 5, RGB(0x22, 0x28, 0x36));
-    text_draw(s, font_bold(), btn_refresh.x + 7, btn_refresh.y + 5, "o", RGB(0x00, 0xD2, 0xFF));
-
-    /* URL Box */
-    int url_x = c->x + 108;
-    int url_w = c->w - 240;
-    rect_t url_box = { url_x, c->y + 6, url_w, 30 };
-    bool url_focused = (st->focused_input == 1);
-    surface_rounded_fill(s, &url_box, 6, RGB(0x0E, 0x11, 0x18));
-    surface_rounded_outline(s, &url_box, 6,
-                            url_focused ? RGB(0x00, 0xE5, 0xFF) : RGB(0x2E, 0x38, 0x4A), 1);
-
-    /* Onion Shield Badge in URL box */
-    draw_onion_icon(s, url_x + 16, c->y + 21, 14, RGB(0xD9, 0x46, 0xEF));
-    text_draw(s, font_bold(), url_x + 28, c->y + 11, ".onion", RGB(0xD9, 0x46, 0xEF));
-
-    /* Truncate URL display if needed */
-    char disp_url[128];
-    strncpy(disp_url, st->url, sizeof(disp_url) - 1);
-    disp_url[sizeof(disp_url) - 1] = '\0';
-    text_draw(s, font_mono(), url_x + 78, c->y + 12, disp_url, RGB(0xF0, 0xF6, 0xFC));
-
-    /* Security Level Badge */
-    rect_t sec_btn = { c->x + c->w - 124, c->y + 8, 114, 26 };
-    surface_rounded_fill(s, &sec_btn, 5, RGB(0x1F, 0x28, 0x3B));
-    surface_rounded_outline(s, &sec_btn, 5, RGB(0x38, 0x8B, 0xFD), 1);
-    text_draw(s, font_ui(), sec_btn.x + 8, sec_btn.y + 5, "Tor Circuit", RGB(0x00, 0xD2, 0xFF));
-
-    /* 2. Onion Circuit Path Visualizer Ribbon */
-    rect_t circuit_bar = { c->x, c->y + 42, c->w, 28 };
-    surface_fill_rect(s, &circuit_bar, RGB(0x13, 0x17, 0x22));
-    rect_t cb_line = { c->x, c->y + 69, c->w, 1 };
-    surface_fill_rect(s, &cb_line, RGB(0x22, 0x2A, 0x38));
-
-    /* Status dot */
-    rect_t dot = { c->x + 12, c->y + 52, 8, 8 };
-    surface_rounded_fill(s, &dot, 4, RGB(0x2E, 0xCC, 0x71));
-
-    int g_idx = st->circuit_id % 4;
-    int r_idx = (st->circuit_id + 1) % 4;
-    int e_idx = (st->circuit_id + 2) % 4;
-
-    char circuit_str[192];
-    snprintf(circuit_str, sizeof(circuit_str),
-             "Guard: %s  ->  Relay: %s  ->  Exit: %s",
-             guards[g_idx], relays[r_idx], exits[e_idx]);
-    text_draw(s, font_ui(), c->x + 28, c->y + 48, circuit_str, RGB(0x7A, 0xA2, 0xF7));
-
-    /* 3. Bookmarks Bar */
-    rect_t bmark_bar = { c->x, c->y + 70, c->w, 26 };
-    surface_fill_rect(s, &bmark_bar, RGB(0x16, 0x1B, 0x26));
-    rect_t bm_line = { c->x, c->y + 95, c->w, 1 };
-    surface_fill_rect(s, &bm_line, RGB(0x25, 0x2E, 0x3E));
-
-    const char *bmarks[] = {
-        "DuckDuckGo (.onion)",
-        "Tor Check",
-        "The Hidden Wiki",
-        "MyOS Privacy Docs"
-    };
-    int bx = c->x + 14;
-    for (int i = 0; i < 4; i++) {
-        int bw = text_width(font_ui(), bmarks[i]) + 14;
-        rect_t bcard = { bx, c->y + 73, bw, 20 };
-        bool active = (st->current_page == (browser_page_t)i);
-        if (active) {
-            surface_rounded_fill(s, &bcard, 4, RGB(0x25, 0x33, 0x48));
-            surface_rounded_outline(s, &bcard, 4, RGB(0x00, 0xD2, 0xFF), 1);
+    /* Re-flow every page when the viewport changes shape (window resize). */
+    int vw = G.viewport.w - (BR_SCROLL_W + 6);
+    if (vw < 40) vw = 40;
+    if (st->view_w != vw || st->view_h != G.viewport.h) {
+        st->view_w = vw;
+        st->view_h = G.viewport.h;
+        for (int i = 0; i < st->tab_count; i++) {
+            br_tab_t *tb = st->tabs[i];
+            if (!tb || !tb->page) continue;
+            ns_page_relayout(tb->page, vw);
+            tb->content_h = ns_page_height(tb->page);
         }
-        text_draw(s, font_ui(), bx + 7, c->y + 76, bmarks[i],
-                  active ? RGB(0x00, 0xE5, 0xFF) : RGB(0x8A, 0x9B, 0xB5));
-        bx += bw + 8;
+        if (t) br_tab_clamp(t, G.viewport.h);
+    }
+    br_sync_menus(st);
+
+    surface_fill_rect(s, c, TH_SURFACE);
+
+    /* Menu bar strip: the desktop paints the live bar over this band. */
+    surface_fill_rect(s, &G.band, TH_SURFACE_ALT);
+    surface_fill_rect(s, &(rect_t){ c->x, G.band.y + G.band.h - 1, c->w, 1 }, TH_BORDER);
+
+    /* Tab strip. */
+    surface_fill_rect(s, &G.tabs, TH_SURFACE_ALT);
+    surface_fill_rect(s, &(rect_t){ c->x, G.tabs.y + G.tabs.h - 1, c->w, 1 }, TH_BORDER);
+    for (int i = 0; i < st->tab_count && i < BR_MAX_TABS; i++) {
+        br_tab_t *tb = st->tabs[i];
+        if (!tb) continue;
+        bool act = (i == st->active);
+        surface_rounded_fill(s, &G.tab[i], 5, act ? TH_BG_DEEP : TH_SURFACE);
+        surface_rounded_outline(s, &G.tab[i], 5,
+                                act ? TH_ACCENT_PRIMARY : TH_BORDER, 1);
+        char label[BR_TITLE_LEN + 4];
+        if (tb->title[0])
+            br_copy_n(label, sizeof(label), tb->title, (G.tab[i].w - 26) / 7);
+        else
+            br_copy(label, sizeof(label), "New Tab");
+        text_draw(s, act ? font_bold() : font_ui(), G.tab[i].x + 8, G.tab[i].y + 5,
+                  label, act ? TH_TEXT_PRIMARY : TH_TEXT_SECONDARY);
+        if (st->hover == BR_HIT_TABX + i)
+            surface_rounded_fill(s, &G.tabx[i], 4, TH_BTN_HOVER);
+        text_draw(s, font_ui(), G.tabx[i].x + 3, G.tabx[i].y - 1, "x", TH_TEXT_MUTED);
+    }
+    surface_rounded_fill(s, &G.b_newtab, 5,
+                         st->tab_count >= BR_MAX_TABS ? TH_SURFACE : TH_SURFACE_ALT);
+    text_draw(s, font_bold(), G.b_newtab.x + 7, G.b_newtab.y + 3, "+",
+              TH_ACCENT_PRIMARY);
+
+    /* Toolbar row. */
+    surface_fill_rect(s, &G.toolbar, TH_SURFACE_ALT);
+    surface_fill_rect(s, &(rect_t){ c->x, G.toolbar.y + G.toolbar.h - 1, c->w, 1 },
+                      TH_BORDER);
+    br_btn(s, &G.b_back, st->hover == BR_HIT_BACK, "<",
+           t && t->back_len > 0 ? TH_TEXT_PRIMARY : TH_TEXT_MUTED);
+    br_btn(s, &G.b_fwd, st->hover == BR_HIT_FWD, ">",
+           t && t->fwd_len > 0 ? TH_TEXT_PRIMARY : TH_TEXT_MUTED);
+    br_btn(s, &G.b_reload, st->hover == BR_HIT_RELOAD, NULL, TH_ACCENT_PRIMARY);
+    br_btn(s, &G.b_stop, st->hover == BR_HIT_STOP, NULL, TH_BTN_CLOSE);
+    br_icon_reload(s, &G.b_reload, TH_ACCENT_PRIMARY, TH_SURFACE_ALT);
+    br_icon_stop(s, &G.b_stop, TH_BTN_CLOSE);
+
+    st->addr.w.r = G.b_addr;
+    wg_paint(&st->addr.w, s);
+
+    /* Find row (View > Find in Page / Ctrl+F). */
+    if (st->find_on) {
+        surface_fill_rect(s, &G.find, TH_SURFACE_ALT);
+        surface_fill_rect(s, &(rect_t){ c->x, G.find.y + G.find.h - 1, c->w, 1 },
+                          TH_BORDER);
+        st->find.w.r = G.b_find;
+        wg_paint(&st->find.w, s);
+        char cnt[32];
+        if (st->find_count > 0)
+            snprintf(cnt, sizeof(cnt), "%d matches", st->find_count);
+        else
+            br_copy(cnt, sizeof(cnt), "no match");
+        int cw = text_width(font_ui(), cnt);
+        text_draw(s, font_ui(), G.b_findx.x - cw - 10, G.find.y + 8, cnt,
+                  st->find_count > 0 ? TH_ACCENT_PRIMARY : TH_TEXT_MUTED);
+        if (st->hover == BR_HIT_FINDX)
+            surface_rounded_fill(s, &G.b_findx, 4, TH_BTN_HOVER);
+        text_draw(s, font_ui(), G.b_findx.x + 6, G.b_findx.y - 1, "x", TH_TEXT_MUTED);
     }
 
-    /* 4. Page Viewport Content Area */
-    int vy = c->y + 96;
-    int vh = c->h - 96;
-    (void)vh;
+    /* Viewport. */
+    surface_fill_rect(s, &G.viewport, TH_BG_DEEP);
+    if (t && t->page) {
+        ns_page_paint(t->page, s, &G.viewport, t->scroll_y);
+    } else if (t) {
+        const char *hint = (t->error && t->status[0]) ? t->status
+                          : "No page loaded - type a URL or a local path above";
+        int n = (G.viewport.w - 28) / 7;
+        if (n < 8) n = 8;
+        text_draw_n(s, font_ui(), G.viewport.x + 14, G.viewport.y + 14, hint, n,
+                    TH_TEXT_MUTED);
+    }
 
-    if (st->current_page == PAGE_DUCKDUCKGO) {
-        /* DuckDuckGo Onion Search View */
-        int center_y = vy + 38;
+    /* Scrollbar: size and position come from the page height. */
+    if (t && t->page && t->content_h > G.viewport.h) {
+        surface_rounded_fill(s, &G.sb, BR_SCROLL_W / 2, TH_SURFACE_ALT);
+        rect_t th = br_thumb(&G, t);
+        surface_rounded_fill(s, &th, BR_SCROLL_W / 2,
+                             st->hover == BR_HIT_SB ? TH_ACCENT_PRIMARY : TH_BORDER);
+    }
 
-        /* DuckDuckGo Badge */
-        rect_t ddg_badge = { c->x + c->w / 2 - 28, center_y, 56, 56 };
-        surface_rounded_fill(s, &ddg_badge, 16, RGB(0xDE, 0x58, 0x33));
-        surface_rounded_outline(s, &ddg_badge, 16, RGB(0xFF, 0x7E, 0x55), 1);
-        text_draw(s, font_bold(), ddg_badge.x + 12, ddg_badge.y + 14, "DDG", RGB(0xFF, 0xFF, 0xFF));
+    /* Status line. */
+    surface_fill_rect(s, &G.status, TH_SURFACE_ALT);
+    surface_fill_rect(s, &(rect_t){ c->x, G.status.y, c->w, 1 }, TH_BORDER);
+    if (t) {
+        const char *msg = t->loading ? "Loading..."
+                        : (t->status[0] ? t->status : t->url);
+        color_t col = t->error ? TH_BTN_CLOSE
+                     : t->loading ? TH_TEXT_SECONDARY : TH_ACCENT_PRIMARY;
+        int n = (G.status.w - 20) / 7;
+        if (n < 8) n = 8;
+        text_draw_n(s, font_ui(), G.status.x + 10, G.status.y + 4, msg, n, col);
 
-        const char *ddg_title = "DuckDuckGo Onion Search";
-        int tw = text_width(font_bold(), ddg_title);
-        text_draw(s, font_bold(), c->x + (c->w - tw) / 2, center_y + 68, ddg_title, RGB(0xFF, 0xFF, 0xFF));
-
-        const char *ddg_sub = "Search the web without being tracked or fingerprinted";
-        int sw = text_width(font_ui(), ddg_sub);
-        text_draw(s, font_ui(), c->x + (c->w - sw) / 2, center_y + 92, ddg_sub, RGB(0x8A, 0x98, 0xAB));
-
-        /* Interactive Search Input Box */
-        int sb_w = c->w * 65 / 100;
-        int sb_x = c->x + (c->w - sb_w) / 2;
-        int sb_y = center_y + 124;
-        rect_t sbox = { sb_x, sb_y, sb_w, 38 };
-        bool search_focused = (st->focused_input == 2);
-        surface_rounded_fill(s, &sbox, 8, RGB(0x0D, 0x11, 0x18));
-        surface_rounded_outline(s, &sbox, 8,
-                                search_focused ? RGB(0x00, 0xE5, 0xFF) : RGB(0x35, 0x42, 0x56), 1);
-
-        if (st->search_query[0] == '\0') {
-            text_draw(s, font_ui(), sb_x + 16, sb_y + 11,
-                      "Search anonymously or type an .onion address...", RGB(0x4A, 0x56, 0x68));
-        } else {
-            text_draw(s, font_ui(), sb_x + 16, sb_y + 11, st->search_query, RGB(0xFF, 0xFF, 0xFF));
-        }
-
-        /* Search Button */
-        rect_t sbtn = { sb_x + sb_w - 76, sb_y + 5, 70, 28 };
-        surface_rounded_fill(s, &sbtn, 6, RGB(0x1F, 0x6F, 0xEB));
-        text_draw(s, font_bold(), sbtn.x + 14, sbtn.y + 6, "Search", RGB(0xFF, 0xFF, 0xFF));
-
-        /* Privacy Badges at bottom */
-        int py = sb_y + 60;
-        const char *pills[] = {
-            "✓ Zero Logs", "✓ No Tracking", "✓ 3-Hop Encryption", "✓ Leak Shield"
-        };
-        int px_offset = c->x + (c->w - 380) / 2;
-        for (int p = 0; p < 4; p++) {
-            rect_t pill = { px_offset, py, 88, 22 };
-            surface_rounded_fill(s, &pill, 5, RGB(0x14, 0x1A, 0x24));
-            surface_rounded_outline(s, &pill, 5, RGB(0x25, 0x32, 0x44), 1);
-            text_draw(s, font_ui(), px_offset + 6, py + 4, pills[p], RGB(0x2E, 0xCC, 0x71));
-            px_offset += 96;
-        }
-
-    } else if (st->current_page == PAGE_TOR_CHECK) {
-        /* Tor Network Check Page */
-        int py = vy + 30;
-        rect_t card = { c->x + 24, py, c->w - 48, 110 };
-        surface_rounded_fill(s, &card, 10, RGB(0x10, 0x2B, 0x1E));
-        surface_rounded_outline(s, &card, 10, RGB(0x27, 0xAE, 0x60), 1);
-
-        rect_t check_icon = { card.x + 20, card.y + 20, 36, 36 };
-        surface_rounded_fill(s, &check_icon, 18, RGB(0x2E, 0xCC, 0x71));
-        text_draw(s, font_bold(), check_icon.x + 12, check_icon.y + 10, "OK", RGB(0xFF, 0xFF, 0xFF));
-
-        text_draw(s, font_bold(), card.x + 72, card.y + 20,
-                  "Congratulations! This browser is securely configured to use Tor.", RGB(0xFF, 0xFF, 0xFF));
-        text_draw(s, font_ui(), card.x + 72, card.y + 44,
-                  "Your network traffic is end-to-end encrypted across decentralized Onion relays.", RGB(0x7D, 0xCE, 0x9A));
-
-        char ip_str[96];
-        snprintf(ip_str, sizeof(ip_str), "Your public IP appears to be: %s (Concealed)", exits[e_idx]);
-        text_draw(s, font_mono(), card.x + 72, card.y + 68, ip_str, RGB(0x00, 0xE5, 0xFF));
-
-        /* Telemetry panels */
-        rect_t p1 = { c->x + 24, py + 124, c->w - 48, 120 };
-        surface_rounded_fill(s, &p1, 8, RGB(0x18, 0x1E, 0x2A));
-        surface_rounded_outline(s, &p1, 8, RGB(0x2E, 0x38, 0x4A), 1);
-        text_draw(s, font_bold(), p1.x + 16, p1.y + 12, "Tor Connection Telemetry", RGB(0xFF, 0xFF, 0xFF));
-        text_draw(s, font_ui(), p1.x + 16, p1.y + 36, "• Protocol: Tor v3 Onion Routing with TLS 1.3", RGB(0x8A, 0x9B, 0xB5));
-        text_draw(s, font_ui(), p1.x + 16, p1.y + 56, "• DNS Leak Protection: Enabled (Resolved through Exit Node)", RGB(0x8A, 0x9B, 0xB5));
-        text_draw(s, font_ui(), p1.x + 16, p1.y + 76, "• WebRTC / Fingerprint Vector: Blocked by Kernel Sandboxing", RGB(0x8A, 0x9B, 0xB5));
-        text_draw(s, font_ui(), p1.x + 16, p1.y + 96, "• Persistent Cookies / Cache: Volatile RAM-only session", RGB(0x8A, 0x9B, 0xB5));
-
-    } else if (st->current_page == PAGE_HIDDEN_WIKI) {
-        /* The Hidden Wiki Directory */
-        int py = vy + 20;
-        text_draw(s, font_bold(), c->x + 24, py, "The Hidden Wiki — Onion Directory", RGB(0xFF, 0xFF, 0xFF));
-        text_draw(s, font_ui(), c->x + 24, py + 22, "Curated censorship-resistant portals and privacy services.", RGB(0x8A, 0x9B, 0xB5));
-
-        const char *wiki_items[][2] = {
-            { "DuckDuckGo Onion Search", "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion" },
-            { "Tor Project Official Site", "2gzyxa5ihm7nsggfxnu52r24g22uvqgah56qnpmbpzhwbqp5tuwackyd.onion" },
-            { "ProtonMail Secure Onion", "protonmailrmez3lotccipshtkleegetolb73fuirgj7r4o4vfu7nid.onion" },
-            { "MyOS Developer Knowledgebase", "myosdevknowledgebase6xkso47f7w7s7dfqwe99120938472.onion" },
-            { "SecureDrop Whistleblower Hub", "securedropdirectory77fjs847fhdksslow918347fhalskd.onion" }
-        };
-
-        for (int i = 0; i < 5; i++) {
-            rect_t row = { c->x + 24, py + 52 + i * 44, c->w - 48, 38 };
-            surface_rounded_fill(s, &row, 6, RGB(0x15, 0x1A, 0x24));
-            surface_rounded_outline(s, &row, 6, RGB(0x28, 0x33, 0x45), 1);
-            text_draw(s, font_bold(), row.x + 14, row.y + 7, wiki_items[i][0], RGB(0x00, 0xD2, 0xFF));
-            text_draw(s, font_mono(), row.x + 14, row.y + 22, wiki_items[i][1], RGB(0x6A, 0x7B, 0x90));
-        }
-
-    } else if (st->current_page == PAGE_MYOS_DOCS) {
-        /* MyOS Docs Page */
-        int py = vy + 20;
-        text_draw(s, font_bold(), c->x + 24, py, "MyOS Integrated Privacy Architecture", RGB(0xFF, 0xFF, 0xFF));
-        text_draw(s, font_ui(), c->x + 24, py + 22, "How MyOS delivers maximum privacy, freedom, and performance.", RGB(0x00, 0xD2, 0xFF));
-
-        rect_t card = { c->x + 24, py + 48, c->w - 48, 160 };
-        surface_rounded_fill(s, &card, 8, RGB(0x16, 0x1C, 0x28));
-        surface_rounded_outline(s, &card, 8, RGB(0x2C, 0x38, 0x4E), 1);
-
-        text_draw(s, font_bold(), card.x + 16, card.y + 14, "1. Inbuilt Onion Router", RGB(0xFF, 0xFF, 0xFF));
-        text_draw(s, font_ui(), card.x + 16, card.y + 34,
-                  "All web queries pass through 3-hop decentralized circuits by default with zero IP leaks.", RGB(0x8A, 0x9B, 0xB5));
-
-        text_draw(s, font_bold(), card.x + 16, card.y + 60, "2. Isolated User Sessions & Screen Lock", RGB(0xFF, 0xFF, 0xFF));
-        text_draw(s, font_ui(), card.x + 16, card.y + 80,
-                  "User accounts, credentials, and terminals are isolated with ring-0 memory separation.", RGB(0x8A, 0x9B, 0xB5));
-
-        text_draw(s, font_bold(), card.x + 16, card.y + 106, "3. Persistent & Portable Storage", RGB(0xFF, 0xFF, 0xFF));
-        text_draw(s, font_ui(), card.x + 16, card.y + 126,
-                  "Seamless block persistence across reboots, with instant detection for portable media.", RGB(0x8A, 0x9B, 0xB5));
-
-    } else if (st->current_page == PAGE_SEARCH_RESULTS) {
-        /* Real DuckDuckGo Search Engine Results Page */
-        net_state_t net;
-        net_get_state(&net);
-
-        int ry = vy + 10;
-
-        /* Live Network & Tor Connectivity Banner */
-        rect_t net_ribbon = { c->x + 20, ry, c->w - 40, 26 };
-        surface_rounded_fill(s, &net_ribbon, 5, RGB(0x13, 0x22, 0x20));
-        surface_rounded_outline(s, &net_ribbon, 5, RGB(0x1F, 0x5C, 0x48), 1);
-
-        rect_t net_dot = { net_ribbon.x + 10, net_ribbon.y + 9, 8, 8 };
-        surface_rounded_fill(s, &net_dot, 4, RGB(0x2E, 0xCC, 0x71));
-
-        char net_info[160];
-        if (net.eth_connected) {
-            snprintf(net_info, sizeof(net_info),
-                     "Live Gateway: 10.0.2.2 [Ethernet %s] | IP: %s | Tor Circuit ID #%d | DNS: 1.1.1.1 (Encrypted)",
-                     net.eth_speed, net.eth_ip, st->circuit_id);
-        } else {
-            snprintf(net_info, sizeof(net_info),
-                     "Tor Onion Gateway: 127.0.0.1:9050 | Zero Leaks | Circuit ID #%d | DNS: 1.1.1.1 (Tor Tunneled)",
-                     st->circuit_id);
-        }
-        text_draw(s, font_ui(), net_ribbon.x + 24, net_ribbon.y + 5, net_info, RGB(0x4E, 0xE5, 0x9D));
-
-        /* Search Query Bar on Results Page */
-        int sb_y = ry + 34;
-        rect_t ddg_mini = { c->x + 20, sb_y, 40, 28 };
-        surface_rounded_fill(s, &ddg_mini, 6, RGB(0xDE, 0x58, 0x33));
-        text_draw(s, font_bold(), ddg_mini.x + 7, ddg_mini.y + 6, "DDG", RGB(0xFF, 0xFF, 0xFF));
-
-        rect_t res_sbox = { c->x + 68, sb_y, c->w - 180, 28 };
-        bool search_focused = (st->focused_input == 2);
-        surface_rounded_fill(s, &res_sbox, 6, RGB(0x0E, 0x11, 0x18));
-        surface_rounded_outline(s, &res_sbox, 6, search_focused ? RGB(0x00, 0xE5, 0xFF) : RGB(0x2E, 0x38, 0x4A), 1);
-        text_draw(s, font_ui(), res_sbox.x + 10, res_sbox.y + 6,
-                  st->search_query[0] ? st->search_query : "Search DuckDuckGo...", RGB(0xF0, 0xF6, 0xFC));
-
-        rect_t res_sbtn = { c->x + c->w - 104, sb_y, 84, 28 };
-        surface_rounded_fill(s, &res_sbtn, 5, RGB(0x1F, 0x6F, 0xEB));
-        text_draw(s, font_bold(), res_sbtn.x + 16, res_sbtn.y + 6, "Search", RGB(0xFF, 0xFF, 0xFF));
-
-        /* Results Stats & Filter Tabs */
-        int stat_y = sb_y + 34;
-        char stats_str[96];
-        snprintf(stats_str, sizeof(stats_str), "Results for \"%s\" — 4 hits found via DuckDuckGo Onion Crawler",
-                 st->search_query[0] ? st->search_query : "all");
-        text_draw(s, font_ui(), c->x + 22, stat_y, stats_str, RGB(0x8A, 0x9B, 0xB5));
-
-        /* 4 Contextual Search Result Cards */
-        typedef struct {
-            const char *title;
-            const char *url;
-            const char *snippet;
-        } search_card_t;
-
-        search_card_t cards[4];
-        if (strstr(st->search_query, "nova") || strstr(st->search_query, "fs") || strstr(st->search_query, "file")) {
-            cards[0] = (search_card_t){ "NovaFS: Next-Gen Extent Filesystem Architecture", "https://novafs.org.onion/specs", "High-performance linear extents, 64-byte inline micro-files, and intent journal crash consistency." };
-            cards[1] = (search_card_t){ "Debian novafs-tools Package Archive", "http://deb.myos.org/pool/main/novafs-tools", "Diagnostic CLI suite and volume repair utilities for NovaFS volumes mounted at /nova." };
-            cards[2] = (search_card_t){ "Unix & Linux Filesystem Comparison (NovaFS vs Ext4)", "https://unixfiles.onion/benchmarks", "Comparative benchmark: NovaFS achieves zero inode table bloat and instant journal commits." };
-            cards[3] = (search_card_t){ "MyOS VFS & Storage Architecture Guide", "myos://docs/novafs-storage.onion", "Mounting NovaFS alongside ramfs, devfs, and ext4 with unified 64-bit VFS nodes." };
-        } else if (strstr(st->search_query, "apt") || strstr(st->search_query, "deb") || strstr(st->search_query, "pack")) {
-            cards[0] = (search_card_t){ "Debian Package Management: APT & DPKG User Manual", "https://debian.org.onion/doc/apt-guide", "Guide to managing .deb software packages, dependency trees, and repository mirrors in MyOS." };
-            cards[1] = (search_card_t){ "MyOS Software Archive (.deb Archives)", "http://deb.myos.org.onion/packages", "Official repository packages: tor-browser, novafs-tools, neofetch, hexedit, minesweeper." };
-            cards[2] = (search_card_t){ "dpkg Status Database Internals (/var/lib/dpkg/status)", "https://dpkg.org.onion/database", "RFC822 control record format tracking installed packages, versions, and architectures." };
-            cards[3] = (search_card_t){ "Files App: Double-Click .deb Package Installer", "myos://help/deb-installer.onion", "How to install applications by double-clicking .deb archives in the Files manager." };
-        } else {
-            cards[0] = (search_card_t){ "The Tor Project: Privacy & Freedom Online", "https://torproject.org.onion", "Defend yourself against tracking and surveillance. Circumvent network censorship with onion circuits." };
-            cards[1] = (search_card_t){ "DuckDuckGo Onion Search — No Tracking Guarantee", "https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion", "Search anonymously without ads, IP logging, browser fingerprinting, or user history tracking." };
-            cards[2] = (search_card_t){ "MyOS Modern Edition Architecture & Features", "https://myos.org.onion/specs", "Preemptive SMP kernel, subpixel font engine, NovaFS extent filesystem, and Debian package manager." };
-            cards[3] = (search_card_t){ "The Hidden Wiki — Verified Onion Portals Directory", "http://thehiddenwiki77ff2ks984fks.onion", "Curated directory of privacy-respecting search engines, libraries, and communication tools." };
-        }
-
-        int card_y = stat_y + 22;
-        for (int i = 0; i < 4; i++) {
-            rect_t card = { c->x + 20, card_y, c->w - 40, 56 };
-            surface_rounded_fill(s, &card, 6, RGB(0x16, 0x1B, 0x27));
-            surface_rounded_outline(s, &card, 6, RGB(0x2B, 0x35, 0x48), 1);
-
-            /* Title */
-            text_draw(s, font_bold(), card.x + 12, card.y + 6, cards[i].title, RGB(0x00, 0xD2, 0xFF));
-            /* Onion URL */
-            text_draw(s, font_mono(), card.x + 12, card.y + 22, cards[i].url, RGB(0x2E, 0xCC, 0x71));
-            /* Snippet */
-            text_draw(s, font_ui(), card.x + 12, card.y + 38, cards[i].snippet, RGB(0xA5, 0xB4, 0xCB));
-
-            card_y += 62;
-        }
+        char right[48];
+        if (st->find_on && st->find_count > 0)
+            snprintf(right, sizeof(right), "%d matches - tab %d of %d",
+                     st->find_count, st->active + 1, st->tab_count);
+        else
+            snprintf(right, sizeof(right), "tab %d of %d", st->active + 1,
+                     st->tab_count);
+        text_draw(s, font_ui(), G.status.x + G.status.w - 10 -
+                  text_width(font_ui(), right), G.status.y + 4, right,
+                  TH_TEXT_MUTED);
     }
 }
 
+/* ---- events ------------------------------------------------------------- */
+
 static bool browser_event(wm_window_t *w, const gui_event_t *e) {
-    browser_state_t *st = (browser_state_t *)w->user;
+    br_win_t *st = br_of(w);
     if (!st || !e) return false;
+    br_tab_t *t = br_tab(st);
 
     rect_t c;
     wm_client_screen_rect(w, &c);
+    br_geom_t G;
+    br_geom(&G, &c, st->find_on);
+    st->addr.w.r = G.b_addr;
+    st->find.w.r = G.b_find;
 
-    if (e->type == EV_MOUSE_DOWN) {
-        int mx = e->x, my = e->y;
+    /* Dragging the scroll thumb keeps working across moves and the release. */
+    if (st->sb_drag && (e->type == EV_MOUSE_MOVE || e->type == EV_MOUSE_UP)) {
+        if (t && t->page && t->content_h > G.viewport.h) {
+            rect_t th = br_thumb(&G, t);
+            int travel = G.sb.h - th.h;
+            if (travel > 0) {
+                int ty = e->y - st->sb_grab;
+                if (ty < G.sb.y) ty = G.sb.y;
+                if (ty > G.sb.y + travel) ty = G.sb.y + travel;
+                int sy = (ty - G.sb.y) * (t->content_h - G.viewport.h) / travel;
+                t->scroll_y = sy > 0 ? sy : 0;
+                br_tab_clamp(t, G.viewport.h);
+            }
+        }
+        if (e->type == EV_MOUSE_UP) st->sb_drag = false;
+        wm_invalidate(w);
+        return true;
+    }
 
-        /* Click on Back button */
-        rect_t btn_back = { c.x + 10, c.y + 8, 26, 26 };
-        if (rect_contains_point(&btn_back, mx, my)) {
-            if (st->current_page == PAGE_SEARCH_RESULTS) {
-                st->current_page = PAGE_DUCKDUCKGO;
-                strncpy(st->url, "https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion", sizeof(st->url) - 1);
-            } else {
-                st->current_page = PAGE_DUCKDUCKGO;
+    if (e->type == EV_MOUSE_MOVE) {
+        int hit = br_hit(&G, e->x, e->y);
+        if (hit != st->hover) {
+            st->hover = hit;
+            wm_invalidate(w);
+        }
+        return false;
+    }
+
+    if (e->type == EV_MOUSE_SCROLL) {
+        if (!t || !t->page || !rect_contains_point(&G.viewport, e->x, e->y))
+            return false;
+        int delta = (e->scroll > 0) ? -BR_WHEEL_STEP : BR_WHEEL_STEP;
+        t->scroll_y = ns_page_scroll(t->page, delta);
+        if (t->scroll_y < 0) t->scroll_y = 0;
+        br_tab_clamp(t, G.viewport.h);
+        wm_invalidate(w);
+        return true;
+    }
+
+    if (e->type == EV_MOUSE_DOWN && e->button == 0) {
+        int hit = br_hit(&G, e->x, e->y);
+        st->addr.w.focused = false;
+        st->find.w.focused = false;
+
+        switch (hit) {
+        case BR_HIT_BACK:
+            br_go_back(w, st, t);
+            wm_invalidate(w);
+            return true;
+        case BR_HIT_FWD:
+            br_go_forward(w, st, t);
+            wm_invalidate(w);
+            return true;
+        case BR_HIT_RELOAD:
+            br_reload(w, st, t);
+            return true;
+        case BR_HIT_STOP:
+            br_stop_load(t);
+            return true;
+        case BR_HIT_ADDR:
+            st->addr.w.focused = true;
+            wm_invalidate(w);
+            return true;
+        case BR_HIT_NEWTAB:
+            br_new_tab(w, st);
+            return true;
+        case BR_HIT_FIND:
+            st->find.w.focused = true;
+            wg_event(&st->find.w, e);
+            wm_invalidate(w);
+            return true;
+        case BR_HIT_FINDX:
+            br_find_close(st);
+            return true;
+        case BR_HIT_SB:
+            if (t && t->page && t->content_h > G.viewport.h) {
+                rect_t th = br_thumb(&G, t);
+                st->sb_grab = e->y - th.y;
+                st->sb_drag = true;
+            }
+            wm_invalidate(w);
+            return true;
+        default:
+            break;
+        }
+
+        if (hit >= BR_HIT_TABX && hit < BR_HIT_TABX + BR_MAX_TABS) {
+            br_tab_close(st, hit - BR_HIT_TABX);
+            br_refresh_title(w, st);
+            wm_invalidate(w);
+            return true;
+        }
+        if (hit >= BR_HIT_TAB && hit < BR_HIT_TAB + BR_MAX_TABS) {
+            int idx = hit - BR_HIT_TAB;
+            if (idx < st->tab_count) {
+                st->active = idx;
+                if (t) t->scroll_y = 0;
+                br_refresh_title(w, st);
+                br_addr_sync(st);
             }
             wm_invalidate(w);
             return true;
         }
-
-        /* Click on New Tor Circuit button */
-        rect_t sec_btn = { c.x + c.w - 124, c.y + 8, 114, 26 };
-        if (rect_contains_point(&sec_btn, mx, my)) {
-            st->circuit_id = (st->circuit_id + 1) % 4;
-            wm_invalidate(w);
-            return true;
-        }
-
-        /* Click on Refresh button */
-        rect_t btn_refresh = { c.x + 74, c.y + 8, 26, 26 };
-        if (rect_contains_point(&btn_refresh, mx, my)) {
-            st->circuit_id = (st->circuit_id + 1) % 4;
-            wm_invalidate(w);
-            return true;
-        }
-
-        /* Click on URL input box */
-        int url_x = c.x + 108;
-        int url_w = c.w - 240;
-        rect_t url_box = { url_x, c.y + 6, url_w, 30 };
-        if (rect_contains_point(&url_box, mx, my)) {
-            st->focused_input = 1;
-            wm_invalidate(w);
-            return true;
-        }
-
-        /* Click on Bookmarks Bar */
-        if (my >= c.y + 70 && my <= c.y + 95) {
-            const char *bmarks[] = {
-                "DuckDuckGo (.onion)", "Tor Check", "The Hidden Wiki", "MyOS Privacy Docs"
-            };
-            int bx = c.x + 14;
-            for (int i = 0; i < 4; i++) {
-                int bw = text_width(font_ui(), bmarks[i]) + 14;
-                rect_t bcard = { bx, c.y + 73, bw, 20 };
-                if (rect_contains_point(&bcard, mx, my)) {
-                    st->current_page = (browser_page_t)i;
-                    if (i == 0) strncpy(st->url, "https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion", sizeof(st->url) - 1);
-                    else if (i == 1) strncpy(st->url, "https://check.torproject.org.onion", sizeof(st->url) - 1);
-                    else if (i == 2) strncpy(st->url, "http://thehiddenwiki77ff2ks984fks.onion", sizeof(st->url) - 1);
-                    else strncpy(st->url, "myos://privacy-architecture.onion", sizeof(st->url) - 1);
-                    wm_invalidate(w);
-                    return true;
-                }
-                bx += bw + 8;
-            }
-        }
-
-        /* Click on Search Bar & Search Button (on DuckDuckGo Home page) */
-        if (st->current_page == PAGE_DUCKDUCKGO) {
-            int sb_w = c.w * 65 / 100;
-            int sb_x = c.x + (c.w - sb_w) / 2;
-            int sb_y = c.y + 96 + 38 + 124;
-            rect_t sbox = { sb_x, sb_y, sb_w, 38 };
-            rect_t sbtn = { sb_x + sb_w - 76, sb_y + 5, 70, 28 };
-
-            if (rect_contains_point(&sbtn, mx, my)) {
-                st->current_page = PAGE_SEARCH_RESULTS;
-                strncpy(st->url, "https://duckduckgo.onion/?q=", sizeof(st->url) - 1);
-                strcat(st->url, st->search_query);
-                st->focused_input = 2;
-                wm_invalidate(w);
-                return true;
-            }
-            if (rect_contains_point(&sbox, mx, my)) {
-                st->focused_input = 2;
-                wm_invalidate(w);
+        if (hit == BR_HIT_PAGE && t && t->page) {
+            /* Link click: the render core hit-tests in page coordinates, so
+             * add the current scroll offset. */
+            const char *href = ns_page_link_at(t->page, e->x - G.viewport.x,
+                                               e->y - G.viewport.y + t->scroll_y);
+            if (href && href[0]) {
+                br_go(w, st, t, href, true);
                 return true;
             }
         }
-
-        /* Click on Search Bar & Search Button (on PAGE_SEARCH_RESULTS) */
-        if (st->current_page == PAGE_SEARCH_RESULTS) {
-            int sb_y = c.y + 96 + 10 + 34;
-            rect_t res_sbox = { c.x + 68, sb_y, c.w - 180, 28 };
-            rect_t res_sbtn = { c.x + c.w - 104, sb_y, 84, 28 };
-
-            if (rect_contains_point(&res_sbtn, mx, my)) {
-                strncpy(st->url, "https://duckduckgo.onion/?q=", sizeof(st->url) - 1);
-                strcat(st->url, st->search_query);
-                wm_invalidate(w);
-                return true;
-            }
-            if (rect_contains_point(&res_sbox, mx, my)) {
-                st->focused_input = 2;
-                wm_invalidate(w);
-                return true;
-            }
-
-            /* Click on Search Result Cards */
-            int card_y0 = sb_y + 34 + 22;
-            for (int i = 0; i < 4; i++) {
-                rect_t card = { c.x + 20, card_y0 + i * 62, c.w - 40, 56 };
-                if (rect_contains_point(&card, mx, my)) {
-                    snprintf(st->url, sizeof(st->url), "https://duckduckgo.onion/link?id=%d&q=%s", i + 1, st->search_query);
-                    wm_invalidate(w);
-                    return true;
-                }
-            }
-        }
-
-        st->focused_input = 0;
         wm_invalidate(w);
         return true;
     }
 
     if (e->type == EV_KEY_DOWN) {
-        if (st->focused_input == 2) {
-            /* Typing in search query */
-            if (e->ascii == '\b' || e->keycode == GUIKEY_BACKSPACE) {
-                int len = (int)strlen(st->search_query);
-                if (len > 0) st->search_query[len - 1] = '\0';
+        bool ctrl = (e->modifiers & KMOD_CTRL) != 0;
+
+        if (ctrl) {
+            switch (e->keycode) {
+            case KEY_L:
+                st->addr.w.focused = true;
+                st->find.w.focused = false;
+                wm_invalidate(w);
+                return true;
+            case KEY_T:
+                br_new_tab(w, st);
+                return true;
+            case KEY_W:
+                br_close_tab(st);
+                return true;
+            case KEY_F:
+                br_find_open(st);
+                return true;
+            default:
+                break;
+            }
+        }
+        if (e->keycode == KEY_F5) {
+            br_reload(w, st, t);
+            return true;
+        }
+
+        if (st->addr.w.focused) {
+            if (e->keycode == GUIKEY_ESCAPE || e->keycode == GUIKEY_TAB) {
+                st->addr.w.focused = false;
                 wm_invalidate(w);
                 return true;
             }
-            if (e->ascii == '\r' || e->ascii == '\n') {
-                /* Execute search -> navigate to DuckDuckGo search results */
-                st->current_page = PAGE_SEARCH_RESULTS;
-                strncpy(st->url, "https://duckduckgo.onion/?q=", sizeof(st->url) - 1);
-                strcat(st->url, st->search_query);
+            if (e->ascii == '\r' || e->keycode == GUIKEY_ENTER) {
+                br_go(w, st, t, wg_textfield_text(&st->addr), true);
+                return true;
+            }
+            if (wg_event(&st->addr.w, e)) {
                 wm_invalidate(w);
                 return true;
             }
-            if (e->ascii >= 32 && e->ascii <= 126) {
-                int len = (int)strlen(st->search_query);
-                if (len < MAX_SEARCH_LEN - 2) {
-                    st->search_query[len] = (char)e->ascii;
-                    st->search_query[len + 1] = '\0';
-                }
-                wm_invalidate(w);
+        }
+
+        if (st->find_on && st->find.w.focused) {
+            if (e->keycode == GUIKEY_ESCAPE) {
+                br_find_close(st);
                 return true;
             }
-        } else if (st->focused_input == 1) {
-            /* Typing in URL bar */
-            if (e->ascii == '\b' || e->keycode == GUIKEY_BACKSPACE) {
-                int len = (int)strlen(st->url);
-                if (len > 0) st->url[len - 1] = '\0';
-                wm_invalidate(w);
+            if (e->ascii == '\r' || e->keycode == GUIKEY_ENTER) {
+                br_find_run(st);
                 return true;
             }
-            if (e->ascii == '\r' || e->ascii == '\n') {
-                if (strstr(st->url, "?q=") || strstr(st->url, "search")) {
-                    char *q = strstr(st->url, "?q=");
-                    if (q) {
-                        strncpy(st->search_query, q + 3, sizeof(st->search_query) - 1);
-                        st->search_query[sizeof(st->search_query) - 1] = '\0';
-                    }
-                    st->current_page = PAGE_SEARCH_RESULTS;
-                } else if (strstr(st->url, "check")) st->current_page = PAGE_TOR_CHECK;
-                else if (strstr(st->url, "wiki")) st->current_page = PAGE_HIDDEN_WIKI;
-                else if (strstr(st->url, "myos")) st->current_page = PAGE_MYOS_DOCS;
-                else st->current_page = PAGE_DUCKDUCKGO;
-                st->focused_input = 0;
-                wm_invalidate(w);
-                return true;
-            }
-            if (e->ascii >= 32 && e->ascii <= 126) {
-                int len = (int)strlen(st->url);
-                if (len < MAX_URL_LEN - 2) {
-                    st->url[len] = (char)e->ascii;
-                    st->url[len + 1] = '\0';
-                }
-                wm_invalidate(w);
+            if (wg_event(&st->find.w, e)) {
+                br_find_run(st);
                 return true;
             }
         }
@@ -579,28 +891,165 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
     return false;
 }
 
+/* ---- menu bar ----------------------------------------------------------- */
+
+static wm_window_t *br_menu_win(void) {
+    if (!g_br_win || !br_alive(g_br_win)) return NULL;
+    return g_br_win;
+}
+
+static void br_menu_new_tab(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    wm_window_t *win = br_menu_win();
+    if (!win || !g_br) return;
+    br_new_tab(win, g_br);
+    br_invalidate();
+}
+
+static void br_menu_close_tab(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    if (!g_br) return;
+    br_close_tab(g_br);
+}
+
+static void br_menu_quit(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    if (g_br_win) wm_destroy(g_br_win);
+    g_br_win = NULL;
+    desktop_set_menu_bar(NULL, NULL);
+}
+
+static void br_menu_back(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    wm_window_t *win = br_menu_win();
+    if (!win || !g_br) return;
+    br_go_back(win, g_br, br_tab(g_br));
+    br_invalidate();
+}
+
+static void br_menu_forward(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    wm_window_t *win = br_menu_win();
+    if (!win || !g_br) return;
+    br_go_forward(win, g_br, br_tab(g_br));
+    br_invalidate();
+}
+
+static void br_menu_reload(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    wm_window_t *win = br_menu_win();
+    if (!win || !g_br) return;
+    br_reload(win, g_br, br_tab(g_br));
+    br_invalidate();
+}
+
+static void br_menu_stop(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    if (!g_br) return;
+    br_stop_load(br_tab(g_br));
+}
+
+static void br_menu_find(wg_widget_t *w, void *user) {
+    (void)w; (void)user;
+    br_find_open(g_br);
+}
+
+static void br_build_menus(void) {
+    wg_menubar_init(&g_br_bar, rect_make(0, 0, 1, WM_MENUBAR_H));
+
+    wg_menu_t *m = &g_br_file_menu;
+    m->title = "File";
+    m->item_count = 0;
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "New Tab", "Ctrl+T", false, false, true, NULL, br_menu_new_tab, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "Close Tab", "Ctrl+W", false, false, true, NULL, br_menu_close_tab, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "", NULL, true, false, true, NULL, NULL, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "Quit", NULL, false, false, true, NULL, br_menu_quit, NULL };
+    wg_menubar_add(&g_br_bar, "File", m);
+
+    m = &g_br_go_menu;
+    m->title = "Go";
+    m->item_count = 0;
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "Back", NULL, false, false, true, NULL, br_menu_back, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "Forward", NULL, false, false, true, NULL, br_menu_forward, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "Reload", "F5", false, false, true, NULL, br_menu_reload, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "Stop", NULL, false, false, true, NULL, br_menu_stop, NULL };
+    wg_menubar_add(&g_br_bar, "Go", m);
+
+    m = &g_br_view_menu;
+    m->title = "View";
+    m->item_count = 0;
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "Find in Page", "Ctrl+F", false, false, true, NULL, br_menu_find, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "", NULL, true, false, true, NULL, NULL, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "Zoom In", "Ctrl+=", false, false, false, NULL, NULL, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "Zoom Out", NULL, false, false, false, NULL, NULL, NULL };
+    m->items[m->item_count++] = (wg_menu_item_t){
+        "Actual Size", "Ctrl+0", false, false, false, NULL, NULL, NULL };
+    wg_menubar_add(&g_br_bar, "View", m);
+}
+
+/* ---- entry points ------------------------------------------------------- */
+
 void app_open_browser(void) {
-    wm_window_t *w = wm_create("Browser", 130, 80, 680, 510);
-    if (!w) return;
-    browser_state_t *st = kzalloc(sizeof(browser_state_t));
-    if (!st) { wm_destroy(w); return; }
+    if (br_alive(g_br_win)) {
+        wm_focus(g_br_win);
+        wm_raise(g_br_win);
+        return;
+    }
 
-    strncpy(st->url, "https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion", sizeof(st->url) - 1);
-    st->current_page = PAGE_DUCKDUCKGO;
-    st->circuit_id = 0;
-    st->focused_input = 2; /* focus search bar by default */
+    /* The previous window is gone (the WM's close button runs no hook), so
+     * reclaim its tabs before taking a new state. */
+    if (g_br) {
+        br_state_free(g_br);
+        g_br = NULL;
+    }
 
+    br_win_t *st = kzalloc(sizeof(br_win_t));
+    if (!st) return;
+    wm_window_t *w = wm_create("MyOS Browser", 120, 48, 760, 560);
+    if (!w) {
+        kfree(st);
+        return;
+    }
+
+    /* The first parse happens before the first paint, so give the layout a
+     * sane width; the first paint re-flows when it differs. */
+    st->view_w = 560;
+    st->view_h = 420;
+    st->hover = BR_HIT_NONE;
+    wg_textfield_init(&st->addr, rect_make(0, 0, 1, 1),
+                      "Enter a URL or a local path", NULL, NULL);
+    wg_textfield_init(&st->find, rect_make(0, 0, 1, 1), "Find in page", NULL, NULL);
+
+    g_br = st;
+    g_br_win = w;
     w->user = st;
     w->paint = browser_paint;
     w->event = browser_event;
+
+    br_build_menus();
+    desktop_set_menu_bar(w, &g_br_bar);
+
+    br_tab_t *t = br_tab_new(st);
+    if (t) br_load(w, st, t, BR_START_URL, false);
+    br_refresh_title(w, st);
+    wm_invalidate(w);
 }
 
 void app_open_browser_url(const char *url) {
     app_open_browser();
-    wm_window_t *w = wm_find("Tor Browser — Onion Network");
-    if (w && w->user && url) {
-        browser_state_t *st = (browser_state_t *)w->user;
-        strncpy(st->url, url, sizeof(st->url) - 1);
-        st->url[sizeof(st->url) - 1] = '\0';
-    }
+    if (!g_br_win || !g_br || !br_alive(g_br_win) || !url || !url[0]) return;
+    br_tab_t *t = br_tab(g_br);
+    if (t) br_go(g_br_win, g_br, t, url, true);
 }
