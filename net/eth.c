@@ -2,6 +2,7 @@
 #include "net.h"
 #include "arp.h"
 #include "ip.h"
+#include "byteorder.h"
 #include "../lib/printf.h"
 #include "../lib/string.h"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
@@ -15,11 +16,11 @@ int eth_send(uint8_t *payload, uint16_t len, uint16_t ethertype) {
     uint8_t frame[1500];
     eth_header_t *hdr = (eth_header_t *)frame;
     memcpy(hdr->src, my_mac, 6);
-    hdr->type = ethertype;
+    hdr->type = htons(ethertype);
     if (ethertype == ETH_TYPE_IP && len >= sizeof(ip_hdr_t)) {
         ip_hdr_t *ip = (ip_hdr_t *)payload;
         uint8_t mac[6];
-        if (arp_resolve(ip->dst_addr, mac) == 0) {
+        if (arp_resolve(ntohl(ip->dst_addr), mac) == 0) {
             memcpy(hdr->dest, mac, 6);
         } else {
             memset(hdr->dest, 0xFF, 6);
@@ -36,7 +37,7 @@ int eth_recv(uint8_t *buf, uint16_t max_len) {
     if ((size_t)len < sizeof(eth_header_t)) return 0;
     eth_header_t *hdr = (eth_header_t *)frame;
     uint16_t payload_len = len - sizeof(eth_header_t);
-    if (hdr->type == ETH_TYPE_ARP) {
+    if (ntohs(hdr->type) == ETH_TYPE_ARP) {
         arp_handle_packet(frame + sizeof(eth_header_t), payload_len);
         return 0;
     }

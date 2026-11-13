@@ -119,8 +119,26 @@ int virtio_net_send(uint8_t *data, uint16_t len) {
     sg.addr = paging_get_physical((uint64_t)(uintptr_t)g_tx_buffer);
     sg.len = len + VIRTIO_NET_HDRLEN;
     sg.flags = 0;
-    virtqueue_add_buf(g_net_dev->queues[1], &sg, 1, 0);
+    int id = virtqueue_add_buf(g_net_dev->queues[1], &sg, 1, 0);
     virtqueue_kick(g_net_dev, 1);
+
+    /* Wait for the device to consume the buffer before returning: QEMU reads
+     * the TX descriptor in an asynchronous bottom half, so a second send that
+     * reused g_tx_buffer immediately would corrupt the in-flight frame (the
+     * device then transmits a mix of both frames - seen in pcap captures as
+     * header-only duplicate frames). Poll the used ring; the IRQ handler
+     * drains it too when interrupts are on, so this exits promptly. */
+    for (int spin = 0; spin < 2000000; spin++) {
+        uint32_t ulen;
+        int done = virtqueue_get_buf(g_net_dev->queues[1], &ulen);
+        if (done >= 0) {
+            if (done != id) {
+                /* Keep accounting sane if the ring wrapped past `id`. */
+                virtqueue_release_buf(g_net_dev->queues[1], (uint16_t)done);
+            }
+            break;
+        }
+    }
     return len;
 }
 

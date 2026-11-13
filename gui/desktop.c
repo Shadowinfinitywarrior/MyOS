@@ -986,7 +986,7 @@ static void draw_app_tile(uint32_t *bb, int stride, int x, int y, int size, int 
             bg_top = RGB(0x1E, 0x24, 0x2F); bg_bot = RGB(0x10, 0x14, 0x1C);
             border_col = RGB(0x38, 0x44, 0x56);
             break;
-        case 1: /* Tor Browser */
+        case 1: /* NetSurf Browser */
             bg_top = RGB(0x1A, 0x8A, 0xCC); bg_bot = RGB(0x0E, 0x4B, 0x80);
             border_col = RGB(0x40, 0xB5, 0xF5);
             break;
@@ -1030,7 +1030,7 @@ static void draw_app_tile(uint32_t *bb, int stride, int x, int y, int size, int 
             px(bb, stride, cx + 1 + i, cy + 4, cur_col);
             px(bb, stride, cx + 1 + i, cy + 5, cur_col);
         }
-    } else if (app_idx == 1) { /* Tor Browser Globe */
+    } else if (app_idx == 1) { /* NetSurf Browser Globe */
         color_t gl_col = RGB(0xFF, 0xFF, 0xFF);
         rect_t disc = { cx - 9, cy - 9, 18, 18 };
         draw_round_rect(bb, stride, &disc, 9, gl_col, 255);
@@ -1329,7 +1329,7 @@ static void draw_left_nav(uint32_t *bb, int stride) {
     rect_t top_g = { lnav_x + 8, lnav_y + 2, lnav_w - 16, 1 };
     draw_rect_aa(bb, stride, &top_g, RGB(255, 255, 255), 130);
 
-    /* 6 Nav Slots: Home, Apps, Terminal, Files, Tor Browser, Settings */
+    /* 6 Nav Slots: Home, Apps, Terminal, Files, NetSurf Browser, Settings */
     int slot_h = lnav_h / 6;
     for (int i = 0; i < 6; i++) {
         int iy = lnav_y + i * slot_h;
@@ -1381,7 +1381,7 @@ static void draw_left_nav(uint32_t *bb, int stride) {
                 draw_round_rect(bb, stride, &ftab, 1, RGB(43, 126, 245), 255);
                 break;
             }
-            case 4: { /* Tor Browser (Shield/Globe) */
+            case 4: { /* NetSurf Browser (Shield/Globe) */
                 rect_t disc = { cx - 7, cy - 7, 14, 14 };
                 draw_round_rect(bb, stride, &disc, 7, RGB(35, 155, 230), 255);
                 rect_t inn = { cx - 5, cy - 5, 10, 10 };
@@ -1458,7 +1458,7 @@ static void draw_dock(uint32_t *bb, int stride) {
                 draw_round_rect(bb, stride, &tbox, 4, RGB(22, 28, 38), 255);
                 break;
             }
-            case 3: { /* Tor Browser */
+            case 3: { /* NetSurf Browser */
                 rect_t gbody = { cx - 10, cy - 10, 20, 20 };
                 draw_round_rect(bb, stride, &gbody, 8, RGB(26, 138, 204), 255);
                 break;

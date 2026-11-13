@@ -42,10 +42,16 @@ int dns_resolve(const char *hostname, uint32_t *out_ip) {
     query[offset++] = 0x01;
     int ret = udp_send(dns_server, 12345, 53, query, offset);
     if (ret < 0) return -1;
+    /* The reply arrives asynchronously (slirp forwards it to the host
+     * resolver), so poll with a bound: udp_recv itself is non-blocking. */
     uint8_t resp[512];
     uint32_t src_ip;
     uint16_t src_port;
-    int len = udp_recv(resp, sizeof(resp), &src_ip, &src_port);
+    int len = -1;
+    for (int spin = 0; spin < 4000000; spin++) {
+        len = udp_recv(resp, sizeof(resp), &src_ip, &src_port);
+        if (len > 0) break;
+    }
     if (len <= 0 || len < 12) return -1;
     if (resp[0] != (id >> 8) || resp[1] != (id & 0xFF)) return -1;
     if ((resp[2] & 0x80) == 0) return -1;

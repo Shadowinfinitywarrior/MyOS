@@ -103,6 +103,8 @@ void kprintf(const char *fmt, ...) {
         fmt++;
     }
     __builtin_va_end(args);
+    /* One batched VGA mirror repaint per printf instead of per character. */
+    screen_sync_vga();
 }
 
 int kputchar(int c) {

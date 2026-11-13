@@ -212,6 +212,17 @@ int http_client_get(const char *host, uint32_t ip, int port, const char *path, c
         tcp_close(sock);
         return -1;
     }
+    /* tcp_connect only queues the SYN: the state machine advances inside
+     * tcp_recv, so pump it until the handshake completes before sending. */
+    for (int spin = 0; spin < 8000000; spin++) {
+        if (tcp_is_established(sock)) break;
+        uint8_t scratch[32];
+        tcp_recv(sock, scratch, sizeof(scratch));
+    }
+    if (!tcp_is_established(sock)) {
+        tcp_close(sock);
+        return -1;
+    }
     http_request_t req;
     memset(&req, 0, sizeof(req));
     strcpy(req.method, "GET");
@@ -229,13 +240,18 @@ int http_client_get(const char *host, uint32_t ip, int port, const char *path, c
     }
     tcp_send(sock, (uint8_t *)req_buf, req_len);
     int total = 0;
+    int idle = 0;
     while (total < resp_size - 1) {
         int n = tcp_recv(sock, (uint8_t *)(resp_buf + total), resp_size - 1 - total);
-        if (n <= 0) break;
-        total += n;
-        /* Keep reading until the declared body is complete, not just the
-         * headers: header_len + Content-Length is the full message size. */
-        if (http_body_complete(resp_buf, total)) break;
+        if (n > 0) {
+            total += n;
+            idle = 0;
+            /* Keep reading until the declared body is complete, not just the
+             * headers: header_len + Content-Length is the full message size. */
+            if (http_body_complete(resp_buf, total)) break;
+        } else if (++idle > 4000000) {
+            break;  /* bounded wait: a segment may still be in flight */
+        }
     }
     resp_buf[total] = '\0';
     tcp_close(sock);

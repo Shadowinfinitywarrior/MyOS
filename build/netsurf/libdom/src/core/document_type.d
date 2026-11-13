@@ -1,0 +1,68 @@
+build/netsurf/libdom/src/core/document_type.o: \
+ netsurf-all-3.11/libdom/src/core/document_type.c \
+ netsurf-all-3.11/imgcompat/include/assert.h \
+ netsurf-all-3.11/imgcompat/include/stdlib.h \
+ netsurf-all-3.11/imgcompat/include/stddef.h \
+ netsurf-all-3.11/libdom/src/core/string.h \
+ netsurf-all-3.11/libdom/include/dom/core/string.h \
+ netsurf-all-3.11/imgcompat/include/inttypes.h \
+ netsurf-all-3.11/imgcompat/include/stdint.h \
+ netsurf-all-3.11/libwapcaplet/include/libwapcaplet/libwapcaplet.h \
+ netsurf-all-3.11/imgcompat/include/sys/types.h \
+ netsurf-all-3.11/imgcompat/include/stdbool.h \
+ netsurf-all-3.11/libdom/include/dom/functypes.h \
+ netsurf-all-3.11/libdom/include/dom/core/exceptions.h \
+ netsurf-all-3.11/libdom/src/core/document_type.h \
+ netsurf-all-3.11/libdom/include/dom/core/document_type.h \
+ netsurf-all-3.11/libdom/include/dom/core/node.h \
+ netsurf-all-3.11/libdom/include/dom/events/event_target.h \
+ netsurf-all-3.11/libdom/src/core/namednodemap.h \
+ netsurf-all-3.11/libdom/include/dom/core/namednodemap.h \
+ netsurf-all-3.11/libdom/include/dom/inttypes.h \
+ netsurf-all-3.11/libdom/src/core/node.h \
+ netsurf-all-3.11/libdom/src/events/event_target.h \
+ netsurf-all-3.11/libdom/include/dom/core/document.h \
+ netsurf-all-3.11/libdom/include/dom/core/implementation.h \
+ netsurf-all-3.11/libdom/include/dom/events/document_event.h \
+ netsurf-all-3.11/libdom/include/dom/events/event.h \
+ netsurf-all-3.11/libdom/include/dom/events/mutation_event.h \
+ netsurf-all-3.11/libdom/include/dom/events/event_listener.h \
+ netsurf-all-3.11/libdom/src/events/dispatch.h \
+ netsurf-all-3.11/libdom/src/utils/list.h \
+ netsurf-all-3.11/libdom/src/events/mutation_event.h \
+ netsurf-all-3.11/libdom/src/events/event.h \
+ netsurf-all-3.11/libdom/src/utils/utils.h \
+ netsurf-all-3.11/libdom/src/utils/namespace.h
+netsurf-all-3.11/imgcompat/include/assert.h:
+netsurf-all-3.11/imgcompat/include/stdlib.h:
+netsurf-all-3.11/imgcompat/include/stddef.h:
+netsurf-all-3.11/libdom/src/core/string.h:
+netsurf-all-3.11/libdom/include/dom/core/string.h:
+netsurf-all-3.11/imgcompat/include/inttypes.h:
+netsurf-all-3.11/imgcompat/include/stdint.h:
+netsurf-all-3.11/libwapcaplet/include/libwapcaplet/libwapcaplet.h:
+netsurf-all-3.11/imgcompat/include/sys/types.h:
+netsurf-all-3.11/imgcompat/include/stdbool.h:
+netsurf-all-3.11/libdom/include/dom/functypes.h:
+netsurf-all-3.11/libdom/include/dom/core/exceptions.h:
+netsurf-all-3.11/libdom/src/core/document_type.h:
+netsurf-all-3.11/libdom/include/dom/core/document_type.h:
+netsurf-all-3.11/libdom/include/dom/core/node.h:
+netsurf-all-3.11/libdom/include/dom/events/event_target.h:
+netsurf-all-3.11/libdom/src/core/namednodemap.h:
+netsurf-all-3.11/libdom/include/dom/core/namednodemap.h:
+netsurf-all-3.11/libdom/include/dom/inttypes.h:
+netsurf-all-3.11/libdom/src/core/node.h:
+netsurf-all-3.11/libdom/src/events/event_target.h:
+netsurf-all-3.11/libdom/include/dom/core/document.h:
+netsurf-all-3.11/libdom/include/dom/core/implementation.h:
+netsurf-all-3.11/libdom/include/dom/events/document_event.h:
+netsurf-all-3.11/libdom/include/dom/events/event.h:
+netsurf-all-3.11/libdom/include/dom/events/mutation_event.h:
+netsurf-all-3.11/libdom/include/dom/events/event_listener.h:
+netsurf-all-3.11/libdom/src/events/dispatch.h:
+netsurf-all-3.11/libdom/src/utils/list.h:
+netsurf-all-3.11/libdom/src/events/mutation_event.h:
+netsurf-all-3.11/libdom/src/events/event.h:
+netsurf-all-3.11/libdom/src/utils/utils.h:
+netsurf-all-3.11/libdom/src/utils/namespace.h:

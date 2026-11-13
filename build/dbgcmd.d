@@ -7,7 +7,8 @@ build/dbgcmd.o: kernel/dbgcmd.c kernel/timer.h kernel/../include/types.h \
  kernel/../gui/surface.h kernel/../gui/blit.h kernel/../gui/rect.h \
  kernel/../gui/../include/types.h kernel/../gui/text.h \
  kernel/../gui/input.h kernel/../gui/desktop.h kernel/../gui/wm.h \
- kernel/../gui/login.h kernel/../lib/printf.h
+ kernel/../gui/login.h kernel/../gui/nscore.h kernel/../kernel/heap.h \
+ kernel/../kernel/../include/types.h kernel/../lib/printf.h
 kernel/timer.h:
 kernel/../include/types.h:
 kernel/../include/dbgcmd.h:
@@ -28,4 +29,7 @@ kernel/../gui/input.h:
 kernel/../gui/desktop.h:
 kernel/../gui/wm.h:
 kernel/../gui/login.h:
+kernel/../gui/nscore.h:
+kernel/../kernel/heap.h:
+kernel/../kernel/../include/types.h:
 kernel/../lib/printf.h:

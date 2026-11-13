@@ -62,6 +62,7 @@ static int devconsole_write(vfs_node_t *n, uint32_t off, uint32_t sz, const void
     const char *p = (const char *)buf;
     for (uint32_t i = 0; i < sz; i++)
         screen_putchar(p[i]);
+    screen_sync_vga();
     return sz;
 }
 

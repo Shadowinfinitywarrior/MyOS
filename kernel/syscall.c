@@ -221,6 +221,7 @@ static int32_t sys_write(uint64_t fd, uint64_t buf_ptr, uint64_t count,
                 vtty_write(cv, (const char *)bounce, (int)n);
             } else {
                 for (uint32_t i = 0; i < n; i++) screen_putchar(bounce[i]);
+                screen_sync_vga();
             }
             total += n;
             continue;
@@ -319,7 +320,7 @@ static int32_t sys_putchar(uint64_t c, uint64_t a2, uint64_t a3,
     process_t *proc = process_get_current();
     vtty_t *cv = proc ? (proc->vtty ? proc->vtty : console_boot()) : NULL;
     if (cv) vtty_putc(cv, (char)c);
-    else    screen_putchar((char)c);
+    else  { screen_putchar((char)c); screen_sync_vga(); }
     return 0;
 }
 

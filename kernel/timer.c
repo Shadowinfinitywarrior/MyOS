@@ -56,11 +56,33 @@ void timer_init(uint32_t frequency) {
     apic_init();
     isr_register_handler(32, timer_callback);
     volatile uint32_t *apic = (volatile uint32_t *)0xFEE00000;
-    apic[APIC_TIMER_DIV/4] = 0x03;
-    uint32_t count = timer_frequency_hz;
-    apic[APIC_TIMER_INIT/4] = count;
-    apic[APIC_LVT_TIMER/4] = 0x20 | (1 << 17);
-    kprintf("[TIMER] APIC timer initialized at %u Hz (approx)\n", frequency);
+
+    /* Calibrate the LAPIC timer against PIT channel 0. The LAPIC counts at
+     * the (divided) bus clock, not at 1 kHz, so a raw initial count of
+     * `frequency` fires ~60x too fast: every kernel timeout (ARP cache, TCP
+     * retransmits, sleep()) then expires a fraction of its intended real
+     * time. Measure how many LAPIC ticks fit in a 10 ms PIT window instead. */
+    outb(0x43, 0x30);                     /* ch0, access lobyte/hibyte, mode 0 */
+    outb(0x40, 0xB4);
+    outb(0x40, 0x2E);                     /* 11932 counts ~= 9.999 ms */
+    apic[APIC_TIMER_DIV/4] = 0x03;        /* divide by 16 */
+    apic[APIC_LVT_TIMER/4] = 1u << 16;    /* masked, one-shot */
+    apic[APIC_TIMER_INIT/4] = 0xFFFFFFFFu;
+    /* Mode 0: OUT sits LOW while the counter runs and goes HIGH at terminal
+     * count. Wait for HIGH — the old code waited for LOW and so exited on the
+     * very first read-back, measuring a near-zero window and flooring per_ms. */
+    uint16_t status = 0;
+    for (int guard = 0; guard < 100000000 && !(status & 0x80); guard++) {
+        outb(0x43, 0xE2);                 /* read-back: status of ch0 */
+        status = inb(0x40);
+    }
+    uint32_t ticks_in_10ms = 0xFFFFFFFFu - apic[APIC_TIMER_CUR/4];
+    uint32_t per_ms = ticks_in_10ms / 10;
+    if (per_ms < 100) per_ms = 100;       /* sanity floor */
+    apic[APIC_LVT_TIMER/4] = 0x20 | (1 << 17);  /* vector 32, periodic */
+    apic[APIC_TIMER_INIT/4] = per_ms;
+    kprintf("[TIMER] APIC timer calibrated: %u counts/ms -> %u Hz\n",
+            per_ms, timer_frequency_hz);
 }
 
 static inline uint64_t current_ticks(void) {
@@ -81,9 +103,9 @@ void timer_sleep(uint32_t ms) {
 }
 
 uint32_t timer_get_ms(void) {
-    uint64_t t = timer_snapshot_ticks();
-    uint64_t ms = t * 1000ULL / timer_frequency_hz;
-    return (uint32_t)ms;
+    /* The LAPIC timer is calibrated and armed periodic at timer_frequency_hz,
+     * so ticks map linearly: 1 ms == frequency_hz / 1000 ticks. */
+    return (uint32_t)timer_get_ms64();
 }
 
 uint64_t timer_get_ms64(void) {

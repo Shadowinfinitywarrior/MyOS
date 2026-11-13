@@ -123,16 +123,21 @@ void kernel_main_64(void){
     process_init();
     scheduler_init();
 
+    /* Interrupts must be live before init_phase8(): its device probes and the
+     * DHCP discover poll deadlines against timer ticks, and with IF=0 the
+     * LAPIC counter never advances, so every wait loop spins forever. The
+     * scheduler is not started yet, so a tick only runs scheduler_tick() on
+     * the idle context. */
+    sti();
+
     init_phase8();
     serial_write('3');
     serial_write('\n');
-    
+
     screen_write("Desktop init complete\n");
     serial_write('4');
     serial_write('\n');
-    
-    /* Enable interrupts and start scheduler */
-    sti();
+
     serial_write('5');
     serial_write('\n');
 

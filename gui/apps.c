@@ -1101,10 +1101,10 @@ static void about_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     y = p1.y + 36;
     char fb_mode[48];
     fb_mode_string(fb_mode, sizeof(fb_mode));
-    y = kv_line(s, y, "Architecture", "x86-64 Long Mode (UP)", p1.x + 14, p1.w - 28);
+    y = kv_line(s, y, "Architecture", "x86-64 Long Mode", p1.x + 14, p1.w - 28);
     y = kv_line(s, y, "Memory & Paging", "Higher-Half Paged COW", p1.x + 14, p1.w - 28);
     y = kv_line(s, y, "Display Engine", fb_mode, p1.x + 14, p1.w - 28);
-    y = kv_line(s, y, "Mouse Engine", "PS/2 200Hz Sample Rate", p1.x + 14, p1.w - 28);
+    y = kv_line(s, y, "Mouse Engine", "PS/2 Mouse", p1.x + 14, p1.w - 28);
 
     y = p1.y + p1.h + 12;
     rect_t p2 = { c->x + 16, y, c->w - 32, 126 };
@@ -3558,7 +3558,7 @@ static void settings_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
         y += 20;
         text_draw(s, font_ui(), card.x + 20, y, "- 60 FPS Compositor frame pacing enabled", TH_TEXT_SECONDARY);
         y += 18;
-        text_draw(s, font_ui(), card.x + 20, y, "- 4x Subpixel Anti-Aliased rounded rect rasterizer", TH_TEXT_SECONDARY);
+        text_draw(s, font_ui(), card.x + 20, y, "- 4x Subpixel coverage rasterizer", TH_TEXT_SECONDARY);
         y += 18;
         text_draw(s, font_ui(), card.x + 20, y, "- Hardware Double-buffering with LFB zero-tear copy", TH_TEXT_SECONDARY);
     } else if (st->tab == 1) {

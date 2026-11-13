@@ -54,12 +54,12 @@ void net_poll(void) {
     uint16_t payload_len = len - sizeof(eth_header_t);
     uint8_t *payload = frame + sizeof(eth_header_t);
 
-    if (eth->type == ETH_TYPE_ARP) {
+    if (ntohs(eth->type) == ETH_TYPE_ARP) {
         arp_handle_packet(payload, payload_len);
         return;
     }
 
-    if (eth->type != ETH_TYPE_IP) return;
+    if (ntohs(eth->type) != ETH_TYPE_IP) return;
 
     if ((size_t)payload_len < sizeof(ip_hdr_t)) return;
     ip_hdr_t *ip = (ip_hdr_t *)payload;
@@ -67,7 +67,7 @@ void net_poll(void) {
     uint16_t ip_payload_len = payload_len - sizeof(ip_hdr_t);
 
     if (ip->protocol == IPV4_PROTO_ICMP) {
-        icmp_handle_packet(ip_payload, ip_payload_len, ip->src_addr);
+        icmp_handle_packet(ip_payload, ip_payload_len, ntohl(ip->src_addr));
     } else if (ip->protocol == IPV4_PROTO_UDP) {
         if ((size_t)ip_payload_len >= sizeof(udp_hdr_t)) {
             udp_hdr_t *udp = (udp_hdr_t *)ip_payload;
@@ -79,7 +79,7 @@ void net_poll(void) {
                 uint16_t payload_len = udp_len - sizeof(udp_hdr_t);
                 // Deliver to socket layer
                 extern void udp_rx_callback(uint32_t, uint16_t, uint16_t, uint8_t *, uint16_t);
-                udp_rx_callback(ip->src_addr, src_port, dst_port, udp_payload, payload_len);
+                udp_rx_callback(ntohl(ip->src_addr), src_port, dst_port, udp_payload, payload_len);
             }
         }
     }

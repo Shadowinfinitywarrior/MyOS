@@ -16,9 +16,11 @@ build/gui/apps.o: gui/apps.c gui/apps.h gui/wm.h gui/surface.h gui/blit.h \
  gui/../drivers/virtio_blk.h gui/../drivers/driver.h \
  gui/../drivers/../include/myosinfo.h \
  gui/../drivers/../include/spinlock.h gui/../kernel/power_net.h \
- gui/../drivers/keyboard.h gui/desktop.h gui/widgets/widget.h gui/rect.h \
- gui/surface.h gui/text.h gui/widgets/../input.h gui/../kernel/pkg.h \
- gui/../kernel/../fs/vfs.h
+ gui/../drivers/keyboard.h gui/desktop.h gui/login.h gui/widgets/widget.h \
+ gui/rect.h gui/surface.h gui/text.h gui/widgets/../input.h \
+ gui/../net/dhcp.h gui/../net/../include/system.h gui/../net/net.h \
+ gui/../net/../include/types.h gui/../drivers/virtio_net.h \
+ gui/../kernel/pkg.h gui/../kernel/../fs/vfs.h
 gui/apps.h:
 gui/wm.h:
 gui/surface.h:
@@ -68,10 +70,16 @@ gui/../drivers/../include/spinlock.h:
 gui/../kernel/power_net.h:
 gui/../drivers/keyboard.h:
 gui/desktop.h:
+gui/login.h:
 gui/widgets/widget.h:
 gui/rect.h:
 gui/surface.h:
 gui/text.h:
 gui/widgets/../input.h:
+gui/../net/dhcp.h:
+gui/../net/../include/system.h:
+gui/../net/net.h:
+gui/../net/../include/types.h:
+gui/../drivers/virtio_net.h:
 gui/../kernel/pkg.h:
 gui/../kernel/../fs/vfs.h:

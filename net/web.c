@@ -37,17 +37,35 @@ int web_fetch(const char *url, char *result_buf, int result_size) {
         strcpy(path, "/");
     }
     // Remove port if present
+    int port = HTTP_PORT;
     char *colon = strchr(host, ':');
-    if (colon) *colon = '\0';
-    uint32_t ip;
-    if (dns_resolve(host, &ip) < 0) {
+    if (colon) {
+        *colon = '\0';
+        int p = 0;
+        for (const char *q = colon + 1; *q >= '0' && *q <= '9'; q++) p = p * 10 + (*q - '0');
+        if (p > 0 && p < 65536) port = p;
+    }
+    /* Literal dotted-quad hosts skip the resolver entirely. */
+    uint32_t ip = 0;
+    bool is_literal = true;
+    const char *q = host;
+    int octet = 0, nval = 0;
+    while (*q) {
+        if (*q >= '0' && *q <= '9') { octet = octet * 10 + (*q - '0'); nval++; }
+        else if (*q == '.') {
+            if (nval == 0 || octet > 255) { is_literal = false; break; }
+            ip = (ip << 8) | (uint32_t)octet; octet = 0; nval = 0;
+        } else { is_literal = false; break; }
+        q++;
+    }
+    if (is_literal && nval > 0 && octet <= 255 && *host) {
+        ip = (ip << 8) | (uint32_t)octet;
+    } else {
+        is_literal = false;
+    }
+    if (!is_literal && dns_resolve(host, &ip) < 0) {
         snprintf(result_buf, result_size, "Failed to resolve host: %s", host);
         return -1;
-    }
-    int port = (strncmp(url, "https://", 8) == 0) ? HTTPS_PORT : HTTP_PORT;
-    // For HTTPS, we'd need TLS - not implemented; try HTTP on same host if different
-    if (port == HTTPS_PORT) {
-        port = HTTP_PORT; // fallback for stub
     }
     return http_client_get(host, ip, port, path, result_buf, result_size);
 }

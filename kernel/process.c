@@ -114,7 +114,8 @@ process_t *process_create_kernel(const char *name, void (*entry)(void)) {
     return proc;
 }
 
-process_t *process_create_user(const char *name, const uint8_t *elf_data, uint64_t elf_size) {
+static process_t *process_create_user_inner(const char *name, const uint8_t *elf_data,
+                                            uint64_t elf_size) {
     process_t *proc = alloc_process();
     if (!proc) return NULL;
 
@@ -195,6 +196,19 @@ process_t *process_create_user(const char *name, const uint8_t *elf_data, uint64
     scheduler_add(proc);
 
     kprintf("[PROC] Created user process '%s' (PID %d, entry=0x%08X)\n", name, proc->pid, entry_point);
+    return proc;
+}
+
+/* Process creation switches the active page directory to the new address space
+ * while mapping the stack and ELF. A timer tick landing in that window would
+ * scheduler_schedule() into another process, which would then run under the
+ * half-built directory and fault at its own user addresses. Creation is short,
+ * so hold interrupts across the whole build. */
+process_t *process_create_user(const char *name, const uint8_t *elf_data, uint64_t elf_size) {
+    uint64_t flags = read_eflags();
+    cli();
+    process_t *proc = process_create_user_inner(name, elf_data, elf_size);
+    if (flags & 0x200) sti();
     return proc;
 }
 

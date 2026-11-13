@@ -1,0 +1,44 @@
+build/netsurf/libdom/src/events/mutation_event.o: \
+ netsurf-all-3.11/libdom/src/events/mutation_event.c \
+ netsurf-all-3.11/imgcompat/include/stdlib.h \
+ netsurf-all-3.11/imgcompat/include/stddef.h \
+ netsurf-all-3.11/libdom/src/events/mutation_event.h \
+ netsurf-all-3.11/libdom/include/dom/events/mutation_event.h \
+ netsurf-all-3.11/imgcompat/include/stdbool.h \
+ netsurf-all-3.11/libdom/include/dom/core/exceptions.h \
+ netsurf-all-3.11/libdom/include/dom/core/string.h \
+ netsurf-all-3.11/imgcompat/include/inttypes.h \
+ netsurf-all-3.11/imgcompat/include/stdint.h \
+ netsurf-all-3.11/libwapcaplet/include/libwapcaplet/libwapcaplet.h \
+ netsurf-all-3.11/imgcompat/include/sys/types.h \
+ netsurf-all-3.11/imgcompat/include/assert.h \
+ netsurf-all-3.11/libdom/include/dom/functypes.h \
+ netsurf-all-3.11/libdom/src/events/event.h \
+ netsurf-all-3.11/libdom/include/dom/core/document.h \
+ netsurf-all-3.11/libdom/include/dom/core/implementation.h \
+ netsurf-all-3.11/libdom/include/dom/events/document_event.h \
+ netsurf-all-3.11/libdom/include/dom/core/node.h \
+ netsurf-all-3.11/libdom/include/dom/events/event_target.h \
+ netsurf-all-3.11/libdom/include/dom/events/event.h \
+ netsurf-all-3.11/libdom/src/utils/list.h
+netsurf-all-3.11/imgcompat/include/stdlib.h:
+netsurf-all-3.11/imgcompat/include/stddef.h:
+netsurf-all-3.11/libdom/src/events/mutation_event.h:
+netsurf-all-3.11/libdom/include/dom/events/mutation_event.h:
+netsurf-all-3.11/imgcompat/include/stdbool.h:
+netsurf-all-3.11/libdom/include/dom/core/exceptions.h:
+netsurf-all-3.11/libdom/include/dom/core/string.h:
+netsurf-all-3.11/imgcompat/include/inttypes.h:
+netsurf-all-3.11/imgcompat/include/stdint.h:
+netsurf-all-3.11/libwapcaplet/include/libwapcaplet/libwapcaplet.h:
+netsurf-all-3.11/imgcompat/include/sys/types.h:
+netsurf-all-3.11/imgcompat/include/assert.h:
+netsurf-all-3.11/libdom/include/dom/functypes.h:
+netsurf-all-3.11/libdom/src/events/event.h:
+netsurf-all-3.11/libdom/include/dom/core/document.h:
+netsurf-all-3.11/libdom/include/dom/core/implementation.h:
+netsurf-all-3.11/libdom/include/dom/events/document_event.h:
+netsurf-all-3.11/libdom/include/dom/core/node.h:
+netsurf-all-3.11/libdom/include/dom/events/event_target.h:
+netsurf-all-3.11/libdom/include/dom/events/event.h:
+netsurf-all-3.11/libdom/src/utils/list.h:

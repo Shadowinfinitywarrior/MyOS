@@ -85,23 +85,25 @@ void tcp_on_ack(tcp_sock_internal_t *sock, uint32_t ack, uint32_t window) {
     }
 }
 
+/* Same big-endian one's-complement sum as net/udp.c: the TCP pseudo header is
+ * materialised in wire order so the sum matches the packet's on-wire bytes. */
 static uint16_t tcp_checksum(uint32_t src_ip, uint32_t dst_ip, uint8_t *pkt, uint16_t len) {
     uint32_t sum = 0;
-    sum += (src_ip >> 16) & 0xFFFF;
-    sum += src_ip & 0xFFFF;
-    sum += (dst_ip >> 16) & 0xFFFF;
-    sum += dst_ip & 0xFFFF;
-    sum += IPV4_PROTO_TCP;
-    sum += len;
-    uint16_t *w = (uint16_t *)pkt;
-    for (int i = 0; i < len/2; i++) {
-        sum += w[i];
+    uint8_t ph[12];
+    uint32_t s = htonl(src_ip), d = htonl(dst_ip);
+    memcpy(ph, &s, 4);
+    memcpy(ph + 4, &d, 4);
+    ph[8] = 0;
+    ph[9] = IPV4_PROTO_TCP;
+    uint16_t l = htons(len);
+    memcpy(ph + 10, &l, 2);
+    for (int i = 0; i < 12; i += 2) sum += ((uint32_t)ph[i] << 8) | ph[i + 1];
+    for (uint16_t i = 0; i + 1 < len; i += 2) {
+        sum += ((uint32_t)pkt[i] << 8) | pkt[i + 1];
     }
-    if (len & 1) {
-        sum += ((uint8_t *)pkt)[len-1] << 8;
-    }
+    if (len & 1) sum += (uint32_t)pkt[len - 1] << 8;
     while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
-    return ~sum & 0xFFFF;
+    return (uint16_t)~sum & 0xFFFF;
 }
 
 static tcp_sock_internal_t *tcp_socket_alloc(void) {
@@ -144,7 +146,7 @@ static void tcp_send_syn(tcp_sock_internal_t *sock, uint32_t seq) {
     hdr->window = htons(sock->rcv_wnd);
     hdr->checksum = 0;
     hdr->urg_ptr = 0;
-    hdr->checksum = tcp_checksum(sock->local_ip, sock->remote_ip, pkt, sizeof(tcp_hdr_t));
+    hdr->checksum = htons(tcp_checksum(sock->local_ip, sock->remote_ip, pkt, sizeof(tcp_hdr_t)));
     ip_send(sock->remote_ip, IPV4_PROTO_TCP, pkt, sizeof(tcp_hdr_t));
 }
 
@@ -160,7 +162,7 @@ static void tcp_send_synack(tcp_sock_internal_t *sock) {
     hdr->window = htons(sock->rcv_wnd);
     hdr->checksum = 0;
     hdr->urg_ptr = 0;
-    hdr->checksum = tcp_checksum(sock->local_ip, sock->remote_ip, pkt, sizeof(tcp_hdr_t));
+    hdr->checksum = htons(tcp_checksum(sock->local_ip, sock->remote_ip, pkt, sizeof(tcp_hdr_t)));
     ip_send(sock->remote_ip, IPV4_PROTO_TCP, pkt, sizeof(tcp_hdr_t));
 }
 
@@ -176,7 +178,7 @@ static void tcp_send_ack(tcp_sock_internal_t *sock) {
     hdr->window = htons(sock->rcv_wnd);
     hdr->checksum = 0;
     hdr->urg_ptr = 0;
-    hdr->checksum = tcp_checksum(sock->local_ip, sock->remote_ip, pkt, sizeof(tcp_hdr_t));
+    hdr->checksum = htons(tcp_checksum(sock->local_ip, sock->remote_ip, pkt, sizeof(tcp_hdr_t)));
     ip_send(sock->remote_ip, IPV4_PROTO_TCP, pkt, sizeof(tcp_hdr_t));
 }
 
@@ -192,7 +194,7 @@ static void tcp_send_fin(tcp_sock_internal_t *sock) {
     hdr->window = htons(sock->rcv_wnd);
     hdr->checksum = 0;
     hdr->urg_ptr = 0;
-    hdr->checksum = tcp_checksum(sock->local_ip, sock->remote_ip, pkt, sizeof(tcp_hdr_t));
+    hdr->checksum = htons(tcp_checksum(sock->local_ip, sock->remote_ip, pkt, sizeof(tcp_hdr_t)));
     ip_send(sock->remote_ip, IPV4_PROTO_TCP, pkt, sizeof(tcp_hdr_t));
 }
 
@@ -231,6 +233,12 @@ int tcp_socket(void) {
         }
     }
     return -1;
+}
+
+int tcp_is_established(int sockfd) {
+    if (sockfd < 3 || sockfd >= 3 + TCP_MAX_SOCKETS) return 0;
+    int idx = sockfd - 3;
+    return tcp_sockets[idx].in_use && tcp_sockets[idx].state == TCP_ESTABLISHED;
 }
 
 int tcp_bind(int sockfd, uint32_t ip, uint16_t port) {
@@ -295,9 +303,27 @@ int tcp_connect(int sockfd, uint32_t ip, uint16_t port) {
     
     tcp_sock_internal_t *sock = &tcp_sockets[idx];
     if (sock->state != TCP_CLOSED) return -1;
-    
+
+    /* Ephemeral source port: the same port space binding uses, but picked
+     * automatically so connect() works without an explicit bind. */
+    if (sock->local_port == 0) {
+        static uint16_t next_ephemeral = 49152;
+        for (int tries = 0; tries < 16384; tries++) {
+            uint16_t p = next_ephemeral++;
+            bool used = false;
+            for (int j = 0; j < TCP_MAX_SOCKETS; j++) {
+                if (tcp_sockets[j].in_use && tcp_sockets[j].local_port == p) { used = true; break; }
+            }
+            if (!used) { sock->local_port = p; break; }
+        }
+        if (sock->local_port == 0) return -1;
+    }
+
     sock->remote_ip = ntohl(ip);
     sock->remote_port = ntohs(port);
+    /* The source address for routing/checksums: without it the TCP pseudo
+     * header sums 0.0.0.0 and every peer drops the segment. */
+    sock->local_ip = ip_get_my_ip();
     sock->iss = tcp_seq_counter++;
     sock->seq = sock->iss;
     sock->ack = 0;
@@ -332,7 +358,7 @@ int tcp_send(int sockfd, const void *data, uint16_t len) {
     hdr->checksum = 0;
     hdr->urg_ptr = 0;
     memcpy(pkt + sizeof(tcp_hdr_t), data, len);
-    hdr->checksum = tcp_checksum(sock->local_ip, sock->remote_ip, pkt, sizeof(tcp_hdr_t) + len);
+    hdr->checksum = htons(tcp_checksum(sock->local_ip, sock->remote_ip, pkt, sizeof(tcp_hdr_t) + len));
     
     int ret = ip_send(sock->remote_ip, IPV4_PROTO_TCP, pkt, sizeof(tcp_hdr_t) + len);
     if (ret < 0) return -1;

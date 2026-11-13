@@ -13,6 +13,12 @@ static uint8_t col = 0x0F;
 static int cursor_x = 0;
 static int cursor_y = 0;
 static vtty_t *console;
+/* The VGA mirror is expensive: repainting all 40x100 cells costs ~100k
+ * instructions, so doing it per printed character throttled the whole boot
+ * to a handful of characters per second. Instead mark the mirror dirty and
+ * repaint at batching boundaries (kprintf end, screen_write end, console
+ * write end) via screen_sync_vga(). */
+static bool vga_dirty = false;
 
 static inline uint16_t entry(char c, uint8_t color){ return (uint16_t)c | ((uint16_t)color<<8); }
 static inline void serial_putc(char c){
@@ -66,9 +72,10 @@ void screen_putchar(char c){
     serial_putc(c);
     if (console) {
         vtty_putc(console, c);
-        /* The first 80x25 cells are mirrored to VGA so the text console stays
-         * authoritative for a headless boot. */
-        vtty_render_vga(console);
+        /* The VGA text mirror follows the boot vtty so the text console stays
+         * authoritative for a headless boot, but the repaint is deferred to a
+         * batching boundary (see vga_dirty). */
+        vga_dirty = true;
         cursor_x = console->cx;
         cursor_y = console->cy;
     } else {
@@ -88,7 +95,10 @@ void screen_putchar(char c){
 }
 
 void screen_sync_vga(void){
-    if (console) vtty_render_vga(console);
+    if (console && vga_dirty) {
+        vtty_render_vga(console);
+        vga_dirty = false;
+    }
 }
 
 int screen_get_cursor_x(void){ return cursor_x; }
@@ -102,4 +112,4 @@ void screen_set_cursor(int x, int y){
     if (console) vtty_move(console, x, y);
 }
 
-void screen_write(const char *s){ while(*s) screen_putchar(*s++); }
+void screen_write(const char *s){ while(*s) screen_putchar(*s++); screen_sync_vga(); }
