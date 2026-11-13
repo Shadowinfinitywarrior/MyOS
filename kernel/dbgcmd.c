@@ -20,6 +20,9 @@
 #include "../gui/login.h"
 #include "../gui/nscore.h"
 #include "../kernel/heap.h"
+#include "../kernel/pmm.h"
+#include "../kernel/process.h"
+#include "../kernel/vtty.h"
 #include "../lib/printf.h"
 
 /* gui/nsfetch.c - fetch layer for the render core (Phase 6, M2). */
@@ -43,7 +46,18 @@ static uint32_t last_periodic_ms;
 static void cmd_help(void) {
     kprintf("[DBG] commands: dbfb framebuffer | dbwin windows | dbtime frame time |"
             " dbgon/dbgoff periodic frame log | fbmode WxH switch display mode |"
-            " dbgunlock | browse /path-or-url | netstat | fetch http://host/path\n");
+            " dbmem heap/pmm/proc stats | dbgunlock | browse /path-or-url |"
+            " netstat | fetch http://host/path\n");
+}
+
+static void cmd_dbmem(void) {
+    size_t used = 0, free = 0;
+    heap_stats(&used, &free);
+    kprintf("[MEM] heap_used=%uK heap_free=%uK pmm_free=%llu/%llu pages procs=%u vttys=%d\n",
+            (unsigned)(used / 1024), (unsigned)(free / 1024),
+            (unsigned long long)pmm_get_free_pages(),
+            (unsigned long long)pmm_get_total_pages(),
+            (unsigned)process_count(), vtty_count());
 }
 
 /* Minimal "600x480" parser (no libc stdio in the freestanding kernel). */
@@ -210,6 +224,7 @@ static void cmd_dbtime(void) {
 
 static void dbg_exec(const char *cmd) {
     if (strcmp(cmd, "dbfb") == 0)        cmd_dbfb();
+    else if (strcmp(cmd, "dbmem") == 0)  cmd_dbmem();
     else if (strcmp(cmd, "dbwin") == 0)  cmd_dbwin();
     else if (strcmp(cmd, "dbtime") == 0) cmd_dbtime();
     else if (strncmp(cmd, "fbmode ", 7) == 0) cmd_fbmode(cmd + 7);

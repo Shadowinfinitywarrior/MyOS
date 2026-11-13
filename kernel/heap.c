@@ -127,6 +127,28 @@ void *kzalloc(size_t size) {
     return ptr;
 }
 
+/* Walk the block chain that partitions [HEAP_BASE, next_free_addr) and total
+ * the payload of used and free blocks. Used by the dbgcmd memory readout to
+ * spot per-open leaks: a clean open/close cycle returns the same numbers. */
+void heap_stats(size_t *used_bytes, size_t *free_bytes) {
+    if (used_bytes) *used_bytes = 0;
+    if (free_bytes) *free_bytes = 0;
+    uint64_t if_bit = heap_enter();
+    heap_ensure_init();
+    block_t *blk = (block_t *)HEAP_BASE;
+    while ((uintptr_t)blk < (uintptr_t)next_free_addr &&
+           blk->magic == HEAP_MAGIC) {
+        size_t data = (size_t)(blk->total_pages - 1) * PAGE_SIZE;
+        if (blk->state == BLOCK_USED) {
+            if (used_bytes) *used_bytes += data;
+        } else {
+            if (free_bytes) *free_bytes += data;
+        }
+        blk = (block_t *)((uintptr_t)blk + (size_t)blk->total_pages * PAGE_SIZE);
+    }
+    heap_exit(if_bit);
+}
+
 void kfree(void *ptr) {
     if (!ptr) return;
     block_t *blk = (block_t *)((uintptr_t)ptr - PAGE_SIZE);

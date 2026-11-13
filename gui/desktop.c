@@ -2556,6 +2556,13 @@ void desktop_tick(void) {
                 notif_center_toggle();
                 continue;
             }
+            /* Super+L: lock the session (same path as the tray Lock button). */
+            if ((ev.modifiers & KMOD_META) && ev.keycode == KEY_L) {
+                tray_close_all();
+                notif_center_open = false;
+                login_lock();
+                continue;
+            }
             if ((ev.modifiers & KMOD_ALT) && ev.keycode == KEY_TAB) {
                 if (ev.modifiers & KMOD_SHIFT) wm_cycle_prev();
                 else wm_cycle_next();
