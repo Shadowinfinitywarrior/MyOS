@@ -424,6 +424,23 @@ static void term_service(void) {
     }
 }
 
+/* Closing a terminal window frees the per-window state and returns the vty
+ * slot to the pool. Without this, the VTTY_MAX-slot array is exhausted after a
+ * handful of terminals (every later open fails) and the window state leaks on
+ * each close. Process teardown itself is left to console_release_vtty: the
+ * shell bound to this vty is repointed at the boot console so it cannot write
+ * into a slot the next terminal reuses. */
+static void term_on_close(wm_window_t *w) {
+    term_window_t *t = term_of(w);
+    if (!t) return;
+    vtty_t *v = t->vty;
+    console_release_vtty(v);
+    vtty_free(v);
+    t->vty = NULL;
+    kfree(t);
+    w->user = NULL;
+}
+
 wm_window_t *term_open(const char *title) {
     wm_window_t *w = wm_create(title, 112, 55, 490, 460);
     if (!w) return NULL;
@@ -434,6 +451,7 @@ wm_window_t *term_open(const char *title) {
     w->user = t;
     w->paint = term_paint;
     w->event = term_event;
+    w->on_close = term_on_close;
     term_attach(w, vtty_alloc(title ? "term" : "term"));
     return w;
 }
@@ -442,7 +460,7 @@ wm_window_t *term_open_shell(void) {
     wm_window_t *w = term_open("MyOS Terminal");
     if (!w) return NULL;
     vtty_t *v = term_vty_of(w);
-    if (!v) { wm_destroy(w); return NULL; }
+    if (!v) { wm_close(w); return NULL; }
 
     /* Compute terminal columns from window client area so the banner and
      * all output fit within the visible width. The window is 490px wide

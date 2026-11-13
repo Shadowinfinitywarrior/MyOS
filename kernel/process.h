@@ -137,6 +137,8 @@ void       process_block(process_t *proc);
 void       process_unblock(process_t *proc);
 process_t *process_get_current(void);
 process_t *process_get_by_pid(pid_t pid);
+/* Rebind every process controlling vty `from` onto `to` (terminal teardown). */
+void process_rebind_vtty(struct vtty *from, struct vtty *to);
 pid_t      process_fork(registers_t *frame);
 int        process_exec(const char *path, const char **argv);
 int        process_wait(pid_t pid, int *status);

@@ -1778,6 +1778,15 @@ void desktop_set_menu_bar(void *win, void *bar) {
     if (bar) wg_menubar_activate((wg_menubar_t *)bar);
 }
 
+/* Called by wm_destroy: a window that hosts the desktop menu bar takes the bar
+ * with it, so the shell never paints or routes events through a freed window. */
+void desktop_clear_menu_bar_for(wm_window_t *w) {
+    if (g_menu_bar_win == w) {
+        g_menu_bar_win = NULL;
+        g_menu_bar = NULL;
+    }
+}
+
 static void draw_menu_bar_bb(uint32_t *bb, int stride, surface_t *s) {
     (void)bb; (void)stride;
     if (!g_menu_bar_win || !g_menu_bar) return;
@@ -2554,7 +2563,7 @@ void desktop_tick(void) {
             }
             if ((ev.modifiers & KMOD_ALT) && ev.keycode == KEY_F4) {
                 wm_window_t *f = wm_focused();
-                if (f) wm_destroy(f);
+                if (f) wm_close(f);
                 continue;
             }
         }

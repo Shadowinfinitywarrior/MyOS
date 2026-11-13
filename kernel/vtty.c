@@ -433,6 +433,15 @@ void console_bind_pid(int pid, vtty_t *v) {
     if (p && v) p->vtty = v;
 }
 
+/* Detach every process still pointed at `v`, sending it back to the boot
+ * console. Called when a terminal window closes: the vty slot returns to the
+ * pool and may be handed to the next window, so a stale p->vtty would route a
+ * shell's output into somebody else's terminal. */
+void console_release_vtty(vtty_t *v) {
+    if (!v) return;
+    process_rebind_vtty(v, boot_console);
+}
+
 vtty_t *console_for_current(void) {
     process_t *p = process_get_current();
     if (p && p->vtty) return p->vtty;

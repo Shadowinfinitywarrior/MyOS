@@ -5,6 +5,9 @@
 #include "../kernel/timer.h"
 #include "../drivers/framebuffer.h"
 
+/* gui/desktop.c drops the desktop menu bar when its host window closes. */
+void desktop_clear_menu_bar_for(wm_window_t *w);
+
 /* ---- state -------------------------------------------------------------- */
 
 static wm_window_t *windows[WM_MAX_WINDOWS];   /* back == topmost (z order) */
@@ -148,6 +151,8 @@ void wm_destroy(wm_window_t *w) {
     int idx = -1;
     for (int i = 0; i < win_count; i++) if (windows[i] == w) { idx = i; break; }
     if (idx < 0) return;
+    /* The desktop menu bar must not outlive the window that hosts it. */
+    desktop_clear_menu_bar_for(w);
     if (focus == w) {
         /* Focus falls to the window underneath, or the new topmost. */
         focus = (idx > 0) ? windows[idx - 1] : NULL;
@@ -398,7 +403,7 @@ bool wm_handle_event(const gui_event_t *e) {
         hit_t hit = hit_test(w, e->x, e->y, &edge);
         switch (hit) {
             case HIT_CLOSE:
-                wm_destroy(w);
+                wm_close(w);
                 return true;
             case HIT_MIN:
                 wm_window_damage(w);

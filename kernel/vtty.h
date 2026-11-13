@@ -119,6 +119,8 @@ vtty_t   *console_boot(void);
 /* Bind the calling process to a vty (its console fds follow from here). */
 void      console_bind_current(vtty_t *v);
 void      console_bind_pid(int pid, vtty_t *v);
+/* Rebind every process using `v` back to the boot console (terminal teardown). */
+void      console_release_vtty(vtty_t *v);
 
 /* Render a vty to the VGA text buffer (the serial console path). */
 void      vtty_render_vga(vtty_t *v);

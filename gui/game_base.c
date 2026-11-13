@@ -242,7 +242,7 @@ void game_bind(game_t *g, wm_window_t *w) {
 void game_request_quit(game_t *g) {
     if (!g || !g->win) return;
     g->quit = true;
-    wm_destroy(g->win);
+    wm_close(g->win);
 }
 
 /* One frame of simulation + repaint for a live window. */

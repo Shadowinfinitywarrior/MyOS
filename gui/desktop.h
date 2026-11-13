@@ -23,6 +23,8 @@ typedef struct app_entry {
 void desktop_init(int w, int h);
 void desktop_set_screen(int w, int h);
 void desktop_set_menu_bar(void *win, void *bar);
+/* Drop the menu bar when its host window is destroyed (called by the WM). */
+void desktop_clear_menu_bar_for(wm_window_t *w);
 #define WM_MENUBAR_H 24
 void desktop_shutdown(void);
 

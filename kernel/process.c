@@ -496,6 +496,18 @@ int process_wait(pid_t pid, int *status) {
     }
 }
 
+/* Rebind every process whose controlling vty is `from` onto `to`. Used when a
+ * terminal window closes and its vty slot returns to the pool: without it the
+ * shell would keep writing into a slot the next terminal reuses. */
+void process_rebind_vtty(struct vtty *from, struct vtty *to) {
+    if (!from) return;
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        process_t *p = &process_table[i];
+        if (p->state == PROC_UNUSED) continue;
+        if (p->vtty == from) p->vtty = to;
+    }
+}
+
 int process_kill(pid_t pid, int signal) {
     if (signal != 9) return -EINVAL;   /* Only SIGKILL supported for now */
 

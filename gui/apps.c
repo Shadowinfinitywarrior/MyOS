@@ -970,6 +970,13 @@ static bool files_event(wm_window_t *w, const gui_event_t *e) {
     return false;
 }
 
+static void files_on_close(wm_window_t *w) {
+    files_state_t *st = (files_state_t *)w->user;
+    if (!st) return;
+    kfree(st);
+    w->user = NULL;
+}
+
 void app_open_files(void) {
     wm_window_t *w = wm_create("Files — Storage & Package Manager", 160, 120, 560, 400);
     if (!w) return;
@@ -984,6 +991,7 @@ void app_open_files(void) {
     w->user = st;
     w->paint = files_paint;
     w->event = files_event;
+    w->on_close = files_on_close;
     /* Host the right-click menu: the bar itself has no tabs and stays blank,
      * but the desktop paints and routes the open menu stack through it. */
     wg_menubar_init(&files_bar, rect_make(0, 0, 1, WM_MENUBAR_H));
@@ -1323,6 +1331,13 @@ static bool sysinfo_event(wm_window_t *w, const gui_event_t *e) {
     return false;
 }
 
+static void sysinfo_on_close(wm_window_t *w) {
+    sysinfo_state_t *st = (sysinfo_state_t *)w->user;
+    if (!st) return;
+    kfree(st);
+    w->user = NULL;
+}
+
 void app_open_sysinfo(void) {
     wm_window_t *w = wm_create("System Monitor", 220, 120, 520, 460);
     if (!w) return;
@@ -1332,6 +1347,7 @@ void app_open_sysinfo(void) {
     w->user = st;
     w->paint = sysinfo_paint;
     w->event = sysinfo_event;
+    w->on_close = sysinfo_on_close;
 }
 
 /* ---- Calculator ---------------------------------------------------------- */
@@ -1618,12 +1634,19 @@ static bool calc_event(wm_window_t *w, const gui_event_t *e) {
             return true;
         }
         if (e->keycode == GUIKEY_ESCAPE) {
-            wm_destroy(w);
+            wm_close(w);
             return true;
         }
     }
 
     return false;
+}
+
+static void calc_on_close(wm_window_t *w) {
+    calc_state_t *st = (calc_state_t *)w->user;
+    if (!st) return;
+    kfree(st);
+    w->user = NULL;
 }
 
 void app_open_calculator(void) {
@@ -1638,6 +1661,7 @@ void app_open_calculator(void) {
     w->user = st;
     w->paint = calc_paint;
     w->event = calc_event;
+    w->on_close = calc_on_close;
 }
 
 /* ---- Text Editor / Notepad ----------------------------------------------- */
@@ -3171,11 +3195,18 @@ static bool player_event(wm_window_t *w, const gui_event_t *e) {
     }
 
     if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
-        wm_destroy(w);
+        wm_close(w);
         return true;
     }
 
     return false;
+}
+
+static void player_on_close(wm_window_t *w) {
+    player_state_t *st = (player_state_t *)w->user;
+    if (!st) return;
+    kfree(st);
+    w->user = NULL;
 }
 
 void app_open_player(void) {
@@ -3188,6 +3219,7 @@ void app_open_player(void) {
     w->user = st;
     w->paint = player_paint;
     w->event = player_event;
+    w->on_close = player_on_close;
 }
 
 /* ---- Settings / Control Center ------------------------------------------- */
@@ -3889,7 +3921,7 @@ static bool settings_event(wm_window_t *w, const gui_event_t *e) {
     }
 
     if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
-        wm_destroy(w);
+        wm_close(w);
         return true;
     }
 
@@ -3923,6 +3955,13 @@ static bool settings_event(wm_window_t *w, const gui_event_t *e) {
     return false;
 }
 
+static void settings_on_close(wm_window_t *w) {
+    settings_state_t *st = (settings_state_t *)w->user;
+    if (!st) return;
+    kfree(st);
+    w->user = NULL;
+}
+
 void app_open_settings(void) {
     wm_window_t *w = wm_create("Settings & Control Center", 160, 80, 660, 520);
     if (!w) return;
@@ -3932,6 +3971,7 @@ void app_open_settings(void) {
     w->user = st;
     w->paint = settings_paint;
     w->event = settings_event;
+    w->on_close = settings_on_close;
 
     wg_init(&st->appear_root, rect_make(0, 0, 1, 1));
     wg_label_init(&st->mode_label, rect_make(0, 0, 1, 1), st->mode_text, TH_TEXT_PRIMARY);
@@ -4131,10 +4171,17 @@ static bool cal_event(wm_window_t *w, const gui_event_t *e) {
     }
 
     if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
-        wm_destroy(w);
+        wm_close(w);
         return true;
     }
     return false;
+}
+
+static void cal_on_close(wm_window_t *w) {
+    cal_state_t *st = (cal_state_t *)w->user;
+    if (!st) return;
+    kfree(st);
+    w->user = NULL;
 }
 
 void app_open_calendar(void) {
@@ -4160,6 +4207,7 @@ void app_open_calendar(void) {
     w->user = st;
     w->paint = cal_paint;
     w->event = cal_event;
+    w->on_close = cal_on_close;
 }
 
 /* ---- Network Manager App ------------------------------------------------ */
@@ -4251,7 +4299,7 @@ static bool net_event(wm_window_t *w, const gui_event_t *e) {
     }
 
     if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
-        wm_destroy(w);
+        wm_close(w);
         return true;
     }
     return false;
@@ -4349,7 +4397,7 @@ static bool power_event(wm_window_t *w, const gui_event_t *e) {
     }
 
     if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
-        wm_destroy(w);
+        wm_close(w);
         return true;
     }
     return false;
@@ -4544,10 +4592,17 @@ static bool shot_event(wm_window_t *w, const gui_event_t *e) {
     }
 
     if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
-        wm_destroy(w);
+        wm_close(w);
         return true;
     }
     return false;
+}
+
+static void shot_on_close(wm_window_t *w) {
+    shot_state_t *st = (shot_state_t *)w->user;
+    if (!st) return;
+    kfree(st);
+    w->user = NULL;
 }
 
 void app_open_screenshot(void) {
@@ -4565,6 +4620,7 @@ void app_open_screenshot(void) {
     w->user = st;
     w->paint = shot_paint;
     w->event = shot_event;
+    w->on_close = shot_on_close;
 }
 
 /* ---- Notes ---------------------------------------------------------------- */
@@ -4916,7 +4972,7 @@ static bool notes_event(wm_window_t *w, const gui_event_t *e) {
 
     if (e->type == EV_KEY_DOWN) {
         if (e->keycode == GUIKEY_ESCAPE) {
-            wm_destroy(w);
+            wm_close(w);
             return true;
         }
         if ((e->modifiers & KMOD_CTRL) && e->keycode == KEY_S) {
@@ -4979,6 +5035,13 @@ static bool notes_event(wm_window_t *w, const gui_event_t *e) {
     return false;
 }
 
+static void notes_on_close(wm_window_t *w) {
+    notes_state_t *st = (notes_state_t *)w->user;
+    if (!st) return;
+    kfree(st);
+    w->user = NULL;
+}
+
 void app_open_notes(void) {
     wm_window_t *existing = wm_find("Notes");
     if (existing) {
@@ -5013,6 +5076,7 @@ void app_open_notes(void) {
     w->user = st;
     w->paint = notes_paint;
     w->event = notes_event;
+    w->on_close = notes_on_close;
 }
 
 /* ---- Disk Usage ----------------------------------------------------------- */
@@ -5233,10 +5297,17 @@ static bool du_event(wm_window_t *w, const gui_event_t *e) {
     }
 
     if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
-        wm_destroy(w);
+        wm_close(w);
         return true;
     }
     return false;
+}
+
+static void du_on_close(wm_window_t *w) {
+    du_state_t *st = (du_state_t *)w->user;
+    if (!st) return;
+    kfree(st);
+    w->user = NULL;
 }
 
 void app_open_diskusage(void) {
@@ -5254,6 +5325,7 @@ void app_open_diskusage(void) {
     w->user = st;
     w->paint = du_paint;
     w->event = du_event;
+    w->on_close = du_on_close;
 }
 
 /* ---- Package Manager ----------------------------------------------------- */
@@ -5541,7 +5613,7 @@ static bool pkg_event(wm_window_t *w, const gui_event_t *e) {
             wm_invalidate(w);
             return true;
         }
-        wm_destroy(w);
+        wm_close(w);
         return true;
     }
     return false;
