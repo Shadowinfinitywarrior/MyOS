@@ -270,21 +270,23 @@ static void map_bar(uint8_t bus,uint8_t slot,uint8_t func,uint8_t bar){
 static int probe_pci_modern(uint16_t pci_device,uint32_t expect_dev_id){
     pci_dev_info_t info;
     if(!pci_find_device(VIRTIO_PCI_VENDOR,pci_device,&info)) return -1;
-    virtio_pci_cap_t common,notify,devcfg;
+    virtio_pci_cap_t common,notify,devcfg,isr;
     int co=find_virtio_cap(info.loc.bus,info.loc.slot,info.loc.func,VIRTIO_PCI_CAP_COMMON_CFG,&common);
     int no=find_virtio_cap(info.loc.bus,info.loc.slot,info.loc.func,VIRTIO_PCI_CAP_NOTIFY_CFG,&notify);
     int dco=find_virtio_cap(info.loc.bus,info.loc.slot,info.loc.func,VIRTIO_PCI_CAP_DEVICE_CFG,&devcfg);
+    int iso=find_virtio_cap(info.loc.bus,info.loc.slot,info.loc.func,VIRTIO_PCI_CAP_ISR_CFG,&isr);
     if(co<0||no<0||dco<0){ kprintf("[VIRTIO] pci %04x missing caps (c=%d n=%d d=%d)\n",pci_device,co,no,dco); return -1; }
-    if(common.bar>5||notify.bar>5||devcfg.bar>5){ kprintf("[VIRTIO] pci %04x bad cap bar\n",pci_device); return -1; }
+    if(common.bar>5||notify.bar>5||devcfg.bar>5||(iso>=0&&isr.bar>5)){ kprintf("[VIRTIO] pci %04x bad cap bar\n",pci_device); return -1; }
     uint64_t common_base=pci_bar_addr(info.loc.bus,info.loc.slot,info.loc.func,common.bar);
     uint64_t notify_base=pci_bar_addr(info.loc.bus,info.loc.slot,info.loc.func,notify.bar);
     uint64_t devcfg_base=pci_bar_addr(info.loc.bus,info.loc.slot,info.loc.func,devcfg.bar);
+    uint64_t isr_base=iso>=0?pci_bar_addr(info.loc.bus,info.loc.slot,info.loc.func,isr.bar):0;
     if(!common_base){ kprintf("[VIRTIO] pci %04x common bar unassigned\n",pci_device); return -1; }
     uint32_t cmd=pci_read_cfg16(info.loc.bus,info.loc.slot,info.loc.func,0x04);
     cmd|=(uint16_t)(0x1|0x2|0x4);
     pci_write_cfg(info.loc.bus,info.loc.slot,info.loc.func,0x04,cmd);
     for(uint8_t b=0;b<6;b++){
-        if(b==common.bar||b==notify.bar||b==devcfg.bar) map_bar(info.loc.bus,info.loc.slot,info.loc.func,b);
+        if(b==common.bar||b==notify.bar||b==devcfg.bar||(iso>=0&&b==isr.bar)) map_bar(info.loc.bus,info.loc.slot,info.loc.func,b);
     }
     uint32_t mult=pci_read_cfg(info.loc.bus,info.loc.slot,info.loc.func,(uint8_t)(no+16));
     if(ndev>=MAX_VDEV){ kprintf("[VIRTIO] table full\n"); return -1; }
@@ -295,6 +297,7 @@ static int probe_pci_modern(uint16_t pci_device,uint32_t expect_dev_id){
     d->common=(volatile virtio_pci_common_cfg_t*)(uintptr_t)(common_base+common.offset);
     d->notify=(volatile uint8_t*)(uintptr_t)(notify_base+notify.offset);
     d->devcfg=(volatile uint8_t*)(uintptr_t)(devcfg_base+devcfg.offset);
+    d->isr=(iso>=0&&isr_base)?(volatile uint8_t*)(uintptr_t)(isr_base+isr.offset):NULL;
     d->notify_mult=mult?mult:4;
     d->devcfg_len=devcfg.length;
     d->transitional=(pci_device>=0x1000&&pci_device<=0x103F)?1:0;

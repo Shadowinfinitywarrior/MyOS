@@ -43,7 +43,7 @@ static uint32_t last_periodic_ms;
 static void cmd_help(void) {
     kprintf("[DBG] commands: dbfb framebuffer | dbwin windows | dbtime frame time |"
             " dbgon/dbgoff periodic frame log | fbmode WxH switch display mode |"
-            " dbgunlock | browse /path-or-url\n");
+            " dbgunlock | browse /path-or-url | netstat | fetch http://host/path\n");
 }
 
 /* Minimal "600x480" parser (no libc stdio in the freestanding kernel). */
@@ -103,6 +103,52 @@ static void cmd_dbwin(void) {
                 (w->flags & WF_MINIMIZED) ? " minimized" : "",
                 (w->flags & WF_MAXIMIZED) ? " maximized" : "");
     }
+}
+
+static void cmd_netstat(void) {
+    extern uint32_t dhcp_get_ip(void);
+    uint32_t ip = dhcp_get_ip();
+    if (ip == 0) {
+        kprintf("[NET] no DHCP lease\n");
+        return;
+    }
+    kprintf("[NET] ip=%u.%u.%u.%u dns=10.0.2.3\n",
+            (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
+            (ip >> 8) & 0xFF, ip & 0xFF);
+}
+
+static void cmd_fetch(const char *url) {
+    if (!url || !url[0]) {
+        kprintf("[FETCH] usage: fetch http://host/path\n");
+        return;
+    }
+    while (*url == ' ') url++;
+    if (strncmp(url, "http://", 7) != 0) {
+        kprintf("[FETCH] only http:// is supported in this build\n");
+        return;
+    }
+    extern int web_fetch(const char *url, char *result_buf, int result_size);
+    char *buf = (char *)kmalloc(32 * 1024);
+    if (!buf) {
+        kprintf("[FETCH] out of memory\n");
+        return;
+    }
+    int len = web_fetch(url, buf, 32 * 1024 - 1);
+    if (len <= 0) {
+        kprintf("[FETCH] failed (DNS or connect error)\n");
+        kfree(buf);
+        return;
+    }
+    buf[len] = '\0';
+    kprintf("[FETCH] %s -> %d bytes\n", url, len);
+    int lines = 0;
+    for (int i = 0; i < len && lines < 8; i++) {
+        char c = buf[i];
+        serial_write(c);
+        if (c == '\n') lines++;
+    }
+    serial_write('\n');
+    kfree(buf);
 }
 
 static void cmd_browse(const char *arg) {
@@ -175,8 +221,8 @@ static void dbg_exec(const char *cmd) {
     }
     else if (strncmp(cmd, "browse ", 7) == 0) cmd_browse(cmd + 7);
     else if (strcmp(cmd, "browse") == 0)      cmd_browse(NULL);
-    else if (strncmp(cmd, "browse ", 7) == 0) cmd_browse(cmd + 7);
-    else if (strcmp(cmd, "browse") == 0)      cmd_browse(NULL);
+    else if (strcmp(cmd, "netstat") == 0)     cmd_netstat();
+    else if (strncmp(cmd, "fetch ", 6) == 0)  cmd_fetch(cmd + 6);
     else if (strcmp(cmd, "help") == 0)   cmd_help();
     else if (cmd[0])                     kprintf("[DBG] unknown '%s' (try help)\n", cmd);
 }

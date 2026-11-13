@@ -61,6 +61,7 @@ typedef struct virtio_device {
     volatile virtio_pci_common_cfg_t *common;
     volatile uint8_t *notify;
     volatile uint8_t *devcfg;
+    volatile uint8_t *isr;
     uint32_t notify_mult;
     uint32_t devcfg_len;
     uint8_t transitional;
