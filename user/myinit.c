@@ -2,7 +2,7 @@
 
 void spawn_daemon(const char *path) {
     printf("[myinit] Starting %s...\n", path);
-    int ret = execve(path, 0, 0);
+    int ret = exec(path);
     if (ret < 0) {
         printf("[myinit] Failed to start %s\n", path);
     } else {
@@ -12,6 +12,17 @@ void spawn_daemon(const char *path) {
 
 int main(void) {
     puts("[myinit] PID 1 system daemon initialized.");
+
+    // Check if installer exists
+    int fd = open("/bin/installer", 0);
+    if (fd >= 0) {
+        printf("[myinit] /bin/installer exists (fd=%d)\n", fd);
+        close(fd);
+    } else {
+        printf("[myinit] /bin/installer NOT FOUND\n");
+    }
+
+    // installer call removed for v1 minimal build
 
     // Spawn core system daemons
     spawn_daemon("/sbin/logd");
