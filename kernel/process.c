@@ -353,8 +353,6 @@ static process_t *process_create_user_inner(const char *name, const uint8_t *elf
     arg_data_size = (arg_data_size + 15) & ~15;
 
     user_rsp -= arg_data_size;
-    if (user_rsp < (uint64_t)USER_STACK_BOTTOM)
-        user_rsp = (uint64_t)USER_STACK_TOP;
     uint64_t stack_base = user_rsp;
 
     /* SMAP window: everything below writes the initial frame (argc/argv/envp/
