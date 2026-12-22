@@ -20,15 +20,16 @@ NATIVE_IMAGE = native-image
 JAVAC = javac
 
 CFLAGS = -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -nostdlib -nostdinc -m64 -mno-red-zone -fcf-protection=none -MMD -MP -Iinclude -Idrivers -Ikernel -Ifs -Inet -Iuser -Ilib -Igui -DMYOS_SSE2=1 -DMYOS_PERF=1 -DMYOS_FB_WIDTH=$(MYOS_FB_WIDTH) -DMYOS_FB_HEIGHT=$(MYOS_FB_HEIGHT)
+KERNEL_CFLAGS = $(CFLAGS) -mgeneral-regs-only
 USER_CFLAGS = -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -nostdlib -nostdinc -m64 -mno-red-zone -fcf-protection=none -fno-pie -fno-stack-check -MMD -MP -Iinclude -Iuser
 LDFLAGS = -T scripts/linker.ld -nostdlib
 ASFLAGS = -f elf64
 
 KERNEL_SRCS = kernel/blkdev.c kernel/kernel.c kernel/idt.c kernel/isr.c kernel/irq.c kernel/pic.c kernel/timer.c kernel/pmm.c kernel/paging.c kernel/heap.c kernel/process.c kernel/scheduler.c kernel/syscall.c kernel/elf.c kernel/signal.c kernel/apic.c kernel/acpi.c kernel/smp.c kernel/mmap.c kernel/shm.c kernel/pagefault.c kernel/pipe.c kernel/select.c kernel/init.c kernel/exec.c kernel/slab.c kernel/tty.c kernel/pthread.c kernel/mutex.c kernel/rwlock.c kernel/dynlink.c kernel/init_phases.c kernel/gpt_detect.c kernel/gpt.c kernel/gdt.c kernel/tss.c kernel/syscall64.c kernel/vtty.c kernel/ipc.c kernel/unix_socket.c kernel/storage.c kernel/power_net.c kernel/wait_queue.c kernel/security.c kernel/stack_protector.c kernel/aslr.c kernel/crash.c kernel/pkg.c kernel/dbgcmd.c kernel/printk.c kernel/swap.c kernel/sched_ext.c kernel/threads.c kernel/sync.c kernel/rlimit.c
 DRIVER_SRCS = drivers/driver.c drivers/ide.c drivers/e1000.c drivers/hda.c drivers/serial.c drivers/keyboard.c drivers/ata.c drivers/pci.c drivers/rtc.c drivers/screen.c drivers/mouse.c drivers/speaker.c drivers/vga_gfx.c drivers/framebuffer.c drivers/ne2k.c drivers/ahci.c drivers/ac97.c drivers/fbcon.c drivers/virtio.c drivers/virtio_blk.c drivers/virtio_net.c drivers/nvme.c drivers/xhci.c drivers/usb.c drivers/usb_hid.c drivers/fbterm.c drivers/virtio_gpu.c drivers/pci_ecam.c drivers/pci_msi.c drivers/hpet.c drivers/ps2.c drivers/wdt.c drivers/sdmmc.c drivers/i2c.c drivers/spi.c drivers/gpio.c
-FS_SRCS = fs/bcache.c fs/vfs.c fs/ramfs.c fs/devfs.c fs/fat16.c fs/procfs.c fs/novafs.c
+FS_SRCS = fs/bcache.c fs/vfs.c fs/ramfs.c fs/devfs.c fs/fat16.c fs/procfs.c fs/sysfs.c fs/novafs.c
 NET_SRCS = net/net.c net/eth.c net/arp.c net/ip.c net/icmp.c net/udp.c net/tcp.c net/socket.c net/dhcp.c net/dns.c net/web.c net/http.c
-GUI_SRCS = gui/widgets/widget.c gui/widgets/menu.c gui/widgets/popup.c gui/clipboard.c gui/rect.c gui/blit.c gui/surface.c gui/text.c gui/theme.c gui/input.c gui/cursor.c gui/wm.c gui/desktop.c gui/term.c gui/apps.c gui/desktop_boot.c gui/login.c gui/logo.c gui/fonts/font_ptrs.c gui/c_gui.c
+GUI_SRCS = gui/widgets/widget.c gui/widgets/menu.c gui/widgets/popup.c gui/clipboard.c gui/rect.c gui/blit.c gui/surface.c gui/text.c gui/theme.c gui/input.c gui/cursor.c gui/wm.c gui/desktop.c gui/term.c gui/apps.c gui/desktop_boot.c gui/login.c gui/logo.c gui/browser.c gui/fonts/font_ptrs.c gui/nscore.c gui/nsfetch.c gui/c_gui.c
 GAME_SRCS = gui/game_base.c gui/games.c gui/game_snake.c gui/game_tetris.c gui/game_2048.c gui/game_pong.c gui/game_breakout.c gui/game_mines.c gui/game_tictactoe.c gui/game_memory.c gui/game_sudoku.c gui/game_solitaire.c gui/game_flappy.c gui/game_chess.c
 # Image decoders for the Image Viewer: netsurf's BMP (libnsbmp) and GIF
 # (libnsgif) libraries, plus the freestanding shims they need (an allocator
@@ -338,7 +339,7 @@ $(BUILD)/%.o: net/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: kernel/%.c | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: drivers/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -355,11 +356,6 @@ $(BUILD)/%.o: lib/%.c | $(BUILD)
 $(BUILD)/gui/%.o: gui/%.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
-
-# The render core links the netsurf libs: it compiles with their include set.
-$(BUILD)/gui/nscore.o: gui/nscore.c | $(BUILD)
-	@mkdir -p $(dir $@)
-	$(CC) $(NS_CDEFS) $(NSCSS_CFLAGS) -Inetsurf-all-3.11/libdom/include -Inetsurf-all-3.11/libdom/bindings/hubbub -Inetsurf-all-3.11/libhubbub/include $(CFLAGS) -c $< -o $@
 
 NSUTILS_O = $(NSUTILS:netsurf-all-3.11/%.c=$(BUILD)/netsurf/%.o)
 NSWAPC_O  = $(NSWAPC:netsurf-all-3.11/%.c=$(BUILD)/netsurf/%.o)
