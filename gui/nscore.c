@@ -402,74 +402,6 @@ static css_error ns_cb_is_empty(void *pw, void *node, _Bool *match) {
     return CSS_OK;
 }
 
-/* ---- stubs for callbacks the renderer does not implement -----------------
- * libcss calls these UNCONDITIONALLY when a stylesheet uses the matching
- * pseudo-class (e.g. :link -> node_is_link). Leaving any slot NULL after the
- * memset below means "call 0" the first time such a selector is matched —
- * observed as css_select_style's `call *0xb8(%r13)` jumping to address 0. */
-
-static css_error ns_cb_no_match(void *pw, void *node, _Bool *match) {
-    (void)pw; (void)node;
-    *match = false;
-    return CSS_OK;
-}
-
-/* node_is_lang(pw, node, lwc_string *lang, bool *match) */
-static css_error ns_cb_no_lang(void *pw, void *node, lwc_string *lang, _Bool *match) {
-    (void)pw; (void)node; (void)lang;
-    *match = false;
-    return CSS_OK;
-}
-
-/* node_presentational_hint(pw, node, uint32_t *nhints, css_hint **hints) */
-static css_error ns_cb_no_hints(void *pw, void *node, uint32_t *nhints, css_hint **hints) {
-    (void)pw; (void)node;
-    *nhints = 0;
-    *hints = NULL;
-    return CSS_OK;
-}
-
-/* ua_default_for_property(pw, uint32_t property, css_hint *hint): libcss
- * applies the hint directly (css__set_*_from_hint), so every property it
- * asks for must be filled with a sane UA default. Colors are 0xRRGGBBAA
- * (see ns_color). */
-static css_error ns_cb_ua_default(void *pw, uint32_t property, css_hint *hint) {
-    (void)pw;
-    memset(hint, 0, sizeof(*hint));
-    hint->prop = property;
-    switch (property) {
-        case CSS_PROP_COLOR:
-            hint->data.color = 0x000000FF;   /* opaque black */
-            hint->status     = CSS_COLOR_COLOR;
-            break;
-        case CSS_PROP_FONT_FAMILY:
-            hint->data.strings = NULL;
-            hint->status       = CSS_FONT_FAMILY_SANS_SERIF;
-            break;
-        case CSS_PROP_QUOTES:
-            hint->data.strings = NULL;
-            hint->status       = CSS_QUOTES_INHERIT;
-            break;
-        default:
-            break;
-    }
-    return CSS_OK;
-}
-
-/* libcss_node_data storage is not wired to the DOM: report "no data" so
- * libcss rebuilds its bloom filters, and drop what it hands us (bounded
- * per-parse cost, no style-sharing). */
-static css_error ns_cb_set_node_data(void *pw, void *node, void *data) {
-    (void)pw; (void)node; (void)data;
-    return CSS_OK;
-}
-
-static css_error ns_cb_get_node_data(void *pw, void *node, void **out) {
-    (void)pw; (void)node;
-    *out = NULL;
-    return CSS_OK;
-}
-
 static css_select_handler ns_build_handler(void) {
     css_select_handler h;
     memset(&h, 0, sizeof(h));
@@ -496,22 +428,6 @@ static css_select_handler ns_build_handler(void) {
     h.node_is_root = ns_cb_is_root;
     h.node_count_siblings = ns_cb_count_siblings;
     h.node_is_empty = ns_cb_is_empty;
-    /* Every remaining slot MUST be non-NULL: libcss dereferences them
-     * unguarded as soon as the matching pseudo-class appears in a sheet. */
-    h.node_is_link = ns_cb_no_match;
-    h.node_is_visited = ns_cb_no_match;
-    h.node_is_hover = ns_cb_no_match;
-    h.node_is_active = ns_cb_no_match;
-    h.node_is_focus = ns_cb_no_match;
-    h.node_is_enabled = ns_cb_no_match;
-    h.node_is_disabled = ns_cb_no_match;
-    h.node_is_checked = ns_cb_no_match;
-    h.node_is_target = ns_cb_no_match;
-    h.node_is_lang = ns_cb_no_lang;
-    h.node_presentational_hint = ns_cb_no_hints;
-    h.ua_default_for_property = ns_cb_ua_default;
-    h.set_libcss_node_data = ns_cb_set_node_data;
-    h.get_libcss_node_data = ns_cb_get_node_data;
     return h;
 }
 
@@ -876,49 +792,6 @@ void ns_page_free(ns_page_t *p) {
 static void ns_dom_msg(uint32_t severity, void *ctx, const char *msg, ...) {
     (void)severity; (void)ctx;
     kprintf("[DOM] %s\n", msg ? msg : "(null)");
-}
-
-/* Simple text-only page for fallback when HTML parsing fails */
-ns_page_t *ns_page_parse_simple_text(const char *text, size_t len, int viewport_w) {
-    if (!text || len == 0 || viewport_w < 32) return NULL;
-
-    /* Wrap text in minimal HTML for the existing parser */
-    char html_buf[4096];
-    int pos = 0;
-    const char *header = "<html><body><pre>";
-    const char *footer = "</pre></body></html>";
-
-    /* Copy header */
-    for (int i = 0; header[i] && pos < (int)sizeof(html_buf) - 1; i++)
-        html_buf[pos++] = header[i];
-
-    /* Copy text content (escape HTML entities) */
-    for (size_t i = 0; i < len && pos < (int)sizeof(html_buf) - 20; i++) {
-        char c = text[i];
-        if (c == '<') {
-            const char *esc = "&lt;";
-            for (int j = 0; esc[j] && pos < (int)sizeof(html_buf) - 1; j++)
-                html_buf[pos++] = esc[j];
-        } else if (c == '>') {
-            const char *esc = "&gt;";
-            for (int j = 0; esc[j] && pos < (int)sizeof(html_buf) - 1; j++)
-                html_buf[pos++] = esc[j];
-        } else if (c == '&') {
-            const char *esc = "&amp;";
-            for (int j = 0; esc[j] && pos < (int)sizeof(html_buf) - 1; j++)
-                html_buf[pos++] = esc[j];
-        } else {
-            html_buf[pos++] = c;
-        }
-    }
-
-    /* Copy footer */
-    for (int i = 0; footer[i] && pos < (int)sizeof(html_buf) - 1; i++)
-        html_buf[pos++] = footer[i];
-    html_buf[pos] = '\0';
-
-    /* Parse the wrapped HTML */
-    return ns_page_parse(html_buf, (size_t)pos, viewport_w);
 }
 
 ns_page_t *ns_page_parse(const char *html, size_t len, int viewport_w) {
