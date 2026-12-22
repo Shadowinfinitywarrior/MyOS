@@ -1,11 +1,12 @@
+#include "../include/types.h"
 #include "libc.h"
 
-int main(void) {
-    puts("[devmgr] Device manager daemon started.");
-    while (1) {
-        // In the future: listen to Netlink-style socket for device hotplug events
-        // and create nodes in /dev
-        sleep_ms(2000);
+int main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    printf("[devmgr] Device manager daemon started (stub)\n");
+    for(;;) {
+        yield();
     }
     return 0;
 }

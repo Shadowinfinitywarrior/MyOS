@@ -1,6 +1,12 @@
+#include "../include/types.h"
 #include "libc.h"
-int main(void) {
-    puts("[mountd] Auto-mount daemon started.");
-    while (1) { sleep_ms(7000); }
+
+int main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    printf("[mountd] Mount daemon started (stub)\n");
+    for(;;) {
+        yield();
+    }
     return 0;
 }

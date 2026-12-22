@@ -1,6 +1,12 @@
+#include "../include/types.h"
 #include "libc.h"
-int main(void) {
-    puts("[audiosrv] Audio mixing daemon started.");
-    while (1) { sleep_ms(5000); }
+
+int main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    printf("[audiosrv] Audio service daemon started (stub)\n");
+    for(;;) {
+        yield();
+    }
     return 0;
 }
