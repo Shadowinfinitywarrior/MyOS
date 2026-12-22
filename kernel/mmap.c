@@ -11,8 +11,8 @@
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
 
-#define MMAP_START  0x40000000
-#define MMAP_END    0x80000000
+#define MMAP_START  0x40000000ULL
+#define MMAP_END    0x80000000ULL
 
 static mmap_region_t *region_list = NULL;
 
@@ -21,8 +21,8 @@ void mmap_init(void) {
     kprintf("[MMAP] Memory mapping subsystem initialized\n");
 }
 
-static uint32_t find_free_region(uint32_t length) {
-    uint32_t addr = MMAP_START;
+static uint64_t find_free_region(uint64_t length) {
+    uint64_t addr = MMAP_START;
     mmap_region_t *r = region_list;
     while (r) {
         if (addr + length <= r->start) return addr;
@@ -33,11 +33,17 @@ static uint32_t find_free_region(uint32_t length) {
     return 0;
 }
 
-void *sys_mmap(process_t *proc, uint32_t addr, uint32_t length,
-               uint32_t prot, uint32_t flags, int fd, uint32_t offset) {
-    if (length == 0) return MAP_FAILED;
+void *sys_mmap(process_t *proc, uint64_t addr, uint64_t length,
+               uint32_t prot, uint32_t flags, int fd, uint64_t offset) {
+    if (length == 0 || length > MMAP_END - MMAP_START) return MAP_FAILED;
     length = ALIGN_UP(length, PAGE_SIZE);
-    if (addr == 0 || !(flags & MAP_FIXED)) {
+    if (length == 0 || length > MMAP_END - MMAP_START) return MAP_FAILED;
+
+    if (flags & MAP_FIXED) {
+        if (addr < MMAP_START || addr >= MMAP_END ||
+            (addr & (PAGE_SIZE - 1)) != 0 || length > MMAP_END - addr)
+            return MAP_FAILED;
+    } else {
         addr = find_free_region(length);
         if (!addr) return MAP_FAILED;
     }
@@ -61,14 +67,14 @@ void *sys_mmap(process_t *proc, uint32_t addr, uint32_t length,
             return MAP_FAILED;
         }
         /* Map the shared memory at the requested address */
-        uint32_t pages = length / PAGE_SIZE;
-        shm_segment_t *seg = shm_get_segments();
-        if (!seg) {
+        uint64_t pages = length / PAGE_SIZE;
+        shm_segment_t *segments = shm_get_segments();
+        if (!segments) {
             paging_switch_directory(old);
             return MAP_FAILED;
         }
-        seg = &seg[shmid];
-        for (uint32_t p = 0; p < pages; p++) {
+        shm_segment_t *seg = &segments[shmid];
+        for (uint64_t p = 0; p < pages; p++) {
             paging_map(addr + p * PAGE_SIZE, seg->phys_addr + p * PAGE_SIZE, page_flags);
         }
     } else if (flags & MAP_ANONYMOUS) {
@@ -83,7 +89,7 @@ void *sys_mmap(process_t *proc, uint32_t addr, uint32_t length,
                 /* Don't set PAGE_WRITE - will trigger COW on first write */
             }
             /* Don't allocate physical pages yet - demand paging */
-            for (uint32_t a = addr; a < addr + length; a += PAGE_SIZE) {
+            for (uint64_t a = addr; a < addr + length; a += PAGE_SIZE) {
                 /* Just set up the PTE as not-present to trigger demand page fault */
                 /* Actually, we map a zero page read-only for MAP_PRIVATE to avoid
                  * allocating zero pages for every mapping. But simpler: allocate on fault. */
@@ -93,19 +99,19 @@ void *sys_mmap(process_t *proc, uint32_t addr, uint32_t length,
             }
         } else {
             /* MAP_SHARED anonymous: allocate immediately */
-            for (uint32_t a = addr; a < addr + length; a += PAGE_SIZE) {
-                uint32_t phys = pmm_alloc_page();
+            for (uint64_t a = addr; a < addr + length; a += PAGE_SIZE) {
+                uint64_t phys = pmm_alloc_page();
                 if (!phys) {
                     /* Cleanup on failure */
-                    for (uint32_t b = addr; b < a; b += PAGE_SIZE) {
-                        uint32_t p = paging_get_physical(b);
+                    for (uint64_t b = addr; b < a; b += PAGE_SIZE) {
+                        uint64_t p = paging_get_physical(b);
                         if (p) { pmm_free_page(p); paging_unmap(b); }
                     }
                     paging_switch_directory(old);
                     return MAP_FAILED;
                 }
                 paging_map(a, phys, page_flags);
-                memset((void *)a, 0, PAGE_SIZE);
+                memset((void *)(uintptr_t)a, 0, PAGE_SIZE);
             }
         }
     } else if (fd >= 0) {
@@ -115,33 +121,33 @@ void *sys_mmap(process_t *proc, uint32_t addr, uint32_t length,
             uint64_t cow_flags = PAGE_PRESENT | PAGE_USER;
             if (!(prot & PROT_EXEC)) cow_flags |= PAGE_NX;
             /* For simplicity, allocate and copy on demand via page fault */
-            for (uint32_t a = addr; a < addr + length; a += PAGE_SIZE) {
-                uint32_t phys = pmm_alloc_page();
+            for (uint64_t a = addr; a < addr + length; a += PAGE_SIZE) {
+                uint64_t phys = pmm_alloc_page();
                 if (!phys) {
-                    for (uint32_t b = addr; b < a; b += PAGE_SIZE) {
-                        uint32_t p = paging_get_physical(b);
+                    for (uint64_t b = addr; b < a; b += PAGE_SIZE) {
+                        uint64_t p = paging_get_physical(b);
                         if (p) { pmm_free_page(p); paging_unmap(b); }
                     }
                     paging_switch_directory(old);
                     return MAP_FAILED;
                 }
                 /* Zero for now - real implementation would read from file */
-                memset((void *)a, 0, PAGE_SIZE);
+                memset((void *)(uintptr_t)a, 0, PAGE_SIZE);
                 paging_map(a, phys, cow_flags);  /* Read-only for COW */
             }
         } else {
             /* MAP_SHARED file-backed: allocate immediately */
-            for (uint32_t a = addr; a < addr + length; a += PAGE_SIZE) {
-                uint32_t phys = pmm_alloc_page();
+            for (uint64_t a = addr; a < addr + length; a += PAGE_SIZE) {
+                uint64_t phys = pmm_alloc_page();
                 if (!phys) {
-                    for (uint32_t b = addr; b < a; b += PAGE_SIZE) {
-                        uint32_t p = paging_get_physical(b);
+                    for (uint64_t b = addr; b < a; b += PAGE_SIZE) {
+                        uint64_t p = paging_get_physical(b);
                         if (p) { pmm_free_page(p); paging_unmap(b); }
                     }
                     paging_switch_directory(old);
                     return MAP_FAILED;
                 }
-                memset((void *)a, 0, PAGE_SIZE);
+                memset((void *)(uintptr_t)a, 0, PAGE_SIZE);
                 paging_map(a, phys, page_flags);
             }
         }
@@ -164,15 +170,19 @@ void *sys_mmap(process_t *proc, uint32_t addr, uint32_t length,
     while (*pp && (*pp)->start < addr) pp = &(*pp)->next;
     region->next = *pp;
     *pp = region;
-    return (void *)addr;
+    return (void *)(uintptr_t)addr;
 }
 
-int sys_munmap(process_t *proc, uint32_t addr, uint32_t length) {
+int sys_munmap(process_t *proc, uint64_t addr, uint64_t length) {
+    if (length == 0) return 0;
     length = ALIGN_UP(length, PAGE_SIZE);
+    if (addr < MMAP_START || addr >= MMAP_END || length > MMAP_END - addr)
+        return -1;
+
     page_directory_t *old = paging_get_active();
     if (proc && proc->page_dir) paging_switch_directory(proc->page_dir);
-    for (uint32_t a = addr; a < addr + length; a += PAGE_SIZE) {
-        uint32_t phys = paging_get_physical(a);
+    for (uint64_t a = addr; a < addr + length; a += PAGE_SIZE) {
+        uint64_t phys = paging_get_physical(a);
         if (phys) { pmm_free_page(phys); paging_unmap(a); }
     }
     paging_switch_directory(old);
@@ -193,15 +203,19 @@ int sys_munmap(process_t *proc, uint32_t addr, uint32_t length) {
     return -1;
 }
 
-int sys_mprotect(process_t *proc, uint32_t addr, uint32_t length, uint32_t prot) {
+int sys_mprotect(process_t *proc, uint64_t addr, uint64_t length, uint32_t prot) {
+    if (length == 0) return 0;
     length = ALIGN_UP(length, PAGE_SIZE);
+    if (addr < MMAP_START || addr >= MMAP_END || length > MMAP_END - addr)
+        return -1;
+
     uint64_t page_flags = PAGE_PRESENT | PAGE_USER;
     if (prot & PROT_WRITE) page_flags |= PAGE_WRITE;
     if (!(prot & PROT_EXEC)) page_flags |= PAGE_NX;
     page_directory_t *old = paging_get_active();
     if (proc && proc->page_dir) paging_switch_directory(proc->page_dir);
-    for (uint32_t a = addr; a < addr + length; a += PAGE_SIZE) {
-        uint32_t phys = paging_get_physical(a);
+    for (uint64_t a = addr; a < addr + length; a += PAGE_SIZE) {
+        uint64_t phys = paging_get_physical(a);
         if (phys) paging_map(a, phys, page_flags);
     }
     paging_switch_directory(old);

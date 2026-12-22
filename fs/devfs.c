@@ -15,29 +15,29 @@
 extern char keyboard_getchar(void);
 
 /* /dev/null — discards all writes, reads return EOF */
-static int devnull_read(vfs_node_t *n, uint32_t off, uint32_t sz, void *buf) {
+static int devnull_read(vfs_node_t *n, uint64_t off, uint32_t sz, void *buf) {
     (void)n; (void)off; (void)sz; (void)buf;
     return 0;
 }
-static int devnull_write(vfs_node_t *n, uint32_t off, uint32_t sz, const void *buf) {
+static int devnull_write(vfs_node_t *n, uint64_t off, uint32_t sz, const void *buf) {
     (void)n; (void)off; (void)buf;
     return sz;   /* Pretend we wrote everything */
 }
 
 /* /dev/zero — reads return zeros */
-static int devzero_read(vfs_node_t *n, uint32_t off, uint32_t sz, void *buf) {
+static int devzero_read(vfs_node_t *n, uint64_t off, uint32_t sz, void *buf) {
     (void)n; (void)off;
     memset(buf, 0, sz);
     return sz;
 }
-static int devzero_write(vfs_node_t *n, uint32_t off, uint32_t sz, const void *buf) {
+static int devzero_write(vfs_node_t *n, uint64_t off, uint32_t sz, const void *buf) {
     (void)n; (void)off; (void)buf;
     return sz;
 }
 
 /* /dev/random — simple PRNG */
 static uint32_t prng_state = 12345;
-static int devrandom_read(vfs_node_t *n, uint32_t off, uint32_t sz, void *buf) {
+static int devrandom_read(vfs_node_t *n, uint64_t off, uint32_t sz, void *buf) {
     (void)n; (void)off;
     uint8_t *p = (uint8_t *)buf;
     for (uint32_t i = 0; i < sz; i++) {
@@ -48,7 +48,7 @@ static int devrandom_read(vfs_node_t *n, uint32_t off, uint32_t sz, void *buf) {
 }
 
 /* /dev/console — keyboard input, screen output */
-static int devconsole_read(vfs_node_t *n, uint32_t off, uint32_t sz, void *buf) {
+static int devconsole_read(vfs_node_t *n, uint64_t off, uint32_t sz, void *buf) {
     (void)n; (void)off;
     char *p = (char *)buf;
     for (uint32_t i = 0; i < sz; i++) {
@@ -57,7 +57,7 @@ static int devconsole_read(vfs_node_t *n, uint32_t off, uint32_t sz, void *buf) 
     }
     return sz;
 }
-static int devconsole_write(vfs_node_t *n, uint32_t off, uint32_t sz, const void *buf) {
+static int devconsole_write(vfs_node_t *n, uint64_t off, uint32_t sz, const void *buf) {
     (void)n; (void)off;
     const char *p = (const char *)buf;
     for (uint32_t i = 0; i < sz; i++)
@@ -67,7 +67,7 @@ static int devconsole_write(vfs_node_t *n, uint32_t off, uint32_t sz, const void
 }
 
 /* /dev/rtc — returns current time as string on read */
-static int devrtc_read(vfs_node_t *n, uint32_t off, uint32_t sz, void *buf) {
+static int devrtc_read(vfs_node_t *n, uint64_t off, uint32_t sz, void *buf) {
     (void)n; (void)off;
     datetime_t dt;
     rtc_get_time(&dt);
@@ -80,7 +80,7 @@ static int devrtc_read(vfs_node_t *n, uint32_t off, uint32_t sz, void *buf) {
 }
 
 /* /dev/uptime — returns uptime as string */
-static int devuptime_read(vfs_node_t *n, uint32_t off, uint32_t sz, void *buf) {
+static int devuptime_read(vfs_node_t *n, uint64_t off, uint32_t sz, void *buf) {
     (void)n; (void)off;
     uint32_t secs = timer_get_seconds();
     char buf2[32];
@@ -93,7 +93,7 @@ static int devuptime_read(vfs_node_t *n, uint32_t off, uint32_t sz, void *buf) {
 /* Device descriptor table. Nodes are created ONCE at devfs_init and cached:
  * vfs_resolve_path("/dev/...") must hand back a stable pointer without a
  * fresh allocation, otherwise every open/read/write leaks a node. */
-static int __attribute__((unused)) devfb_read (vfs_node_t *n, uint32_t off, uint32_t sz, void *buf) {
+static int __attribute__((unused)) devfb_read (vfs_node_t *n, uint64_t off, uint32_t sz, void *buf) {
     (void)n;
     fb_info_t *fb = fb_get_info();
     if (!fb) return 0;
@@ -106,7 +106,7 @@ static int __attribute__((unused)) devfb_read (vfs_node_t *n, uint32_t off, uint
     memcpy(buf, ((uint8_t*)back) + off, readable);
     return (int)readable;
 }
-static int __attribute__((unused)) devfb_write (vfs_node_t *n, uint32_t off, uint32_t sz, const void *buf) {
+static int __attribute__((unused)) devfb_write (vfs_node_t *n, uint64_t off, uint32_t sz, const void *buf) {
     (void)n;
     fb_info_t *fb = fb_get_info();
     if (!fb) return 0;

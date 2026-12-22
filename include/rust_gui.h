@@ -1,14 +1,14 @@
 #ifndef RUST_GUI_H
 #define RUST_GUI_H
 
-#include <stdint.h>
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Basic types */
-typedef uint32_t color_t;
+/* Use system stdint.h; project's include/stdint.h is a 32-bit stub (FFI.md F2). */
+#include <stdint.h>
+
+/* Posix-int types (C99) - project's include/stdint.h is a stub; pull from system. */
 typedef uint64_t window_id_t;
 
 /* Use existing C types from gui/rect.h and gui/surface.h */
@@ -22,8 +22,12 @@ typedef struct {
     rect_t frame;
     rect_t client;
     uint32_t flags;
-    int visible;
-    int focused;
+    /* C layout: uint8_t visible @ byte 108, uint8_t focused @ byte 109, 10-byte padding, total 120 */
+    /* Use uint8_t instead of bool to match Rust's 1-byte bool (C bool is 4-byte enum) */
+    uint8_t visible;
+    uint8_t focused;
+    /* Padding so sizeof(window_t) == 120 (matches Rust Window) */
+    uint8_t pad[10];
 } window_t;
 
 /* Window flags */

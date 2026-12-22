@@ -84,6 +84,7 @@ void scheduler_schedule(void) {
     }
     if (!next) return;
     if (next == current) return;
+    cli();
     if (current && current->state == PROC_RUNNING) {
         current->state = PROC_READY;
         scheduler_add(current);
@@ -99,6 +100,7 @@ void scheduler_schedule(void) {
         syscall_set_kernel_stack(next->kernel_stack);
     }
     /* Always switch CR3 to the next process's address space.
+     * Disable interrupts so the CR3 switch is atomic w.r.t. IRQs/timer ticks.
      * The old guard (page_dir != kernel_dir) caused the CPU to stay on
      * a user process's CR3 when scheduling kernel processes (desktop,
      * init, etc.), corrupting everything when those user tables were freed. */
@@ -107,6 +109,9 @@ void scheduler_schedule(void) {
     } else {
         paging_switch_directory(paging_get_directory());
     }
+    /* Blame stack overflows on the process being switched out: it just ran,
+     * so a dirty guard page below its kernel stack is fresh evidence. */
+    if (current) process_stack_guard_check(current);
     if (current) {
         context_switch(&current->context, &next->context);
     } else {

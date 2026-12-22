@@ -287,6 +287,23 @@ static void br_load(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
     if (!page) {
         t->loading = false;
         t->error = true;
+        /* Fallback: try to display raw HTML as plain text instead of failing */
+        char *fbuf = (char *)kmalloc(BR_FETCH_CAP);
+        if (fbuf) {
+            int flen = 0;
+            if (!nsfetch_load(t->url, fbuf, BR_FETCH_CAP, &flen) && flen > 0) {
+                /* Create a simple text page instead of HTML rendering */
+                page = ns_page_parse_simple_text(fbuf, flen, st->view_w);
+                if (page) {
+                    t->error = false;
+                    br_set_status(t, "Displayed as plain text (HTML parse failed)");
+                }
+            }
+            kfree(fbuf);
+        }
+        if (!page) {
+            br_set_status(t, err[0] ? err : "Page load failed");
+        }
         br_set_status(t, err);
         desktop_show_notification("Browser", err, TH_BTN_CLOSE);
         br_refresh_title(w, st);

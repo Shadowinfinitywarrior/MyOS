@@ -64,7 +64,10 @@ impl Rect {
     }
 }
 
-/// Surface structure (matches C surface_t from gui/surface.h)
+/// Surface structure - NOTE: This does NOT match C surface_t from gui/surface.h
+/// C surface_t includes damage tracking (damage[32], damage_count, full_damage) ≈ 536 bytes
+/// Rust Surface is minimal (24 bytes) for drawing operations only
+/// Crossing the boundary: syscalls use surface IDs/handles, not direct struct access
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Surface {
@@ -83,8 +86,11 @@ pub struct Window {
     pub frame: Rect,
     pub client: Rect,
     pub flags: u32,
+    /// bool visible @ byte 108, bool focused @ byte 109
     pub visible: bool,
     pub focused: bool,
+    /// Padding so sizeof(Window) == 120 (matches C window_t)
+    _pad: [u8; 10],
 }
 
 /// Window flags
@@ -96,6 +102,9 @@ pub const WF_NO_DECOR: u32 = 1 << 4;
 pub const WF_MODAL: u32 = 1 << 5;
 
 // FFI exports for C
+
+/// Layout assert: Window must be 120 bytes to match C `window_t`
+const _: [u8; 120] = [0; size_of::<Window>()];
 
 /// Initialize the Rust GUI system
 #[no_mangle]

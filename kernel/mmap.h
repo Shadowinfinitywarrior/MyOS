@@ -17,20 +17,20 @@
 #define MAP_FAILED    ((void *)-1)
 
 typedef struct mmap_region {
-    uint32_t             start;
-    uint32_t             length;
+    uint64_t             start;
+    uint64_t             length;
     uint32_t             prot;
     uint32_t             flags;
     int                  fd;
-    uint32_t             offset;
+    uint64_t             offset;
     struct mmap_region  *next;
 } mmap_region_t;
 
 void   mmap_init(void);
-void  *sys_mmap(process_t *proc, uint32_t addr, uint32_t length,
-                uint32_t prot, uint32_t flags, int fd, uint32_t offset);
-int    sys_munmap(process_t *proc, uint32_t addr, uint32_t length);
-int    sys_mprotect(process_t *proc, uint32_t addr, uint32_t length, uint32_t prot);
+void  *sys_mmap(process_t *proc, uint64_t addr, uint64_t length,
+                uint32_t prot, uint32_t flags, int fd, uint64_t offset);
+int    sys_munmap(process_t *proc, uint64_t addr, uint64_t length);
+int    sys_mprotect(process_t *proc, uint64_t addr, uint64_t length, uint32_t prot);
 
 /* Get shmid from file descriptor (used by syscall_mmap) */
 int get_shmid_from_fd(process_t *proc, int fd);

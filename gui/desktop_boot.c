@@ -103,13 +103,8 @@ void desktop_boot(void) {
     /* Initialize C desktop for shell elements (taskbar, icons, menu) - deprecated */
     desktop_init((int)fb->width, (int)fb->height);
 
-    /* Create initial C-side windows for shell apps */
-    term_open_shell();
-    desktop_launch("About");
-
-    /* Focus the terminal so typing goes somewhere useful. */
-    wm_window_t *term = wm_find("MyOS Terminal");
-    if (term) wm_focus(term);
+    /* Boot with a clean desktop: no windows are opened automatically. Apps
+     * are one click away on the desktop icons, the dock, or the Start menu. */
 
     kprintf("[GUI] Desktop running with %d windows\n", wm_window_count());
 

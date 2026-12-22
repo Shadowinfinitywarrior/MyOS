@@ -216,6 +216,8 @@ static wg_menu_t    files_ctx_menu;
 /* The child directory entry shown on list row `row`, or NULL. */
 static vfs_node_t *files_child_at(files_state_t *st, int row) {
     if (!st || !st->node || !st->node->readdir || row < 0) return NULL;
+    /* Safety: verify row is within reasonable bounds */
+    if (row > 1000) return NULL;
     return st->node->readdir(st->node, (uint32_t)row);
 }
 
@@ -592,10 +594,12 @@ static void files_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     int row_y = main_y + 26;
     int row_h = 24;
     int max_rows = (main_h - 30) / row_h;
+    if (max_rows < 1) max_rows = 1;
     int idx = 0;
     int total_files = 0;
 
-    for (int i = 0; st->node && st->node->readdir; i++) {
+    /* Safety limit on directory enumeration */
+    for (int i = 0; st->node && st->node->readdir && i < 1000; i++) {
         vfs_node_t *child = st->node->readdir(st->node, (uint32_t)i);
         if (!child) break;
         total_files++;
@@ -849,6 +853,7 @@ static bool files_event(wm_window_t *w, const gui_event_t *e) {
         int list_y0 = c.y + 66 + 26;
         if (mx >= main_x && mx < c.x + c.w && my >= list_y0 && my < c.y + c.h - 24) {
             int row = (my - list_y0) / 24;
+            if (row < 0) row = 0;
             if (st->node && st->node->readdir) {
                 vfs_node_t *child = st->node->readdir(st->node, (uint32_t)row);
                 if (child) {
@@ -870,6 +875,8 @@ static bool files_event(wm_window_t *w, const gui_event_t *e) {
                                 st->node = n;
                                 st->sel = 0;
                                 st->status_msg[0] = '\0';
+                            } else {
+                                snprintf(st->status_msg, sizeof(st->status_msg), "Cannot open %s", child->name);
                             }
                         } else if (strstr(child->name, ".deb") != NULL) {
                             /* Double click on .deb installs the package! */
@@ -885,6 +892,8 @@ static bool files_event(wm_window_t *w, const gui_event_t *e) {
             }
         }
     }
+
+    return false;
 
     /* Inline name editing swallows every key until Enter or Esc. */
     if (e->type == EV_KEY_DOWN && st->editing) {
@@ -979,14 +988,28 @@ static void files_on_close(wm_window_t *w) {
 
 void app_open_files(void) {
     wm_window_t *w = wm_create("Files — Storage & Package Manager", 160, 120, 560, 400);
-    if (!w) return;
+    if (!w) {
+        kprintf("[FILES] Failed to create window\n");
+        return;
+    }
     files_state_t *st = kzalloc(sizeof(files_state_t));
-    if (!st) { wm_destroy(w); return; }
+    if (!st) {
+        kprintf("[FILES] Failed to allocate state\n");
+        wm_destroy(w);
+        return;
+    }
     strcpy(st->path, "/nova");
     st->node = vfs_resolve_path("/nova");
     if (!st->node) {
+        kprintf("[FILES] Failed to resolve /nova, trying /\n");
         strcpy(st->path, "/");
         st->node = vfs_resolve_path("/");
+    }
+    if (!st->node) {
+        kprintf("[FILES] Failed to resolve root directory\n");
+        kfree(st);
+        wm_destroy(w);
+        return;
     }
     w->user = st;
     w->paint = files_paint;
@@ -996,6 +1019,7 @@ void app_open_files(void) {
      * but the desktop paints and routes the open menu stack through it. */
     wg_menubar_init(&files_bar, rect_make(0, 0, 1, WM_MENUBAR_H));
     desktop_set_menu_bar(w, &files_bar);
+    kprintf("[FILES] Window opened successfully\n");
 }
 
 /* ---- About --------------------------------------------------------------- */
@@ -1143,10 +1167,18 @@ static const char *help_rows[] = {
     "",
     "Window buttons",
     "    [x] close      [-] minimize      [box] maximize",
+    "    Middle-click a title bar closes that window.",
     "",
     "Keyboard",
     "    Ctrl+C  interrupt      Ctrl+L  clear screen",
     "    Ctrl+U  clear line     Up/Down scroll history in the shell",
+    "",
+    "Window shortcuts",
+    "    Ctrl+W  close          Ctrl+M  minimize/restore",
+    "    Ctrl+Tab  next window  Alt+F4  close focused",
+    "    Ctrl+Alt+T terminal    Ctrl+Alt+B browser",
+    "    Ctrl+Alt+F files       Ctrl+Alt+E editor",
+    "    PrintScreen  screenshot",
     "",
     "Mouse",
     "    Scroll wheel pages a terminal's output.",
@@ -1630,6 +1662,31 @@ static bool calc_event(wm_window_t *w, const gui_event_t *e) {
         }
         if (e->ascii == 'c' || e->ascii == 'C') {
             calc_press(st, "C");
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->ascii == '%') {
+            calc_press(st, "%");
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->ascii == '^') {
+            calc_press(st, "^2");
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->ascii == 's' || e->ascii == 'S') {
+            calc_press(st, "sqrt");
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->ascii == 'a' || e->ascii == 'A') {
+            calc_press(st, "abs");
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->ascii == 'n' || e->ascii == 'N') {
+            calc_press(st, "+/-");
             wm_invalidate(w);
             return true;
         }

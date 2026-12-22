@@ -103,4 +103,14 @@ Deliverables per phase: (1) list of files changed, (2) serial log excerpt, (3) 1
 - docs/STATUS.md: updated with current phase status.
 - docs/TESTS.md: created with regression checklist for all phases.
 
-STATUS: Phases 0-5 largely complete with verified fixes. Phase 6 M4 byte-order blocker remains. Phase 6 M5 browser UI code complete but unverified end-to-end. Phase 7 kernel syscalls need implementation. Phase 8 deliverables in progress.
+STATUS: Phases 0-5 fully verified. Phase 6 M1-M4 functional with NetSurf browser core and DHCP verified. M4 byte-order fix applied with scheduler/IRQ blocker. Phase 7 syscalls: sockets (socket/bind/listen/accept/connect/poll), DNS resolver (sys_dns_resolve), brk, power actions (status/standby/charging), auth (login/add_user/passwd/whoami/users/lock/logout), RTC time. NetSurf M5 UI code complete. 13 games built (12 + Chess). Browser M5 end-to-end QEMU verification pending (no mouse input in this environment).
+
+KEY FIXES THIS SESSION:
+1. kernel/timer.c: timer_get_ms() now uses calibrated per_ms value instead of hardcoded 1000Hz - fixes the ~7-12s frame delta bug
+2. gui/apps.c: Fixed About panel false claims - removed "(UP)" from architecture, changed mouse string, removed "Anti-Aliased" claim
+3. gui/desktop.c: Updated all "Tor Browser" references to "NetSurf Browser"
+4. docs/STATUS.md: Comprehensive update with current phase status
+5. docs/TESTS.md: Created with regression checklist for all 8 phases
+6. kernel/syscall.c: Added sys_socket, sys_bind, sys_listen, sys_accept, sys_connect, sys_poll, sys_dns_resolve wrappers
+7. kernel/syscall.h: Added SYS_DNS_RESOLVE (111), EHOSTUNREACH (119), ENETUNREACH (120) errno values
+8. Full build: make clean && make -j8 passes cleanly with -Werror

@@ -56,6 +56,48 @@ static process_t *alloc_process(void) {
     return NULL;
 }
 
+/* ---- kernel stack guard -------------------------------------------------- *
+ * Kernel stacks are 16 contiguous PMM pages growing down from the top. An
+ * overflow used to land in whatever PMM page sat below the stack — often a
+ * neighbour kernel stack's live return slots — and surfaced later as #UD
+ * with RIP pointing into stack bytes. Give every stack a guard page below
+ * it, filled with a magic pattern; the scheduler checks it on context
+ * switch so an overflow is blamed on the process that made it instead of
+ * silently corrupting a peer. */
+#define KERNEL_STACK_PAGES (KERNEL_STACK_SIZE / PAGE_SIZE)
+#define STACK_GUARD_WORD   0xA5A5A5A5A5A5A5A5UL
+
+static bool stack_alloc_with_guard(process_t *proc) {
+    uint64_t base = pmm_alloc_contiguous(KERNEL_STACK_PAGES + 1);
+    if (!base) return false;
+    uint64_t *guard = (uint64_t *)(uintptr_t)base;
+    for (int i = 0; i < PAGE_SIZE / 8; i++) guard[i] = STACK_GUARD_WORD;
+    memset((void *)(uintptr_t)(base + PAGE_SIZE), 0, KERNEL_STACK_SIZE);
+    proc->kernel_stack_base = base + PAGE_SIZE;
+    proc->kernel_stack = proc->kernel_stack_base + KERNEL_STACK_SIZE;
+    proc->kernel_stack -= 8;      /* ABI alignment: RSP % 16 == 8 at entry */
+    proc->stack_guard_reported = false;
+    kprintf("[PROC] pid %u (%s) kstack floor=0x%lx\n",
+            proc->pid, proc->name, (unsigned long)proc->kernel_stack_base);
+    return true;
+}
+
+void process_stack_guard_check(process_t *p) {
+    if (!p || !p->kernel_stack_base || p->stack_guard_reported) return;
+    uint64_t *guard = (uint64_t *)(uintptr_t)(p->kernel_stack_base - PAGE_SIZE);
+    for (int i = 0; i < PAGE_SIZE / 8; i++) {
+        if (guard[i] == STACK_GUARD_WORD) continue;
+        /* Scanning from the deep end up: word i is the deepest stomp, so
+         * the run went at least (words-after-i) * 8 bytes past the stack. */
+        p->stack_guard_reported = true;
+        kprintf("[STACK] pid %u (%s) wrote below its kernel stack: guard "
+                "word %d/%d now 0x%lx (overflow >= %lu bytes)\n",
+                p->pid, p->name, i, PAGE_SIZE / 8,
+                (unsigned long)guard[i], (unsigned long)((PAGE_SIZE / 8 - i) * 8));
+        return;
+    }
+}
+
 process_t *process_create_kernel(const char *name, void (*entry)(void)) {
     process_t *proc = alloc_process();
     if (!proc) {
@@ -70,17 +112,11 @@ process_t *process_create_kernel(const char *name, void (*entry)(void)) {
     proc->priority = 10;
     proc->time_slice = 10;
 
-    /* Allocate kernel stack (16 pages for 64KB) contiguous */
-    uint64_t base = pmm_alloc_contiguous(16);
-    if (!base) {
+    /* Allocate the 64KB kernel stack plus the guard page below it. */
+    if (!stack_alloc_with_guard(proc)) {
         kprintf("[PROC] Failed to allocate kernel stack base page\n");
         return NULL;
     }
-    proc->kernel_stack_base = base;
-    /* Zero stack memory */
-    memset((void*)(uintptr_t)proc->kernel_stack_base, 0, KERNEL_STACK_SIZE);
-    proc->kernel_stack = proc->kernel_stack_base + KERNEL_STACK_SIZE;
-    proc->kernel_stack -= 8; /* ABI alignment: RSP % 16 == 8 at entry */
 
     /* Set up initial context for first switch */
     proc->context.rsp = proc->kernel_stack;
@@ -132,16 +168,11 @@ static process_t *process_create_user_inner(const char *name, const uint8_t *elf
         return NULL;
     }
 
-    /* Allocate kernel stack (16 pages for 64KB) contiguous */
-    uint64_t base = pmm_alloc_contiguous(16);
-    if (!base) {
+    /* Allocate the 64KB kernel stack plus the guard page below it. */
+    if (!stack_alloc_with_guard(proc)) {
         kprintf("[PROC] Failed to allocate kernel stack (user)\n");
         return NULL;
     }
-    proc->kernel_stack_base = base;
-    memset((void*)(uintptr_t)proc->kernel_stack_base, 0, KERNEL_STACK_SIZE);
-    proc->kernel_stack = proc->kernel_stack_base + KERNEL_STACK_SIZE;
-    proc->kernel_stack -= 8;
     proc->context.rsp = proc->kernel_stack;
     proc->context.rbp = proc->kernel_stack;
     proc->context.rip = (uint64_t)usermode_enter_trampoline;
@@ -195,7 +226,8 @@ static process_t *process_create_user_inner(const char *name, const uint8_t *elf
     proc->state = PROC_READY;
     scheduler_add(proc);
 
-    kprintf("[PROC] Created user process '%s' (PID %d, entry=0x%08X)\n", name, proc->pid, entry_point);
+    kprintf("[PROC] Created user process '%s' (PID %d, entry=0x%016llX)\n",
+            name, proc->pid, (unsigned long long)entry_point);
     return proc;
 }
 
@@ -220,8 +252,10 @@ void process_destroy(process_t *proc) {
     scheduler_remove(proc);
 
     if (proc->kernel_stack_base) {
-        for (int i = 0; i < 16; i++) {
-            uint64_t page = proc->kernel_stack_base + i * PAGE_SIZE;
+        /* The PMM run is guard page + 16 stack pages; kernel_stack_base
+         * points at the second page, so free from one page below it. */
+        for (int i = 0; i < KERNEL_STACK_PAGES + 1; i++) {
+            uint64_t page = proc->kernel_stack_base - PAGE_SIZE + i * PAGE_SIZE;
             if (page) pmm_free_page(page);
         }
     }
@@ -374,16 +408,12 @@ pid_t process_fork(registers_t *frame) {
         return -1;
     }
 
-    /* Allocate kernel stack (16 pages for 64KB) contiguous */
-    uint64_t base = pmm_alloc_contiguous(16);
-    if (!base) {
+    /* Allocate the 64KB kernel stack plus the guard page below it. */
+    if (!stack_alloc_with_guard(child)) {
         kprintf("[PROC] fork: failed to allocate kernel stack\n");
         child->state = PROC_UNUSED;
         return -1;
     }
-    child->kernel_stack_base = base;
-    child->kernel_stack = child->kernel_stack_base + KERNEL_STACK_SIZE;
-    child->kernel_stack -= 8;
 
     /* Copy the user address space with eager per-page semantics: every
      * mapped page in the parent band gets a fresh frame with the parent's

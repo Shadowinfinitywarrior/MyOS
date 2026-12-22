@@ -60,6 +60,6 @@ void ahci_init(uint32_t mmio_base) {
     kprintf("[AHCI] %d ports\n", num_ports);
 }
 
-int ahci_read(int port_idx, uint32_t lba, uint32_t count, void *buf) { (void)port_idx;(void)lba;(void)count;(void)buf; return 0; }
-int ahci_write(int port_idx, uint32_t lba, uint32_t count, const void *buf) { (void)port_idx;(void)lba;(void)count;(void)buf; return 0; }
+int ahci_read(int port_idx, uint32_t lba, uint32_t count, void *buf) { (void)port_idx;(void)lba;(void)count;(void)buf; return -1; }
+int ahci_write(int port_idx, uint32_t lba, uint32_t count, const void *buf) { (void)port_idx;(void)lba;(void)count;(void)buf; return -1; }
 int ahci_get_port_count(void) { return num_ports; }

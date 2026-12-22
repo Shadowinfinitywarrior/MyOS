@@ -365,8 +365,7 @@ static void keyboard_update_leds(void) {
 
 /* Handle key press */
 static void keyboard_handle_key_down(uint16_t keycode, bool extended) {
-    kprintf("[KBD] down kc=0x%x ext=%d\n", keycode, extended);
-    if (keycode >= MAX_KEYS_TRACKED) { kprintf("[KBD] dropped (over max)\n"); return; }
+    if (keycode >= MAX_KEYS_TRACKED) return;
     
     if (!key_pressed[keycode]) {
         key_pressed[keycode] = true;
@@ -483,7 +482,6 @@ static void keyboard_callback(registers_t *regs) {
     if (!(status & KBD_STATUS_OBF)) return;
     
     uint8_t scancode = inb(KBD_DATA_PORT);
-    kprintf("[KBD] sc 0x%02x\n", scancode);
     
     /* Handle pause key sequence (E1 1D 45 E1 9D C5) */
     if (pause_sequence > 0) {

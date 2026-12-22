@@ -1,6 +1,7 @@
 #include "wm.h"
 #include "theme.h"
 #include "../lib/string.h"
+#include "../lib/printf.h"
 #include "../kernel/heap.h"
 #include "../kernel/timer.h"
 #include "../drivers/framebuffer.h"
@@ -167,6 +168,7 @@ void wm_destroy(wm_window_t *w) {
 
 void wm_close(wm_window_t *w) {
     if (!w) return;
+    kprintf("[WM] close '%s'\n", w->title);
     if (w->on_close) w->on_close(w);
     wm_destroy(w);
 }
@@ -414,6 +416,7 @@ bool wm_handle_event(const gui_event_t *e) {
                 toggle_maximize(w);
                 return true;
             case HIT_TITLE: {
+                if (e->button == 2) { wm_close(w); return true; }
                 bool dbl = (e->x - last_click_x) < 6 && (e->x - last_click_x) > -6 &&
                            (e->y - last_click_y) < 6 && (e->y - last_click_y) > -6 &&
                            (e->timestamp - last_click_time) < 500;
@@ -673,6 +676,15 @@ void wm_compose(void) {
 
         if (w->surf) surface_present(w->surf, w->frame.x, w->frame.y, NULL);
     }
+}
+
+bool wm_any_dirty(void) {
+    if (alt_tab_active) return true;
+    for (int i = 0; i < win_count; i++) {
+        wm_window_t *w = windows[i];
+        if (w->visible && (w->dirty || !w->surf)) return true;
+    }
+    return false;
 }
 
 /* ---- Enhanced WM features -------------------------------------------------- */

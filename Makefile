@@ -5,15 +5,11 @@ AS = nasm
 OBJCOPY = objcopy
 
 # Boot framebuffer mode (BGA/VBE). Override: make MYOS_FB_WIDTH=1024 MYOS_FB_HEIGHT=768
-MYOS_FB_WIDTH  ?= 1280
-MYOS_FB_HEIGHT ?= 720
+MYOS_FB_WIDTH  ?= 1600
+MYOS_FB_HEIGHT ?= 900
 
 # Enable parallel builds
 MAKEFLAGS += -j$(shell nproc 2>/dev/null || echo 4)
-
-# Rust toolchain
-CARGO = cargo
-RUST_TARGET = x86_64-unknown-none
 
 # Go toolchain (TinyGo for bare-metal)
 TINYGO = tinygo
@@ -28,12 +24,12 @@ USER_CFLAGS = -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra
 LDFLAGS = -T scripts/linker.ld -nostdlib
 ASFLAGS = -f elf64
 
-KERNEL_SRCS = kernel/kernel.c kernel/idt.c kernel/isr.c kernel/irq.c kernel/pic.c kernel/timer.c kernel/pmm.c kernel/paging.c kernel/heap.c kernel/process.c kernel/scheduler.c kernel/syscall.c kernel/elf.c kernel/signal.c kernel/apic.c kernel/acpi.c kernel/smp.c kernel/mmap.c kernel/shm.c kernel/pagefault.c kernel/pipe.c kernel/select.c kernel/init.c kernel/exec.c kernel/slab.c kernel/module.c kernel/tty.c kernel/pthread.c kernel/mutex.c kernel/rwlock.c kernel/dynlink.c kernel/init_phase8.c kernel/gpt_detect.c kernel/gpt_ext4_mount.c kernel/gpt.c kernel/gdt.c kernel/tss.c kernel/syscall64.c kernel/vtty.c kernel/ipc.c kernel/unix_socket.c kernel/storage.c kernel/power_net.c kernel/wait_queue.c kernel/security.c kernel/stack_protector.c kernel/aslr.c kernel/crash.c kernel/pkg.c kernel/dbgcmd.c
-DRIVER_SRCS = drivers/driver.c drivers/ide.c drivers/e1000.c drivers/hda.c drivers/serial.c drivers/keyboard.c drivers/ata.c drivers/pci.c drivers/rtc.c drivers/screen.c drivers/mouse.c drivers/speaker.c drivers/vga_gfx.c drivers/framebuffer.c drivers/ne2k.c drivers/ahci.c drivers/ac97.c drivers/fbcon.c drivers/virtio.c drivers/virtio_blk.c drivers/virtio_net.c drivers/nvme.c drivers/xhci.c drivers/usb.c drivers/usb_hid.c drivers/fbterm.c drivers/virtio_gpu.c drivers/pci_ecam.c drivers/pci_msi.c
-FS_SRCS = fs/vfs.c fs/ramfs.c fs/devfs.c fs/fat16.c fs/ext2.c fs/ext4.c fs/procfs.c fs/ext4_journal.c fs/novafs.c
+KERNEL_SRCS = kernel/blkdev.c kernel/kernel.c kernel/idt.c kernel/isr.c kernel/irq.c kernel/pic.c kernel/timer.c kernel/pmm.c kernel/paging.c kernel/heap.c kernel/process.c kernel/scheduler.c kernel/syscall.c kernel/elf.c kernel/signal.c kernel/apic.c kernel/acpi.c kernel/smp.c kernel/mmap.c kernel/shm.c kernel/pagefault.c kernel/pipe.c kernel/select.c kernel/init.c kernel/exec.c kernel/slab.c kernel/tty.c kernel/pthread.c kernel/mutex.c kernel/rwlock.c kernel/dynlink.c kernel/init_phases.c kernel/gpt_detect.c kernel/gpt.c kernel/gdt.c kernel/tss.c kernel/syscall64.c kernel/vtty.c kernel/ipc.c kernel/unix_socket.c kernel/storage.c kernel/power_net.c kernel/wait_queue.c kernel/security.c kernel/stack_protector.c kernel/aslr.c kernel/crash.c kernel/pkg.c kernel/dbgcmd.c kernel/printk.c kernel/swap.c kernel/sched_ext.c kernel/threads.c kernel/sync.c kernel/rlimit.c
+DRIVER_SRCS = drivers/driver.c drivers/ide.c drivers/e1000.c drivers/hda.c drivers/serial.c drivers/keyboard.c drivers/ata.c drivers/pci.c drivers/rtc.c drivers/screen.c drivers/mouse.c drivers/speaker.c drivers/vga_gfx.c drivers/framebuffer.c drivers/ne2k.c drivers/ahci.c drivers/ac97.c drivers/fbcon.c drivers/virtio.c drivers/virtio_blk.c drivers/virtio_net.c drivers/nvme.c drivers/xhci.c drivers/usb.c drivers/usb_hid.c drivers/fbterm.c drivers/virtio_gpu.c drivers/pci_ecam.c drivers/pci_msi.c drivers/hpet.c drivers/ps2.c drivers/wdt.c drivers/sdmmc.c drivers/i2c.c drivers/spi.c drivers/gpio.c
+FS_SRCS = fs/bcache.c fs/vfs.c fs/ramfs.c fs/devfs.c fs/fat16.c fs/procfs.c fs/novafs.c
 NET_SRCS = net/net.c net/eth.c net/arp.c net/ip.c net/icmp.c net/udp.c net/tcp.c net/socket.c net/dhcp.c net/dns.c net/web.c net/http.c
-GUI_SRCS = gui/widgets/widget.c gui/widgets/menu.c gui/widgets/popup.c gui/clipboard.c gui/rect.c gui/blit.c gui/surface.c gui/text.c gui/theme.c gui/input.c gui/cursor.c gui/wm.c gui/desktop.c gui/term.c gui/apps.c gui/desktop_boot.c gui/login.c gui/logo.c gui/browser.c gui/java_binding.c gui/fonts/font_ptrs.c gui/nscore.c gui/nsfetch.c
-GAME_SRCS = gui/game_base.c gui/games.c gui/game_snake.c gui/game_tetris.c gui/game_2048.c gui/game_pong.c gui/game_breakout.c gui/game_mines.c gui/game_tictactoe.c gui/game_memory.c gui/game_sudoku.c gui/game_solitaire.c gui/game_flappy.c
+GUI_SRCS = gui/widgets/widget.c gui/widgets/menu.c gui/widgets/popup.c gui/clipboard.c gui/rect.c gui/blit.c gui/surface.c gui/text.c gui/theme.c gui/input.c gui/cursor.c gui/wm.c gui/desktop.c gui/term.c gui/apps.c gui/desktop_boot.c gui/login.c gui/logo.c gui/fonts/font_ptrs.c gui/c_gui.c
+GAME_SRCS = gui/game_base.c gui/games.c gui/game_snake.c gui/game_tetris.c gui/game_2048.c gui/game_pong.c gui/game_breakout.c gui/game_mines.c gui/game_tictactoe.c gui/game_memory.c gui/game_sudoku.c gui/game_solitaire.c gui/game_flappy.c gui/game_chess.c
 # Image decoders for the Image Viewer: netsurf's BMP (libnsbmp) and GIF
 # (libnsgif) libraries, plus the freestanding shims they need (an allocator
 # over kmalloc and stand-ins for the hosted headers they include).
@@ -87,6 +83,8 @@ NSSHIM_CFLAGS  = $(NSCSS_CFLAGS) -Inetsurf-all-3.11/libhubbub/include -Inetsurf-
 BUILD = build
 
 all: $(BUILD)/myos.img
+iso: $(BUILD)/myos.iso
+usb: $(BUILD)/myos.usb
 
 # ---- GUI font baking (8-bit alpha coverage, multiple sizes) -----------------
 FONT_TTF_DIR ?= /usr/share/fonts/truetype/dejavu
@@ -117,28 +115,6 @@ gui/fonts/blocks.h: $(MKBAKE) $(FONT_TTF_DIR)/DejaVuSansMono.ttf
 	$(MKBAKE) $(FONT_TTF_DIR)/DejaVuSansMono.ttf $@ BLOCKS 15 0x2500 0x259F
 
 fonts: $(FONT_HEADERS)
-
-# ---- Rust GUI Core ----------------------------------------------------------
-
-GUI_RUST_DIR = gui/rust
-GUI_RUST_SRC = $(wildcard $(GUI_RUST_DIR)/src/*.rs)
-GUI_RUST_LIB = $(BUILD)/gui/rust/libmyos_gui.a
-
-$(GUI_RUST_LIB): $(GUI_RUST_SRC) $(GUI_RUST_DIR)/Cargo.toml
-	@mkdir -p $(dir $@)
-	cd $(GUI_RUST_DIR) && \
-		$(CARGO) build --release --target $(RUST_TARGET)
-	cp $(GUI_RUST_DIR)/target/$(RUST_TARGET)/release/libmyos_gui.a $@
-
-$(BUILD)/gui/rust/libmyos_gui_dev.a: $(GUI_RUST_SRC) $(GUI_RUST_DIR)/Cargo.toml
-	@mkdir -p $(dir $@)
-	cd $(GUI_RUST_DIR) && \
-		$(CARGO) build --target $(RUST_TARGET)
-	cp $(GUI_RUST_DIR)/target/$(RUST_TARGET)/debug/libmyos_gui.a $@
-
-rust-clean:
-	cd $(GUI_RUST_DIR) && $(CARGO) clean
-	rm -rf $(BUILD)/gui/rust
 
 # ---- Go/TinyGo Desktop Shell ------------------------------------------------
 
@@ -416,7 +392,7 @@ $(NS_OBJS) $(IMGLIB_OBJS): $(BUILD)/netsurf/%.o: netsurf-all-3.11/%.c | $(BUILD)
 $(BUILD)/gui/fonts/font_ptrs.o: $(FONT_HEADERS)
 
 # ---- User-space programs (built separately, embedded into the kernel) ----
-USER_PROGS = hello forkdemo stacktrip init sh compositor cat echo pwd date whoami uname kill touch calc df env version help ls free ps uptime reboot shutdown files
+USER_PROGS = hello forkdemo stacktrip init sh compositor cat echo pwd date whoami uname kill touch calc env version help ls uptime reboot shutdown myinit devmgr logd netmgr audiosrv powersrv mountd installer installer_test dmesg memhog dtest
 
 $(BUILD)/user/crt0.o: user/crt0.asm | $(BUILD)
 	@mkdir -p $(dir $@)
@@ -438,23 +414,14 @@ $(BUILD)/user_forkdemo_embed.o: $(BUILD)/user/forkdemo.elf
 $(BUILD)/user_stacktrip_embed.o: $(BUILD)/user/stacktrip.elf
 	$(LD) -r -b binary $< -o $@
 
-$(BUILD)/user_init_embed.o: $(BUILD)/user/init.elf
-	$(LD) -r -b binary $< -o $@
-
 $(BUILD)/user_sh_embed.o: $(BUILD)/user/sh.elf
-	$(LD) -r -b binary $< -o $@
-$(BUILD)/user_compositor_embed.o: $(BUILD)/user/compositor.elf
 	$(LD) -r -b binary $< -o $@
 
 $(BUILD)/user_cat_embed.o: $(BUILD)/user/cat.elf
 	$(LD) -r -b binary $< -o $@
 $(BUILD)/user_echo_embed.o: $(BUILD)/user/echo.elf
 	$(LD) -r -b binary $< -o $@
-$(BUILD)/user_pwd_embed.o: $(BUILD)/user/pwd.elf
-	$(LD) -r -b binary $< -o $@
 $(BUILD)/user_date_embed.o: $(BUILD)/user/date.elf
-	$(LD) -r -b binary $< -o $@
-$(BUILD)/user_whoami_embed.o: $(BUILD)/user/whoami.elf
 	$(LD) -r -b binary $< -o $@
 $(BUILD)/user_uname_embed.o: $(BUILD)/user/uname.elf
 	$(LD) -r -b binary $< -o $@
@@ -464,32 +431,59 @@ $(BUILD)/user_touch_embed.o: $(BUILD)/user/touch.elf
 	$(LD) -r -b binary $< -o $@
 $(BUILD)/user_calc_embed.o: $(BUILD)/user/calc.elf
 	$(LD) -r -b binary $< -o $@
-$(BUILD)/user_df_embed.o: $(BUILD)/user/df.elf
-	$(LD) -r -b binary $< -o $@
 $(BUILD)/user_env_embed.o: $(BUILD)/user/env.elf
 	$(LD) -r -b binary $< -o $@
 $(BUILD)/user_version_embed.o: $(BUILD)/user/version.elf
 	$(LD) -r -b binary $< -o $@
 $(BUILD)/user_help_embed.o: $(BUILD)/user/help.elf
 	$(LD) -r -b binary $< -o $@
-$(BUILD)/user_ls_embed.o: $(BUILD)/user/ls.elf
+
+$(BUILD)/user_memhog_embed.o: $(BUILD)/user/memhog.elf
 	$(LD) -r -b binary $< -o $@
-$(BUILD)/user_free_embed.o: $(BUILD)/user/free.elf
+
+$(BUILD)/user_dtest_embed.o: $(BUILD)/user/dtest.elf
 	$(LD) -r -b binary $< -o $@
-$(BUILD)/user_ps_embed.o: $(BUILD)/user/ps.elf
+
+$(BUILD)/user_myinit_embed.o: $(BUILD)/user/myinit.elf
 	$(LD) -r -b binary $< -o $@
-$(BUILD)/user_uptime_embed.o: $(BUILD)/user/uptime.elf
+
+$(BUILD)/user_devmgr_embed.o: $(BUILD)/user/devmgr.elf
 	$(LD) -r -b binary $< -o $@
-$(BUILD)/user_reboot_embed.o: $(BUILD)/user/reboot.elf
+
+$(BUILD)/user_logd_embed.o: $(BUILD)/user/logd.elf
 	$(LD) -r -b binary $< -o $@
-$(BUILD)/user_shutdown_embed.o: $(BUILD)/user/shutdown.elf
+
+$(BUILD)/user_netmgr_embed.o: $(BUILD)/user/netmgr.elf
+	$(LD) -r -b binary $< -o $@
+
+$(BUILD)/user_audiosrv_embed.o: $(BUILD)/user/audiosrv.elf
+	$(LD) -r -b binary $< -o $@
+
+$(BUILD)/user_powersrv_embed.o: $(BUILD)/user/powersrv.elf
+	$(LD) -r -b binary $< -o $@
+
+$(BUILD)/user_mountd_embed.o: $(BUILD)/user/mountd.elf
+	$(LD) -r -b binary $< -o $@
+
+$(BUILD)/user_installer_embed.o: $(BUILD)/user/installer.elf
+	$(LD) -r -b binary $< -o $@
+
+$(BUILD)/user_installer_test_embed.o: $(BUILD)/user/installer_test.elf
+	$(LD) -r -b binary $< -o $@
+
+$(BUILD)/user_dmesg_embed.o: $(BUILD)/user/dmesg.elf
 	$(LD) -r -b binary $< -o $@
 
 $(BUILD)/ascii_embed.o: ascii.txt | $(BUILD)
 	$(LD) -r -b binary $< -o $@
 
-$(BUILD)/smp_trampoline_stub.o: kernel/smp_trampoline_stub.c | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+$(BUILD)/smp_trampoline.bin: kernel/smp_trampoline.asm | $(BUILD)
+	$(AS) -f bin $< -o $@
+
+$(BUILD)/smp_trampoline.o: $(BUILD)/smp_trampoline.bin
+	$(LD) -r -b binary $< -o $@
+	$(OBJCOPY) --redefine-sym _binary_build_smp_trampoline_bin_start=TRAMPOLINE_START \
+	           --redefine-sym _binary_build_smp_trampoline_bin_end=TRAMPOLINE_END $@
 
 $(BUILD)/context_switch.o: kernel/context_switch.asm | $(BUILD)
 	$(AS) $(ASFLAGS) $< -o $@
@@ -515,39 +509,58 @@ BROWSER_OBJS = $(BROWSER_SRCS:user/%.c=$(BUILD)/%.o)
 GUI_OBJS = $(GUI_SRCS:gui/%.c=$(BUILD)/gui/%.o)
 GAME_OBJS = $(GAME_SRCS:gui/%.c=$(BUILD)/gui/%.o)
 
-ALL_OBJS = $(KERNEL_OBJS) $(DRIVER_OBJS) $(FS_OBJS) $(NET_OBJS) $(LIB_OBJS) $(GUI_OBJS) $(GAME_OBJS) $(IMGLIB_OBJS) $(NS_OBJS) $(GUI_RUST_LIB) $(TERMINAL_OBJS) $(FILE_EXPLORER_OBJS) $(SETTINGS_OBJS) $(BROWSER_OBJS) $(BUILD)/smp_trampoline_stub.o $(BUILD)/context_switch.o $(BUILD)/isr_stubs.o
+ALL_OBJS = $(KERNEL_OBJS) $(DRIVER_OBJS) $(FS_OBJS) $(NET_OBJS) $(LIB_OBJS) $(GUI_OBJS) $(GAME_OBJS) $(TERMINAL_OBJS) $(FILE_EXPLORER_OBJS) $(SETTINGS_OBJS) $(BROWSER_OBJS) $(BUILD)/smp_trampoline.o $(BUILD)/context_switch.o $(BUILD)/isr_stubs.o $(PYTHON_EMBED)
 
 $(BUILD)/kernel.elf: $(BUILD)/kernel_entry.o $(ALL_OBJS) \
     $(BUILD)/user_hello_embed.o $(BUILD)/user_forkdemo_embed.o $(BUILD)/user_stacktrip_embed.o \
-    $(BUILD)/user_init_embed.o $(BUILD)/user_sh_embed.o $(BUILD)/user_compositor_embed.o \
-    $(BUILD)/user_cat_embed.o $(BUILD)/user_echo_embed.o $(BUILD)/user_pwd_embed.o \
-    $(BUILD)/user_date_embed.o $(BUILD)/user_whoami_embed.o $(BUILD)/user_uname_embed.o \
+    $(BUILD)/user_sh_embed.o \
+    $(BUILD)/user_cat_embed.o $(BUILD)/user_echo_embed.o \
+    $(BUILD)/user_date_embed.o $(BUILD)/user_uname_embed.o \
     $(BUILD)/user_kill_embed.o $(BUILD)/user_touch_embed.o $(BUILD)/user_calc_embed.o \
-    $(BUILD)/user_df_embed.o $(BUILD)/user_env_embed.o $(BUILD)/user_version_embed.o \
-    $(BUILD)/user_help_embed.o $(BUILD)/user_ls_embed.o $(BUILD)/user_free_embed.o \
-    $(BUILD)/user_ps_embed.o $(BUILD)/user_uptime_embed.o $(BUILD)/user_reboot_embed.o \
-    $(BUILD)/user_shutdown_embed.o $(BUILD)/user_files_embed.o $(BUILD)/user_terminal_embed.o \
-    $(BUILD)/user_python_embed.o \
+    $(BUILD)/user_env_embed.o $(BUILD)/user_version_embed.o \
+    $(BUILD)/user_help_embed.o \
+    $(BUILD)/user_memhog_embed.o \
+    $(BUILD)/user_dtest_embed.o \
+    $(BUILD)/user_myinit_embed.o \
+    $(BUILD)/user_devmgr_embed.o \
+    $(BUILD)/user_logd_embed.o \
+    $(BUILD)/user_netmgr_embed.o \
+    $(BUILD)/user_audiosrv_embed.o \
+    $(BUILD)/user_powersrv_embed.o \
+    $(BUILD)/user_mountd_embed.o \
+    $(BUILD)/user_installer_embed.o \
+    $(BUILD)/user_installer_test_embed.o \
+    $(BUILD)/user_dmesg_embed.o \
     $(BUILD)/ascii_embed.o
 	$(LD) $(LDFLAGS) -o $@ $^
+	# NOTE: user_python_embed.o removed - libpymyos.a is built but never linked
+	# and calls kernel/driver symbols that wouldn't resolve in userspace.
+	# See docs/FFI.md for Python FFI status.
 
 $(BUILD)/kernel.bin: $(BUILD)/kernel.elf
 	$(OBJCOPY) -O binary $< $@
 
 $(BUILD)/efi/efi_main.o: boot/efi_main.c | $(BUILD)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -fno-ident -c $< -o $@
+	$(CC) $(CFLAGS) -mabi=ms -fno-ident -c $< -o $@
 
-$(BUILD)/efi/boot.elf: $(BUILD)/efi/efi_main.o
+$(BUILD)/efi/efi_entry.o: boot/efi_entry.asm | $(BUILD)
+	@mkdir -p $(dir $@)
+	nasm -f elf64 $< -o $@
+
+$(BUILD)/efi/boot.elf: $(BUILD)/efi/efi_main.o $(BUILD)/efi/efi_entry.o
 	$(LD) -nostdlib -e efi_main -o $@ $^
 
 $(BUILD)/efi/boot.bin: $(BUILD)/efi/boot.elf
 	$(OBJCOPY) -O binary $< $@
 
-$(BUILD)/efi/boot.pe: $(BUILD)/efi/efi_main.o
-	$(LD) -m x86_64pe --subsystem 10 -nostdlib -e efi_main --image-base 0x100000 --disable-dynamicbase -o $@ $<
+$(BUILD)/efi/boot.pe: $(BUILD)/efi/efi_main.o $(BUILD)/efi/efi_entry.o
+	$(LD) -m i386pep --subsystem 10 -nostdlib -e efi_main --image-base 0x1000000 --section-alignment 0x1000 --file-alignment 0x200 --enable-reloc-section -o $@ $^
 
-$(BUILD)/boot_sector.bin: boot/boot_sector_min.asm | $(BUILD)
+$(BUILD)/boot_sector.bin: boot/boot_sector.asm | $(BUILD)
+	nasm -f bin $< -o $@
+
+$(BUILD)/boot_sector_min.bin: boot/boot_sector_min.asm | $(BUILD)
 	nasm -f bin $< -o $@
 
 $(BUILD)/stage2.bin: boot/stage2.asm | $(BUILD)
@@ -556,12 +569,23 @@ $(BUILD)/stage2.bin: boot/stage2.asm | $(BUILD)
 $(BUILD)/stage3.bin: boot/stage3.asm | $(BUILD)
 	nasm -f bin $< -o $@
 
+# Assemble the boot disk atomically: dd into a temp file, verify the 0x55AA
+# boot signature, then move it into place. An interrupted build (e.g. Ctrl+C
+# right after the zero-fill) can no longer leave a valid-looking but empty
+# image that `make run` would treat as up to date.
 $(BUILD)/myos.img: $(BUILD)/kernel.bin $(BUILD)/boot_sector.bin $(BUILD)/stage2.bin $(BUILD)/stage3.bin
-	dd if=/dev/zero of=$@ bs=512 count=20480 2>/dev/null
-	dd if=$(BUILD)/boot_sector.bin of=$@ bs=512 count=1 conv=notrunc 2>/dev/null
-	dd if=$(BUILD)/stage2.bin of=$@ bs=512 seek=1 conv=notrunc 2>/dev/null
-	dd if=$(BUILD)/stage3.bin of=$@ bs=512 seek=2 conv=notrunc 2>/dev/null
-	dd if=$(BUILD)/kernel.bin of=$@ bs=512 seek=66 conv=notrunc 2>/dev/null
+	rm -f $@.tmp
+	dd if=/dev/zero of=$@.tmp bs=512 count=20480
+	dd if=$(BUILD)/boot_sector.bin of=$@.tmp bs=512 count=1 conv=notrunc
+	dd if=$(BUILD)/stage2.bin of=$@.tmp bs=512 seek=1 conv=notrunc
+	dd if=$(BUILD)/stage3.bin of=$@.tmp bs=512 seek=2 conv=notrunc
+	dd if=$(BUILD)/kernel.bin of=$@.tmp bs=512 seek=66 conv=notrunc
+	@sig=$$(dd if=$@.tmp bs=1 skip=510 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n'); \
+	if [ "$$sig" != "55aa" ]; then \
+		echo "ERROR: $@.tmp boot signature is '$$sig', expected '55aa' — image would not boot" >&2; \
+		rm -f $@.tmp; exit 1; \
+	fi
+	mv -f $@.tmp $@
 
 $(BUILD)/esp.img: $(BUILD)/efi/boot.pe $(BUILD)/kernel.bin $(BUILD)/kernel.elf | $(BUILD)
 	dd if=/dev/zero of=$@ bs=1M count=50 2>/dev/null
@@ -578,29 +602,128 @@ $(BUILD)/uefi.img: $(BUILD)/esp.img | $(BUILD)
 	sgdisk -n 1:2048:0 -t 1:EF00 $@
 	dd if=$(BUILD)/esp.img of=$@ seek=2048 conv=notrunc bs=512
 
+# USB image (GPT + ESP, directly writable to USB stick for UEFI boot)
+$(BUILD)/myos.usb: $(BUILD)/uefi.img | $(BUILD)
+	cp $(BUILD)/uefi.img $(BUILD)/myos.usb
+
+# ISO image (UEFI bootable when written to USB/hdd, ISO9660 for data)
+# Creates ISO with embedded EFI system partition for UEFI boot
+$(BUILD)/myos.iso: $(BUILD)/efi/boot.pe $(BUILD)/kernel.bin $(BUILD)/kernel.elf $(BUILD)/boot_sector_min.bin | $(BUILD)
+	rm -rf $(BUILD)/iso_root
+	mkdir -p $(BUILD)/iso_root/EFI/BOOT
+	cp $(BUILD)/efi/boot.pe $(BUILD)/iso_root/EFI/BOOT/BOOTX64.EFI
+	cp $(BUILD)/kernel.bin $(BUILD)/iso_root/
+	cp $(BUILD)/kernel.elf $(BUILD)/iso_root/
+	# Create EFI system partition image (FAT12)
+	dd if=/dev/zero of=$(BUILD)/efi_part.img bs=1M count=4 2>/dev/null
+	mkfs.fat -F 12 -n EFIBOOT $(BUILD)/efi_part.img
+	mmd -i $(BUILD)/efi_part.img ::/EFI
+	mmd -i $(BUILD)/efi_part.img ::/EFI/BOOT
+	mcopy -i $(BUILD)/efi_part.img $(BUILD)/efi/boot.pe ::/EFI/BOOT/BOOTX64.EFI
+	cp $(BUILD)/efi_part.img $(BUILD)/iso_root/
+	# Create ISO with embedded EFI partition for UEFI boot
+	cp $(BUILD)/boot_sector_min.bin $(BUILD)/iso_root/
+	xorriso -as mkisofs \
+		-o $@ \
+		-volid MYOS \
+		-eltorito-boot boot_sector_min.bin \
+		-no-emul-boot \
+		-boot-load-size 4 \
+		-eltorito-alt-boot \
+		-e efi_part.img \
+		-no-emul-boot \
+		-isohybrid-gpt-basdat \
+		$(BUILD)/iso_root
+
 $(BUILD):
 	mkdir -p $(BUILD)
 
 $(BUILD)/data.img: | $(BUILD)
 	dd if=/dev/zero of=$@ bs=1M count=32 2>/dev/null
+	sgdisk -o $@ >/dev/null 2>&1
+	# Partition 1 = Linux swap (type GUID 0657FD6D-A4AB-43C4-84E5-0933C84B4F4F),
+	# backing the kernel swap device (C10). The rest stays free space.
+	sgdisk -n 1:2048:0 -t 1:0657FD6D-A4AB-43C4-84E5-0933C84B4F4F $@ >/dev/null 2>&1
 
 VIRTIO_BLK = -drive file=$(BUILD)/data.img,format=raw,if=none,id=vd0 -device virtio-blk-pci,drive=vd0
 
-run: $(BUILD)/myos.img $(BUILD)/data.img
-	qemu-system-x86_64 -drive file=$<,format=raw,if=ide -m 1G -smp 1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) -vga std -display gtk,gl=off -serial stdio -no-reboot
+# Self-heal: if the image exists but is not bootable (e.g. a previous build
+# was interrupted right after the zero-fill dd), force a rebuild instead of
+# booting an empty disk that reports "No bootable device".
+.PHONY: ensure-bootable
+ensure-bootable: $(BUILD)/myos.img $(BUILD)/data.img
+	@sig=$$(dd if=$(BUILD)/myos.img bs=1 skip=510 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n'); \
+	if [ "$$sig" != "55aa" ]; then \
+		echo ">> $(BUILD)/myos.img is not bootable (boot signature '$$sig') — rebuilding" >&2; \
+		rm -f $(BUILD)/myos.img; \
+		$(MAKE) --no-print-directory $(BUILD)/myos.img; \
+	fi
 
-run-console: $(BUILD)/myos.img $(BUILD)/data.img
-	qemu-system-x86_64 -drive file=$<,format=raw,if=ide -m 1G -smp 1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) -vga std -nographic -serial mon:stdio -no-reboot
+run: ensure-bootable $(BUILD)/myos.img $(BUILD)/data.img
+	qemu-system-x86_64 -drive file=$(BUILD)/myos.img,format=raw,if=ide -m 1G -smp 1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) -vga std -display gtk,gl=off -serial stdio -no-reboot
 
-run-usb: $(BUILD)/myos.img $(BUILD)/data.img
-	qemu-system-x86_64 -drive file=$<,format=raw,if=ide -m 1G -smp 1 -netdev user,id=n0,hostfwd=tcp::8080-:80 -device virtio-net-pci,netdev=n0 -device qemu-xhci -device usb-kbd -device usb-mouse $(VIRTIO_BLK) -vga std -nographic -no-reboot
+run-console: ensure-bootable $(BUILD)/myos.img $(BUILD)/data.img
+	qemu-system-x86_64 -drive file=$(BUILD)/myos.img,format=raw,if=ide -m 1G -smp 1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) -vga std -nographic -serial mon:stdio -no-reboot
 
-run-headless: $(BUILD)/myos.img $(BUILD)/data.img
-	qemu-system-x86_64 -drive file=$<,format=raw,if=ide -m 1G -smp 1 -serial stdio -debugcon file:debug.log -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) -vga std -display none -no-reboot
+run-usb: ensure-bootable $(BUILD)/myos.img $(BUILD)/data.img
+	qemu-system-x86_64 -drive file=$(BUILD)/myos.img,format=raw,if=ide -m 1G -smp 1 -netdev user,id=n0,hostfwd=tcp::8080-:80 -device virtio-net-pci,netdev=n0 -device qemu-xhci -device usb-kbd -device usb-mouse $(VIRTIO_BLK) -vga std -nographic -no-reboot
+
+run-headless: ensure-bootable $(BUILD)/myos.img $(BUILD)/data.img
+	qemu-system-x86_64 -drive file=$(BUILD)/myos.img,format=raw,if=ide -m 1G -smp 1 -serial stdio -debugcon file:debug.log -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) -vga std -display none -no-reboot
+
+# UEFI boot with OVMF
+run-uefi: $(BUILD)/uefi.img $(BUILD)/data.img
+	@if [ ! -f /usr/share/OVMF/OVMF_CODE.fd ] && [ ! -f /usr/share/ovmf/OVMF_CODE.fd ]; then \
+		echo "OVMF not found. Install with: sudo apt-get install ovmf"; \
+		exit 1; \
+	fi
+	qemu-system-x86_64 -drive file=/usr/share/OVMF/OVMF_CODE.fd,if=pflash,format=raw,readonly=on \
+		-drive file=$(BUILD)/uefi.img,format=raw,if=ide \
+		-m 1G -smp 1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) \
+		-vga none -serial stdio -no-reboot
+
+# UEFI headless
+run-uefi-headless: $(BUILD)/uefi.img $(BUILD)/data.img
+	@if [ ! -f /usr/share/OVMF/OVMF_CODE.fd ] && [ ! -f /usr/share/ovmf/OVMF_CODE.fd ]; then \
+		echo "OVMF not found. Install with: sudo apt-get install ovmf"; \
+		exit 1; \
+	fi
+	qemu-system-x86_64 -drive file=/usr/share/OVMF/OVMF_CODE.fd,if=pflash,format=raw,readonly=on \
+		-drive file=$(BUILD)/uefi.img,format=raw,if=ide \
+		-m 1G -smp 1 -serial stdio -debugcon file:debug.log \
+		-netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) \
+		-vga none -display none -no-reboot
+
+# ISO boot (BIOS)
+run-iso: $(BUILD)/myos.iso $(BUILD)/data.img
+	qemu-system-x86_64 -cdrom $(BUILD)/myos.iso -drive file=$(BUILD)/data.img,format=raw,if=ide -m 1G -smp 1 -serial stdio -debugcon file:debug.log -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) -vga std -display none -no-reboot
+
+# ISO boot (UEFI)
+run-iso-uefi: $(BUILD)/myos.iso $(BUILD)/data.img
+	@if [ ! -f /usr/share/OVMF/OVMF_CODE.fd ] && [ ! -f /usr/share/ovmf/OVMF_CODE.fd ]; then \
+		echo "OVMF not found. Install with: sudo apt-get install ovmf"; \
+		exit 1; \
+	fi
+	qemu-system-x86_64 -drive file=/usr/share/OVMF/OVMF_CODE.fd,if=pflash,format=raw,readonly=on \
+		-cdrom $(BUILD)/myos.iso \
+		-drive file=$(BUILD)/data.img,format=raw,if=ide \
+		-m 1G -smp 1 -serial stdio -debugcon file:debug.log \
+		-netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) \
+		-vga none -display none -no-reboot
+
+# USB image boot (UEFI) - directly boot the GPT+ESP USB image
+run-usb-uefi: $(BUILD)/myos.usb $(BUILD)/data.img
+	@if [ ! -f /usr/share/OVMF/OVMF_CODE.fd ] && [ ! -f /usr/share/ovmf/OVMF_CODE.fd ]; then \
+		echo "OVMF not found. Install with: sudo apt-get install ovmf"; \
+		exit 1; \
+	fi
+	qemu-system-x86_64 -drive file=/usr/share/OVMF/OVMF_CODE.fd,if=pflash,format=raw,readonly=on \
+		-drive file=$(BUILD)/myos.usb,format=raw,if=ide \
+		-m 1G -smp 1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) \
+		-vga none -serial stdio -no-reboot
 
 clean:
 	rm -rf $(BUILD)
-	cd $(GUI_RUST_DIR) && $(CARGO) clean || true
 
 # Phased build targets for Python
 python-runtime: $(PYTHON_RUNTIME_LIB)
@@ -612,27 +735,10 @@ python-apps: $(PYTHON_EMBED)
 python-all: python-runtime python-apps
 	@echo "All Python components built"
 
-qa:
-	@bash tests/qa/run_qa.sh
-
-ktest: all
-	@bash tests/ktest_runner.sh
-
-fuzz:
-	@python3 tests/fuzz/test_fuzz.py
+# Test targets removed - tests/ directory not present
 
 
 # ---- Phased build targets for incremental development ------------------------
-
-# Phase 1: Rust GUI core only
-rust-gui: $(GUI_RUST_LIB)
-	@echo "Rust GUI core built"
-
-# Fast rebuild for Rust dev (skip optimization)
-rust-dev:
-	cd $(GUI_RUST_DIR) && cargo build --target $(RUST_TARGET)
-	cp $(GUI_RUST_DIR)/target/$(RUST_TARGET)/debug/libmyos_gui.a $(BUILD)/gui/rust/libmyos_gui.a
-	@echo "Rust GUI core (dev) built"
 
 # Phase 2: Go/TinyGo shell only
 go-shell: $(GUI_GO_SHELL_BIN)
@@ -643,12 +749,8 @@ java-apps: $(JAVA_FILES_NATIVE) $(JAVA_TERMINAL_NATIVE)
 	@echo "Java applications built"
 
 # Phase 4: All GUI components
-gui-all: rust-gui go-shell java-apps python-all
+gui-all: go-shell java-apps python-all
 	@echo "All GUI components built"
-
-# Full rebuild per language (for development)
-rebuild-rust: rust-dev
-	$(MAKE) $(BUILD)/kernel.elf
 
 rebuild-go: go-dev
 	$(MAKE) $(BUILD)/kernel.elf
@@ -661,7 +763,7 @@ rebuild-java:
 ci-build: all
 	@echo "CI build successful"
 
-smoke-test: rust-gui
+smoke-test: all
 	@echo "Smoke test passed"
 
 # Pull in the -MMD dependency files

@@ -21,6 +21,9 @@ typedef struct ns_page ns_page_t;
  * on malformed input — unparsable junk renders as text. NULL only on OOM. */
 ns_page_t *ns_page_parse(const char *html, size_t len, int viewport_w);
 
+/* Simple text-only page for fallback when HTML parsing fails */
+ns_page_t *ns_page_parse_simple_text(const char *text, size_t len, int viewport_w);
+
 /* Convenience: read a local file from the VFS and parse it. */
 ns_page_t *ns_page_parse_file(const char *vfs_path, int viewport_w);
 

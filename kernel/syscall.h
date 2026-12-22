@@ -17,7 +17,6 @@
 #define SYS_SLEEP    10
 #define SYS_YIELD    11
 #define SYS_KILL     12
-#define SYS_BRK      13
 #define SYS_MMAP     14
 #define SYS_MUNMAP   15
 #define SYS_MPROTECT 16
@@ -49,7 +48,7 @@
 #define SYS_GUI_RENDER_FRAME          53
 #define SYS_GUI_SET_FRAMEBUFFER       54
 #define SYS_GUI_WINDOW_COUNT          55
-#define SYS_GUI_GET_WINDOW            56
+/* SYS_GUI_GET_WINDOW REMOVED - violated FFI invariant 4 (returned raw kernel pointer) */
 #define SYS_GUI_PUSH_KEY_EVENT        57
 #define SYS_GUI_PUSH_MOUSE_EVENT      58
 #define SYS_GUI_FOCUS_WINDOW          59
@@ -129,6 +128,14 @@
 #define SYS_SIGRETURN      101
 #define SYS_SIGPROCMASK    102
 
+/* User-space file operations */
+#define SYS_FILE_READ       115
+#define SYS_FILE_WRITE      116
+#define SYS_FILE_CREATE     117
+#define SYS_FILE_DELETE     118
+#define SYS_FILE_LIST       119
+#define SYS_FILE_INFO       120
+
 /* Professional ABI Versioning & Extended Subsystems */
 #define ABI_VERSION_MAJOR 1
 #define ABI_VERSION_MINOR 0
@@ -142,9 +149,10 @@
 #define SYS_ACCEPT         108
 #define SYS_CONNECT        109
 #define SYS_POLL           110
-#define SYS_DLOPEN         111
-#define SYS_DLSYM          112
-#define SYS_DLCLOSE        113
+#define SYS_DNS_RESOLVE    111
+#define SYS_DLOPEN         112
+#define SYS_DLSYM          113
+#define SYS_DLCLOSE        114
 
 #define NUM_SYSCALLS 256
 
@@ -158,6 +166,9 @@
 #define EFAULT  14
 #define EINVAL  22
 #define ENOSYS  38
+#define EHOSTUNREACH  119
+#define ENETUNREACH  120
+#define ENOMEM       12
 
 void syscall_init(void);
 void syscall_dispatch(registers_t *regs);

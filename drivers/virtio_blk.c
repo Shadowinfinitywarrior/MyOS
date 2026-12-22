@@ -2,6 +2,7 @@
 #include "virtio.h"
 #include "../kernel/heap.h"
 #include "../kernel/paging.h"
+#include "../include/spinlock.h"
 #include "../lib/string.h"
 #include "../lib/printf.h"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
@@ -10,6 +11,13 @@ static virtio_device_t *dev=NULL;
 static virtqueue_t *vq=NULL;
 static uint64_t cap=0;
 static uint32_t size_max=512;
+/* Serializes every request against the (shared, lock-free) vring bookkeeping:
+ * free list, avail->idx and last_used_idx are all touched by submit() and the
+ * function can run concurrently from several processes (novafs/ext2 writes
+ * from one process racing another's I/O). Without this two submitters alias
+ * descriptors and consume each other's used-ring entries, so the device DMAs
+ * into buffers we have already freed and the heap corrupts. */
+static spinlock_t blk_lock=SPINLOCK_INIT;
 
 static uint64_t config_u64(virtio_device_t *d,uint16_t off){
     uint8_t b[8];
@@ -54,9 +62,7 @@ void virtio_blk_init(void){
             (unsigned)virtio_get_status(dev),(unsigned)dev->transport);
 }
 
-static int submit(uint32_t sector,uint32_t cnt,void *buf,int write){
-    if(!dev||!vq) return -1;
-    if(!cap||(uint64_t)sector+cnt>cap) return -1;
+static int submit_locked(uint32_t sector,uint32_t cnt,void *buf,int write){
     virtio_blk_req_t *req=kmalloc(sizeof(virtio_blk_req_t));
     if(!req) return -1;
     uint8_t *status=kmalloc(1);
@@ -86,8 +92,16 @@ static int submit(uint32_t sector,uint32_t cnt,void *buf,int write){
     uint32_t len=0;
     int done=virtqueue_get_buf(vq,&len);
     while(done<0){
-        if(++spin>50000000UL){
-            virtqueue_release_buf(vq,(uint16_t)head);
+        if(++spin>5000000UL){
+            /* Timed out: the device may still own our descriptors. Drain
+             * everything it has completed so far, then reset the free list
+             * and our consumed index so a late completion can never be
+             * mistaken for (and released over) a future request's
+             * freshly-allocated descriptors. */
+            while((done=virtqueue_get_buf(vq,&len))>=0)
+                virtqueue_release_buf(vq,(uint16_t)done);
+            virtqueue_reset(vq);
+            kprintf("[VIRTIO-BLK] request timed out (sector %u); queue reset\n",sector);
             kfree(data_raw); kfree(status); kfree(req);
             return -1;
         }
@@ -100,6 +114,19 @@ static int submit(uint32_t sector,uint32_t cnt,void *buf,int write){
     kfree(data_raw);
     kfree(status);
     kfree(req);
+    return rc;
+}
+
+static int submit(uint32_t sector,uint32_t cnt,void *buf,int write){
+    if(!dev||!vq) return -1;
+    if(!cap||(uint64_t)sector+cnt>cap) return -1;
+    /* One lock across the whole synchronous request: it is short (the
+     * device caps transfers at size_max, currently a single sector), and it
+     * makes the vring state and the completion poll atomic against other
+     * processes and the timer interrupt. */
+    uint64_t flags=spin_lock_irqsave(&blk_lock);
+    int rc=submit_locked(sector,cnt,buf,write);
+    spin_unlock_irqrestore(&blk_lock,flags);
     return rc;
 }
 

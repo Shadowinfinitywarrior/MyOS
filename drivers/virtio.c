@@ -183,6 +183,7 @@ int virtqueue_get_buf(virtqueue_t *vq,uint32_t *len){
     if(vq->last_used_idx==used_idx) return -1;
     uint16_t slot=(uint16_t)(vq->last_used_idx%vq->num);
     vring_used_elem_t *e=&vq->used->ring[slot];
+    if(e->id>=vq->num) return -1;   /* corrupt/desynced ring: never walk a wild id */
     if(len) *len=e->len;
     vq->last_used_idx++;
     return (int)e->id;
@@ -201,6 +202,19 @@ void virtqueue_release_buf(virtqueue_t *vq,uint16_t head){
         if(next==VQ_NO_DESC) break;
         cur=next;
     }
+}
+
+void virtqueue_reset(virtqueue_t *vq){
+    if(!vq) return;
+    for(uint16_t i=0;i<vq->num;i++){
+        vq->desc[i].addr=0;
+        vq->desc[i].len=0;
+        vq->desc[i].flags=0;
+        vq->desc[i].next=(uint16_t)((i+1<vq->num)?(i+1):VQ_NO_DESC);
+    }
+    vq->free_head=0;
+    vq->num_free=vq->num;
+    vq->last_used_idx=(uint16_t)(vq->used->idx&0xFFFF);
 }
 
 static int find_virtio_cap(uint8_t bus,uint8_t slot,uint8_t func,uint8_t want,virtio_pci_cap_t *out){

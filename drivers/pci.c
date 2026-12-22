@@ -99,7 +99,7 @@ int pci_find_by_class(uint8_t class_code, uint8_t subclass, pci_device_t *out) {
 
 int pci_enable_bus_master(uint8_t bus, uint8_t slot, uint8_t func) {
     uint16_t cmd = pci_read_cfg16(bus, slot, func, 0x04);
-    cmd |= (1 << 2) | (1 << 0); /* Bus Master Enable + I/O Space Enable */
+    cmd |= (1 << 0) | (1 << 1) | (1 << 2); /* I/O Space + Memory Space + Bus Master */
     pci_write_cfg(bus, slot, func, 0x04, (uint32_t)cmd);
     return 0;
 }

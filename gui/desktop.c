@@ -22,12 +22,16 @@
 #include "../drivers/rtc.h"
 #include "../kernel/process.h"
 #include "../kernel/storage.h"
+#include "../kernel/pmm.h"
+#include "../kernel/paging.h"
 #include "../drivers/framebuffer.h"
 #include "../drivers/rtc.h"
 #include "../drivers/keyboard.h"
 #include "../drivers/speaker.h"
 #include "../kernel/power_net.h"
+#include "../kernel/acpi.h"
 #include "../include/rust_gui.h"
+#include "icons_baked.h"
 
 
 /* ---- layout & geometry -------------------------------------------------- */
@@ -35,7 +39,6 @@
 static int scr_w, scr_h;
 static int topbar_h = 32;
 static int dock_w = 380, dock_h = 48, dock_x, dock_y;
-static int lnav_w = 46, lnav_h = 260, lnav_x = 8, lnav_y = 36;
 static int workarea_bottom;
 
 typedef struct icon_slot {
@@ -47,6 +50,13 @@ typedef struct icon_slot {
 static icon_slot_t icons[DESKTOP_MAX_ICONS];
 static int         icon_count;
 
+/* Desktop icon selection: a single tap highlights the icon; a second tap on
+ * the same icon within 400 ms opens the app (single vs double tap). */
+#define DESKTOP_DOUBLE_TAP_MS 400
+static int     icon_selected = -1;  /* currently selected icon, -1 = none  */
+static int     tap_icon = -1;       /* icon of the last single tap         */
+static uint32_t tap_ms;              /* when that tap happened              */
+
 /* Drag-and-drop: dragging a desktop icon over an open Files window copies the
  * file that icon stands for into the directory the window has open. */
 static bool dnd_dragging;      /* past the move threshold, a drag is live */
@@ -57,7 +67,6 @@ static bool dnd_over_files;    /* hovering the Files drop target      */
 static bool        menu_open;
 static int         menu_hot = -1;
 static int         dock_hot = -1;
-static int         lnav_hot = -1;
 static bool        wallpaper_done;
 static bool        lock_force_full = true;
 static uint32_t    last_clock_s;
@@ -495,71 +504,80 @@ const app_entry_t *desktop_app_at(int i) {
     return &apps[i];
 }
 
+/* A launch only needs the dock's running indicator refreshed; the Start-menu
+ * row handler closes the menu itself and the new window damages its own rect.
+ * (A full desktop_invalidate() here forced a wallpaper regeneration and a
+ * full-screen LFB copy on every launch — the visible launch hitch.) */
+static void desktop_after_launch(void) {
+    fb_add_damage(dock_x - 6, dock_y - 6, dock_w + 12, dock_h + 12);
+}
+
 bool desktop_launch(const char *name) {
     if (!name) return false;
+    kprintf("[DBG] launch %s\n", name);
     for (int i = 0; i < APP_COUNT; i++) {
         if (strcmp(apps[i].name, name) == 0) {
             apps[i].launch();
-            desktop_invalidate();
+            desktop_after_launch();
             return true;
         }
     }
     if (strcmp(name, "tor") == 0 || strcmp(name, "Tor") == 0 ||
         strcmp(name, "Browser") == 0 || strcmp(name, "browser") == 0) {
         launch_browser();
-        desktop_invalidate();
+        desktop_after_launch();
         return true;
     }
     if (strcmp(name, "terminal") == 0 || strcmp(name, "sh") == 0 || strcmp(name, "shell") == 0) {
         launch_terminal();
-        desktop_invalidate();
+        desktop_after_launch();
         return true;
     }
     if (strcmp(name, "files") == 0 || strcmp(name, "storage") == 0 ||
         strcmp(name, "novafs") == 0 || strcmp(name, "packages") == 0 ||
         strcmp(name, "apt") == 0) {
         launch_files();
-        desktop_invalidate();
+        desktop_after_launch();
         return true;
     }
     if (strcmp(name, "calc") == 0 || strcmp(name, "calculator") == 0) {
         launch_calculator();
-        desktop_invalidate();
+        desktop_after_launch();
         return true;
     }
     if (strcmp(name, "editor") == 0 || strcmp(name, "notepad") == 0 || strcmp(name, "edit") == 0) {
         launch_editor();
-        desktop_invalidate();
+        desktop_after_launch();
         return true;
     }
     if (strcmp(name, "music") == 0 || strcmp(name, "player") == 0 || strcmp(name, "sound") == 0) {
         launch_player();
-        desktop_invalidate();
+        desktop_after_launch();
         return true;
     }
     if (strcmp(name, "settings") == 0 || strcmp(name, "control") == 0) {
         launch_settings();
-        desktop_invalidate();
+        desktop_after_launch();
         return true;
     }
     if (strcmp(name, "sysinfo") == 0 || strcmp(name, "system") == 0) {
         launch_sysinfo();
-        desktop_invalidate();
+        desktop_after_launch();
         return true;
     }
     if (strcmp(name, "calendar") == 0 || strcmp(name, "Calendar") == 0 || strcmp(name, "cal") == 0) {
         app_open_calendar();
-        desktop_invalidate();
+        desktop_after_launch();
         return true;
     }
     if (strcmp(name, "network") == 0 || strcmp(name, "Network") == 0 || strcmp(name, "net") == 0 || strcmp(name, "wifi") == 0) {
         app_open_network();
-        desktop_invalidate();
+        desktop_after_launch();
         return true;
     }
     if (strcmp(name, "power") == 0 || strcmp(name, "Power") == 0 || strcmp(name, "battery") == 0) {
         app_open_power();
-        desktop_invalidate();
+        desktop_after_launch();
         return true;
     }
     return false;
@@ -568,6 +586,38 @@ bool desktop_launch(const char *name) {
 /* ---- wallpaper ----------------------------------------------------------- */
 
 static surface_t *wallpaper_surf;
+
+/* The full-screen wallpaper surface costs 5.8 MB of ARGB at 1600x900 — far
+ * too much to take from the 16 MB kernel heap (the browser's page parser
+ * then fails with "Out of memory"). Back it with PMM pages mapped at a
+ * fixed high virtual slot, exactly like the framebuffer's back buffer. */
+#define WALLPAPER_VA 0xE8000000ULL   /* LFB 0xE0000000, back buffer 0xE4000000 */
+static surface_t wallpaper_storage;
+static bool      wallpaper_storage_ready;
+static uint64_t  wallpaper_phys;
+static uint32_t  wallpaper_pages;
+
+static bool wallpaper_storage_alloc(int w, int h) {
+    if (wallpaper_storage_ready && wallpaper_storage.w >= w &&
+        wallpaper_storage.h >= h)
+        return true;                        /* existing run still fits */
+    if (wallpaper_phys) {                   /* mode grew: release old run */
+        for (uint32_t i = 0; i < wallpaper_pages; i++)
+            pmm_free_page(wallpaper_phys + (uint64_t)i * PAGE_SIZE);
+        wallpaper_phys = 0;
+        wallpaper_storage_ready = false;
+        wallpaper_surf = NULL;
+    }
+    wallpaper_pages = ((uint32_t)w * (uint32_t)h * 4 + PAGE_SIZE - 1) / PAGE_SIZE;
+    wallpaper_phys = pmm_alloc_contiguous(wallpaper_pages);
+    if (!wallpaper_phys) return false;
+    for (uint32_t i = 0; i < wallpaper_pages; i++)
+        paging_map(WALLPAPER_VA + (uint64_t)i * PAGE_SIZE,
+                   wallpaper_phys + (uint64_t)i * PAGE_SIZE,
+                   PAGE_PRESENT | PAGE_WRITE);
+    wallpaper_storage_ready = true;
+    return true;
+}
 static int current_theme_id = 0;
 
 void desktop_set_theme(const char *name) {
@@ -637,7 +687,15 @@ static void apply_orb(uint32_t *p, int stride, int w, int water_y,
 
 static void draw_wallpaper(void) {
     if (!wallpaper_surf) {
-        wallpaper_surf = surface_create(scr_w, scr_h);
+        if (wallpaper_storage_alloc(scr_w, scr_h)) {
+            wallpaper_storage.pixels = (uint32_t *)(uintptr_t)WALLPAPER_VA;
+            wallpaper_storage.w = scr_w;
+            wallpaper_storage.h = scr_h;
+            wallpaper_storage.pitch = scr_w * 4;
+            wallpaper_surf = &wallpaper_storage;
+        } else {
+            wallpaper_surf = surface_create(scr_w, scr_h);   /* heap fallback */
+        }
         if (!wallpaper_surf) return;
     }
     surface_t *s = wallpaper_surf;
@@ -975,97 +1033,110 @@ void desktop_format_clock(char *buf, int len, bool with_seconds) {
 
 /* ---- App tiles for menus and launchers ----------------------------------- */
 
+/* Tile gradients behind each baked icon, matching apps[] order. The artwork
+ * covers most of the card; these only show through transparent corners. */
+static const struct { uint32_t top, bot, border; } tile_grad[BAKED_ICON_COUNT] = {
+    { RGB(0x1E,0x24,0x2F), RGB(0x10,0x14,0x1C), RGB(0x38,0x44,0x56) }, /* Terminal   */
+    { RGB(0x1A,0x8A,0xCC), RGB(0x0E,0x4B,0x80), RGB(0x40,0xB5,0xF5) }, /* Browser    */
+    { RGB(0x2B,0x7E,0xF5), RGB(0x18,0x54,0xBA), RGB(0x5E,0x9D,0xF8) }, /* Files      */
+    { RGB(0x0E,0x7C,0x86), RGB(0x06,0x4A,0x52), RGB(0x2F,0xB8,0xC6) }, /* Editor     */
+    { RGB(0xF0,0xAC,0x2E), RGB(0xB8,0x74,0x12), RGB(0xFA,0xC4,0x5A) }, /* Calculator */
+    { RGB(0xE0,0x55,0x9D), RGB(0x8A,0x2A,0x66), RGB(0xF5,0x82,0xBE) }, /* Music      */
+    { RGB(0x35,0x45,0x5E), RGB(0x1C,0x26,0x37), RGB(0x5A,0x73,0x9C) }, /* Settings   */
+    { RGB(0x2E,0xB0,0x55), RGB(0x1A,0x72,0x33), RGB(0x4C,0xD2,0x76) }, /* System     */
+    { RGB(0x5E,0x6F,0xE0), RGB(0x33,0x3F,0x9A), RGB(0x8C,0x97,0xF2) }, /* Help       */
+    { RGB(0x94,0x5E,0xFA), RGB(0x64,0x31,0xC4), RGB(0xAF,0x83,0xFB) }, /* About      */
+    { RGB(0x22,0xA7,0xC4), RGB(0x0E,0x63,0x76), RGB(0x4F,0xD2,0xEA) }, /* Screenshot */
+    { RGB(0xE8,0xB9,0x3A), RGB(0xA9,0x7C,0x14), RGB(0xF7,0xD5,0x76) }, /* Notes      */
+    { RGB(0x4A,0x6F,0xA5), RGB(0x2A,0x45,0x68), RGB(0x7F,0xA3,0xD8) }, /* Disk       */
+    { RGB(0xE0,0x7A,0x2E), RGB(0x8F,0x4A,0x12), RGB(0xF2,0xA2,0x5E) }, /* Packages   */
+    { RGB(0x3A,0xA6,0xDD), RGB(0x1F,0x6E,0x9A), RGB(0x6F,0xC8,0xF0) }, /* Images     */
+    { RGB(0x39,0xA8,0x3C), RGB(0x1E,0x63,0x20), RGB(0x66,0xD2,0x69) }, /* Snake      */
+    { RGB(0xD8,0x54,0x3E), RGB(0x8C,0x2E,0x1E), RGB(0xF0,0x80,0x60) }, /* Tetris     */
+    { RGB(0xE8,0xB3,0x3A), RGB(0x9C,0x74,0x14), RGB(0xF7,0xD0,0x76) }, /* 2048       */
+    { RGB(0x5A,0x64,0x72), RGB(0x2E,0x34,0x3C), RGB(0x9A,0xA6,0xB4) }, /* Pong       */
+    { RGB(0x8A,0x4F,0xD8), RGB(0x54,0x2A,0x8C), RGB(0xB2,0x7F,0xF2) }, /* Breakout   */
+    { RGB(0x60,0x70,0x84), RGB(0x36,0x40,0x4C), RGB(0x94,0xA4,0xB8) }, /* Minesweeper*/
+    { RGB(0x2E,0x9E,0xA0), RGB(0x17,0x5D,0x5E), RGB(0x54,0xC8,0xCA) }, /* Tic-Tac-Toe*/
+    { RGB(0xD8,0x60,0x7A), RGB(0x8C,0x30,0x46), RGB(0xF2,0x94,0xA8) }, /* Memory     */
+    { RGB(0x3A,0x5A,0xA8), RGB(0x1E,0x32,0x60), RGB(0x6C,0x8C,0xD8) }, /* Sudoku     */
+    { RGB(0x2E,0x8C,0x4A), RGB(0x1A,0x54,0x2C), RGB(0x58,0xCC,0x7E) }, /* Solitaire  */
+    { RGB(0x39,0xB8,0xD8), RGB(0x1E,0x7A,0x8C), RGB(0x76,0xE0,0xF2) }, /* Flappy     */
+};
+
+/* Blit a region of a baked RGBA app icon over the back buffer with a
+ * per-pixel straight-alpha blend and a rounded-corner mask so square
+ * artwork reads as an app card and circular artwork keeps its corners. */
+static void blit_icon_region(uint32_t *bb, int stride, const uint32_t *src,
+                             int src_size, int sx, int sy, int w, int h,
+                             int dx, int dy) {
+    int radius = w * 22 / 100;
+    long r2 = (long)radius * radius;
+    for (int iy = 0; iy < h; iy++) {
+        int dyy = dy + iy;
+        if (dyy < 0 || dyy >= scr_h) continue;
+        uint32_t *row = bb + (size_t)dyy * (uint32_t)stride;
+        const uint32_t *srow = src + (size_t)(sy + iy) * (size_t)src_size + (size_t)sx;
+        for (int ix = 0; ix < w; ix++) {
+            int dxx = dx + ix;
+            if (dxx < 0 || dxx >= scr_w) continue;
+            if (radius > 0) {
+                int cx = ix, cy = iy;
+                if (ix < radius) cx = radius;
+                else if (ix >= w - radius) cx = w - 1 - radius;
+                if (iy < radius) cy = radius;
+                else if (iy >= h - radius) cy = h - 1 - radius;
+                if (cx != ix || cy != iy) {
+                    int ex = ix - cx, ey = iy - cy;
+                    if ((long)ex * ex + (long)ey * ey > r2) continue;
+                }
+            }
+            uint32_t s = srow[ix];
+            uint32_t a = (s >> 24) & 0xFF;
+            if (a == 0) continue;
+            if (a >= 255) { row[dxx] = s & 0xFFFFFF; continue; }
+            uint32_t d = row[dxx];
+            uint32_t inv = 256 - a;
+            uint32_t r = ((((d >> 16) & 0xFF) * inv) + (((s >> 16) & 0xFF) * a)) >> 8;
+            uint32_t g = ((((d >> 8) & 0xFF) * inv) + (((s >> 8) & 0xFF) * a)) >> 8;
+            uint32_t b = ((((d) & 0xFF) * inv) + (((s) & 0xFF) * a)) >> 8;
+            row[dxx] = (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
 static void draw_app_tile(uint32_t *bb, int stride, int x, int y, int size, int app_idx) {
+    if (app_idx < 0 || app_idx >= BAKED_ICON_COUNT) return;
     rect_t r = { x, y, size, size };
     rect_t sh = { x + 1, y + 2, size, size };
     draw_round_rect(bb, stride, &sh, 10, RGB(0, 0, 0), 120);
 
-    color_t bg_top, bg_bot, border_col;
-    switch (app_idx) {
-        case 0: /* Terminal */
-            bg_top = RGB(0x1E, 0x24, 0x2F); bg_bot = RGB(0x10, 0x14, 0x1C);
-            border_col = RGB(0x38, 0x44, 0x56);
-            break;
-        case 1: /* NetSurf Browser */
-            bg_top = RGB(0x1A, 0x8A, 0xCC); bg_bot = RGB(0x0E, 0x4B, 0x80);
-            border_col = RGB(0x40, 0xB5, 0xF5);
-            break;
-        case 2: /* Files */
-            bg_top = RGB(0x2B, 0x7E, 0xF5); bg_bot = RGB(0x18, 0x54, 0xBA);
-            border_col = RGB(0x5E, 0x9D, 0xF8);
-            break;
-        case 3: /* System */
-            bg_top = RGB(0x2E, 0xB0, 0x55); bg_bot = RGB(0x1A, 0x72, 0x33);
-            border_col = RGB(0x4C, 0xD2, 0x76);
-            break;
-        case 4: /* Help */
-            bg_top = RGB(0xF0, 0xAC, 0x2E); bg_bot = RGB(0xB8, 0x74, 0x12);
-            border_col = RGB(0xFA, 0xC4, 0x5A);
-            break;
-        case 5: /* About */
-        default:
-            bg_top = RGB(0x94, 0x5E, 0xFA); bg_bot = RGB(0x64, 0x31, 0xC4);
-            border_col = RGB(0xAF, 0x83, 0xFB);
-            break;
-    }
+    uint32_t bg_top   = tile_grad[app_idx].top;
+    uint32_t bg_bot   = tile_grad[app_idx].bot;
+    uint32_t border_c = tile_grad[app_idx].border;
 
     draw_round_rect(bb, stride, &r, 10, bg_top, 255);
     rect_t bot_half = { x, y + size / 2, size, size - size / 2 };
     draw_round_rect(bb, stride, &bot_half, 10, bg_bot, 160);
-    draw_round_outline(bb, stride, &r, 10, border_col, 1, 230);
 
-    int cx = x + size / 2;
-    int cy = y + size / 2;
-
-    if (app_idx == 0) { /* Terminal >_ */
-        color_t ch_col = RGB(0x39, 0xD3, 0x53);
-        for (int i = 0; i <= 5; i++) {
-            px(bb, stride, cx - 8 + i, cy - 6 + i, ch_col);
-            px(bb, stride, cx - 8 + i, cy - 6 + i + 1, ch_col);
-            px(bb, stride, cx - 3 - i, cy + i, ch_col);
-            px(bb, stride, cx - 3 - i, cy + i + 1, ch_col);
-        }
-        color_t cur_col = RGB(0x58, 0xA6, 0xFF);
-        for (int i = 0; i < 7; i++) {
-            px(bb, stride, cx + 1 + i, cy + 4, cur_col);
-            px(bb, stride, cx + 1 + i, cy + 5, cur_col);
-        }
-    } else if (app_idx == 1) { /* NetSurf Browser Globe */
-        color_t gl_col = RGB(0xFF, 0xFF, 0xFF);
-        rect_t disc = { cx - 9, cy - 9, 18, 18 };
-        draw_round_rect(bb, stride, &disc, 9, gl_col, 255);
-        rect_t inner = { cx - 7, cy - 7, 14, 14 };
-        draw_round_rect(bb, stride, &inner, 7, bg_top, 255);
-        for (int i = -6; i <= 6; i++) {
-            px(bb, stride, cx + i, cy, RGB(0x80, 0xD0, 0xFF));
-            px(bb, stride, cx, cy + i, RGB(0x80, 0xD0, 0xFF));
-        }
-        rect_t shld = { cx - 3, cy - 3, 6, 6 };
-        draw_round_rect(bb, stride, &shld, 2, RGB(0xBD, 0x53, 0xED), 255);
-    } else if (app_idx == 2) { /* Files Folder */
-        color_t fld_col = RGB(0xFF, 0xFF, 0xFF);
-        rect_t tab = { cx - 10, cy - 8, 9, 4 };
-        draw_round_rect(bb, stride, &tab, 2, fld_col, 255);
-        rect_t body = { cx - 11, cy - 5, 22, 14 };
-        draw_round_rect(bb, stride, &body, 3, fld_col, 255);
-        rect_t inner = { cx - 9, cy - 3, 18, 10 };
-        draw_round_rect(bb, stride, &inner, 2, RGB(0x2B, 0x7E, 0xF5), 230);
-    } else if (app_idx == 3) { /* System */
-        color_t ekg_col = RGB(0xFF, 0xFF, 0xFF);
-        for (int i = -10; i <= -5; i++) { px(bb, stride, cx + i, cy, ekg_col); px(bb, stride, cx + i, cy + 1, ekg_col); }
-        for (int i = 0; i <= 7; i++) { px(bb, stride, cx - 5 + i / 2, cy - i, ekg_col); px(bb, stride, cx - 5 + i / 2, cy - i + 1, ekg_col); }
-        for (int i = 0; i <= 12; i++) { px(bb, stride, cx - 1 + i / 3, cy - 7 + i, ekg_col); px(bb, stride, cx - 1 + i / 3, cy - 7 + i + 1, ekg_col); }
-        for (int i = 3; i <= 10; i++) { px(bb, stride, cx + i, cy, ekg_col); px(bb, stride, cx + i, cy + 1, ekg_col); }
-    } else if (app_idx == 4) { /* Help */
-        color_t q_col = RGB(0xFF, 0xFF, 0xFF);
-        rect_t disc = { cx - 9, cy - 9, 18, 18 };
-        draw_round_rect(bb, stride, &disc, 9, q_col, 255);
-        rect_t inner = { cx - 7, cy - 7, 14, 14 };
-        draw_round_rect(bb, stride, &inner, 7, bg_top, 255);
-        draw_text_bb(bb, stride, font_bold(), cx - 3, cy - 7, "?", q_col);
-    } else { /* About */
-        logo_draw_buffer(bb, stride, scr_w, scr_h, cx, cy, 22);
+    /* Baked RGBA artwork: exact-size fast paths, otherwise center the 40px
+     * master (crop or letterbox) so odd sizes still render centered. */
+    const uint32_t *art;
+    int art_size;
+    if (size == ICON30_SIZE)      { art = icon30[app_idx]; art_size = ICON30_SIZE; }
+    else if (size == ICON36_SIZE) { art = icon36[app_idx]; art_size = ICON36_SIZE; }
+    else                          { art = icon40[app_idx]; art_size = ICON40_SIZE; }
+    if (art_size == size) {
+        blit_icon_region(bb, stride, art, art_size, 0, 0, size, size, x, y);
+    } else if (art_size > size) {
+        int crop = (art_size - size) / 2;
+        blit_icon_region(bb, stride, art, art_size, crop, crop, size, size, x, y);
+    } else {
+        blit_icon_region(bb, stride, art, art_size, 0, 0, art_size, art_size,
+                         x + (size - art_size) / 2, y + (size - art_size) / 2);
     }
+
+    draw_round_outline(bb, stride, &r, 10, border_c, 1, 230);
 }
 
 /* ---- Notification Toasts & Top Status Bar ------------------------------ */
@@ -1315,96 +1386,6 @@ static void draw_top_bar(uint32_t *bb, int stride) {
 
 /* ---- Left Vertical Navigation Strip ------------------------------------- */
 
-static void draw_left_nav(uint32_t *bb, int stride) {
-    rect_t bar = { lnav_x, lnav_y, lnav_w, lnav_h };
-    /* Soft ambient shadow */
-    rect_t sh = { lnav_x + 2, lnav_y + 4, lnav_w, lnav_h };
-    draw_round_rect(bb, stride, &sh, 14, RGB(0, 0, 0), 100);
-
-    /* Opaque body */
-    draw_round_rect(bb, stride, &bar, 14, RGB(18, 25, 42), 165);
-    draw_round_outline(bb, stride, &bar, 14, RGB(180, 215, 255), 1, 95);
-
-    /* Top highlight */
-    rect_t top_g = { lnav_x + 8, lnav_y + 2, lnav_w - 16, 1 };
-    draw_rect_aa(bb, stride, &top_g, RGB(255, 255, 255), 130);
-
-    /* 6 Nav Slots: Home, Apps, Terminal, Files, NetSurf Browser, Settings */
-    int slot_h = lnav_h / 6;
-    for (int i = 0; i < 6; i++) {
-        int iy = lnav_y + i * slot_h;
-        int cx = lnav_x + lnav_w / 2;
-        int cy = iy + slot_h / 2;
-
-        if (lnav_hot == i) {
-            rect_t slot_r = { lnav_x + 4, iy + 4, lnav_w - 8, slot_h - 8 };
-            draw_round_rect(bb, stride, &slot_r, 8, RGB(45, 75, 125), 190);
-            draw_round_outline(bb, stride, &slot_r, 8, RGB(110, 180, 255), 1, 210);
-            rect_t p_shine = { lnav_x + 8, iy + 6, lnav_w - 16, 1 };
-            draw_rect_aa(bb, stride, &p_shine, RGB(255, 255, 255), 120);
-        }
-
-        switch (i) {
-            case 0: { /* Home (Little House) */
-                color_t hc = RGB(220, 235, 255);
-                for (int d = 0; d <= 7; d++) {
-                    px(bb, stride, cx - d, cy - 2 + d, hc);
-                    px(bb, stride, cx + d, cy - 2 + d, hc);
-                }
-                rect_t wll = { cx - 5, cy + 5, 11, 7 };
-                draw_round_rect(bb, stride, &wll, 2, hc, 255);
-                break;
-            }
-            case 1: { /* Apps (Grid) */
-                color_t ac = menu_open ? RGB(75, 175, 255) : RGB(200, 220, 245);
-                for (int gy = -5; gy <= 5; gy += 5) {
-                    for (int gx = -5; gx <= 5; gx += 5) {
-                        rect_t dot = { cx + gx - 1, cy + gy - 1, 3, 3 };
-                        draw_round_rect(bb, stride, &dot, 1, ac, 255);
-                    }
-                }
-                break;
-            }
-            case 2: { /* Terminal (>_) */
-                color_t tc = RGB(55, 215, 115);
-                for (int d = 0; d <= 4; d++) {
-                    px(bb, stride, cx - 5 + d, cy - 4 + d, tc);
-                    px(bb, stride, cx - 1 - d, cy + d, tc);
-                }
-                for (int d = 0; d < 5; d++) px(bb, stride, cx + 1 + d, cy + 4, RGB(85, 165, 255));
-                break;
-            }
-            case 3: { /* Files (Folder) */
-                rect_t fbody = { cx - 7, cy - 4, 14, 10 };
-                draw_round_rect(bb, stride, &fbody, 2, RGB(43, 126, 245), 255);
-                rect_t ftab = { cx - 7, cy - 7, 7, 3 };
-                draw_round_rect(bb, stride, &ftab, 1, RGB(43, 126, 245), 255);
-                break;
-            }
-            case 4: { /* NetSurf Browser (Shield/Globe) */
-                rect_t disc = { cx - 7, cy - 7, 14, 14 };
-                draw_round_rect(bb, stride, &disc, 7, RGB(35, 155, 230), 255);
-                rect_t inn = { cx - 5, cy - 5, 10, 10 };
-                draw_round_rect(bb, stride, &inn, 5, RGB(16, 24, 38), 255);
-                rect_t dot = { cx - 2, cy - 2, 4, 4 };
-                draw_round_rect(bb, stride, &dot, 2, RGB(189, 83, 237), 255);
-                break;
-            }
-            case 5: { /* Settings (Gear) */
-                rect_t gear = { cx - 6, cy - 6, 12, 12 };
-                draw_round_rect(bb, stride, &gear, 6, RGB(180, 195, 215), 255);
-                rect_t hole = { cx - 3, cy - 3, 6, 6 };
-                draw_round_rect(bb, stride, &hole, 3, RGB(14, 18, 28), 255);
-                for (int g = -8; g <= 8; g += 8) {
-                    px(bb, stride, cx + g, cy, RGB(180, 195, 215));
-                    px(bb, stride, cx, cy + g, RGB(180, 195, 215));
-                }
-                break;
-            }
-        }
-    }
-}
-
 /* ---- Bottom dock ---------------------------------------------------- */
 
 static wm_window_t *dock_window_for(int slot);
@@ -1448,34 +1429,33 @@ static void draw_dock(uint32_t *bb, int stride) {
                 logo_draw_buffer(bb, stride, scr_w, scr_h, cx, cy - 1, 24);
                 break;
             }
-            case 1: { /* File Manager */
-                rect_t fld = { cx - 10, cy - 7, 20, 15 };
-                draw_round_rect(bb, stride, &fld, 3, RGB(43, 126, 245), 255);
+            case 1: /* Files */
+                blit_icon_region(bb, stride, icon36[2], ICON36_SIZE, 0, 0,
+                                 ICON36_SIZE, ICON36_SIZE, cx - 18, cy - 18);
                 break;
-            }
-            case 2: { /* Terminal */
-                rect_t tbox = { cx - 10, cy - 9, 20, 17 };
-                draw_round_rect(bb, stride, &tbox, 4, RGB(22, 28, 38), 255);
+            case 2: /* Terminal */
+                blit_icon_region(bb, stride, icon36[0], ICON36_SIZE, 0, 0,
+                                 ICON36_SIZE, ICON36_SIZE, cx - 18, cy - 18);
                 break;
-            }
-            case 3: { /* NetSurf Browser */
-                rect_t gbody = { cx - 10, cy - 10, 20, 20 };
-                draw_round_rect(bb, stride, &gbody, 8, RGB(26, 138, 204), 255);
+            case 3: /* NetSurf Browser */
+                blit_icon_region(bb, stride, icon36[1], ICON36_SIZE, 0, 0,
+                                 ICON36_SIZE, ICON36_SIZE, cx - 18, cy - 18);
                 break;
-            }
-            case 4: { /* Settings / System */
-                rect_t sbox = { cx - 10, cy - 10, 20, 19 };
-                draw_round_rect(bb, stride, &sbox, 4, RGB(35, 44, 60), 255);
+            case 4: /* Settings */
+                blit_icon_region(bb, stride, icon36[6], ICON36_SIZE, 0, 0,
+                                 ICON36_SIZE, ICON36_SIZE, cx - 18, cy - 18);
                 break;
-            }
-            case 5: { /* Gallery / Photos */
-                rect_t pframe = { cx - 10, cy - 9, 20, 17 };
-                draw_round_rect(bb, stride, &pframe, 3, RGB(220, 230, 245), 255);
+            case 5: /* Gallery / Photos */
+                blit_icon_region(bb, stride, icon36[14], ICON36_SIZE, 0, 0,
+                                 ICON36_SIZE, ICON36_SIZE, cx - 18, cy - 18);
                 break;
-            }
-            case 6: { /* Trash */
-                rect_t tcan = { cx - 6, cy - 5, 12, 12 };
-                draw_round_rect(bb, stride, &tcan, 2, RGB(140, 155, 175), 255);
+            case 6: { /* Trash — lid, tapered can and ribs */
+                color_t tc = RGB(176, 188, 208), tc2 = RGB(120, 134, 156);
+                draw_rect_aa(bb, stride, &(rect_t){cx - 9, cy - 11, 18, 2}, tc, 255);
+                draw_rect_aa(bb, stride, &(rect_t){cx - 4, cy - 13, 8, 2}, tc, 255);
+                draw_round_rect(bb, stride, &(rect_t){cx - 7, cy - 9, 14, 17}, 3, tc2, 255);
+                for (int i = -4; i <= 4; i += 4)
+                    draw_rect_aa(bb, stride, &(rect_t){cx + i - 1, cy - 6, 2, 11}, tc, 170);
                 break;
             }
         }
@@ -1513,6 +1493,8 @@ static wg_widget_t   menu_root;
 static wg_textfield_t menu_search;
 static wg_row_t      menu_rows[APP_COUNT];
 static wg_button_t   menu_lock_btn;
+static wg_button_t   menu_restart_btn;
+static wg_button_t   menu_shutdown_btn;
 static int           menu_visible[APP_COUNT];
 static int           menu_visible_count;
 static int           menu_scroll;        /* first visible row index */
@@ -1603,6 +1585,14 @@ static void menu_lock_click(wg_widget_t *w, void *user) {
     login_lock();
 }
 
+static void menu_power_click(wg_widget_t *w, void *user) {
+    (void)w;
+    int action = (int)(intptr_t)user;
+    menu_open = false;
+    if (action == 0) acpi_reboot();
+    else acpi_shutdown();
+}
+
 static void menu_build_widgets(void) {
     if (menu_surf) { surface_destroy(menu_surf); menu_surf = NULL; }
     menu_surf = surface_create(MENU_W, MENU_H);
@@ -1628,6 +1618,14 @@ static void menu_build_widgets(void) {
                    rect_make(MENU_W - MENU_PAD - 64, MENU_H - MENU_PAD - 32, 64, 28),
                    "Lock", menu_lock_click, NULL);
     wg_add(&menu_root, &menu_lock_btn.w);
+    wg_button_init(&menu_restart_btn,
+                   rect_make(MENU_W - MENU_PAD - 72 - 64, MENU_H - MENU_PAD - 32, 64, 28),
+                   "Restart", menu_power_click, (void *)(intptr_t)0);
+    wg_add(&menu_root, &menu_restart_btn.w);
+    wg_button_init(&menu_shutdown_btn,
+                   rect_make(MENU_W - MENU_PAD - 144 - 64, MENU_H - MENU_PAD - 32, 64, 28),
+                   "Shut Down", menu_power_click, (void *)(intptr_t)1);
+    wg_add(&menu_root, &menu_shutdown_btn.w);
 
     menu_widgets_ready = true;
     menu_filter_rebuild();
@@ -1755,6 +1753,12 @@ static void draw_desktop_icons(uint32_t *bb, int stride) {
             draw_round_outline(bb, stride, &plate, 12, RGB(120, 185, 255), 1, 200);
             rect_t p_shine = { s->x + 10, s->y + 2, 68, 1 };
             draw_rect_aa(bb, stride, &p_shine, RGB(255, 255, 255), 120);
+        }
+        /* Selected (single tap): stronger fill + accent outline, clearly
+         * distinct from hover and from the opened state. */
+        if ((int)i == icon_selected) {
+            draw_round_rect(bb, stride, &plate, 12, RGB(28, 70, 140), 215);
+            draw_round_outline(bb, stride, &plate, 12, RGB(90, 200, 255), 2, 255);
         }
         draw_app_tile(bb, stride, s->x + 24, s->y + 6, 40, i);
         const char *nm = s->app->name;
@@ -2001,6 +2005,11 @@ void desktop_set_screen(int w, int h) {
     dock_y = scr_h - 58;
     wm_resize(w, h);
     wallpaper_done = false;
+    /* Force the wallpaper surface to be re-wrapped at the new size; a
+     * PMM-backed run is reused when it still fits, grown otherwise. */
+    if (wallpaper_surf && wallpaper_surf != &wallpaper_storage)
+        surface_destroy(wallpaper_surf);
+    wallpaper_surf = NULL;
     fb_add_damage(0, 0, scr_w, scr_h);
 }
 
@@ -2014,15 +2023,10 @@ void desktop_init(int w, int h) {
     dock_x = (scr_w - dock_w) / 2;
     dock_y = scr_h - 58;
 
-    lnav_w = 46;
-    lnav_h = 260;
-    lnav_x = 8;
-    lnav_y = 36;
 
     menu_open = false;
     menu_hot = -1;
     dock_hot = -1;
-    lnav_hot = -1;
     wallpaper_done = false;
     icon_count = 0;
     notif_count = 0;
@@ -2161,16 +2165,6 @@ static void dock_activate(int slot) {
     wm_focus(win);
 }
 
-/* ---- Left navigation bar clicks ----------------------------------------- */
-
-static bool in_left_nav(int x, int y, int *slot) {
-    if (x >= lnav_x && x < lnav_x + lnav_w && y >= lnav_y && y < lnav_y + lnav_h) {
-        if (slot) *slot = (y - lnav_y) * 6 / lnav_h;
-        return true;
-    }
-    return false;
-}
-
 static int menu_index_at(int x, int y) {
     if (!menu_open) return -1;
     int mw = 310, mh = 380;
@@ -2256,20 +2250,6 @@ static bool desktop_click(int x, int y) {
         return false;
     }
 
-    /* Left navigation bar clicks */
-    int lslot;
-    if (in_left_nav(x, y, &lslot)) {
-        switch (lslot) {
-            case 0: wm_minimize_all(); break;
-            case 1: menu_open = !menu_open; if (menu_open) { menu_scroll = 0; menu_hot = 0; } break;
-            case 2: launch_terminal(); break;
-            case 3: launch_files(); break;
-            case 4: launch_browser(); break;
-            case 5: launch_sysinfo(); break;
-        }
-        return true;
-    }
-
     /* Bottom dock clicks */
     int dslot;
     if (in_dock(x, y, &dslot)) {
@@ -2278,25 +2258,39 @@ static bool desktop_click(int x, int y) {
     }
     (void)0;
 
-    /* Desktop icon click opens the app */
+    /* Desktop icons: a single tap selects (visually distinct from opening);
+     * a second tap on the same icon within 400 ms opens the app. */
     int ic = icon_at(x, y);
     if (ic >= 0) {
-        desktop_launch(icons[ic].app->name);
+        uint32_t now_ms = timer_get_ms();
+        if (ic == tap_icon && (uint32_t)(now_ms - tap_ms) <= DESKTOP_DOUBLE_TAP_MS) {
+            icon_selected = -1;
+            tap_icon = -1;
+            desktop_launch(icons[ic].app->name);
+        } else {
+            icon_selected = ic;
+            tap_icon = ic;
+            tap_ms = now_ms;
+        }
         return true;
     }
+    if (icon_selected >= 0) { icon_selected = -1; tap_icon = -1; }
     return false;
 }
 
-static void desktop_hover(int x, int y) {
+static bool desktop_hover(int x, int y) {
+    bool changed = false;
     int ds;
-    dock_hot = in_dock(x, y, &ds) ? ds : -1;
-    int ls;
-    lnav_hot = in_left_nav(x, y, &ls) ? ls : -1;
-    menu_hot = menu_index_at(x, y);
+    int ndock = in_dock(x, y, &ds) ? ds : -1;
+    if (ndock != dock_hot) { dock_hot = ndock; changed = true; }
+    int nmenu = menu_index_at(x, y);
+    if (nmenu != menu_hot) { menu_hot = nmenu; changed = true; }
     for (int i = 0; i < icon_count; i++) {
         rect_t r = { icons[i].x, icons[i].y, ICON_W, ICON_H };
-        icons[i].hot = rect_contains_point(&r, x, y);
+        bool hot = rect_contains_point(&r, x, y);
+        if (hot != icons[i].hot) { icons[i].hot = hot; changed = true; }
     }
+    return changed;
 }
 
 /* ---- frame rendering ---------------------------------------------------- */
@@ -2316,6 +2310,7 @@ void desktop_tick(void) {
 
         /* If event unlocked the screen, force a full refresh on next tick */
         if (!login_is_locked()) {
+            kprintf("[DBG] unlocked\n");
             wallpaper_done = false;
             lock_force_full = true;
             fb_flush_all();
@@ -2352,8 +2347,11 @@ void desktop_tick(void) {
         return;
     }
 
+    bool hover_changed = false;   /* a pointer move changed a hover highlight */
+    bool scene_event = false;     /* any key/button/wheel event */
     gui_event_t ev;
     while (input_poll(&ev)) {
+        if (ev.type != EV_MOUSE_MOVE) scene_event = true;
         /* Wheel over the open Start menu pages the app list. */
         if (menu_open && ev.type == EV_MOUSE_SCROLL) {
             rect_t card;
@@ -2417,7 +2415,7 @@ void desktop_tick(void) {
                 mev.y = ev.y - card.y;
                 wg_event(&menu_root, &mev);
             }
-            desktop_hover(ev.x, ev.y);
+            if (desktop_hover(ev.x, ev.y)) hover_changed = true;
             wm_handle_event(&ev);
             continue;
         }
@@ -2460,7 +2458,6 @@ void desktop_tick(void) {
             if (desktop_click(ev.x, ev.y)) continue;
         }
         if (ev.type == EV_KEY_DOWN) {
-            kprintf("[KEY] kc=0x%x mod=0x%x ascii=%d\n", ev.keycode, ev.modifiers, (int)ev.ascii);
             /* Super/Win: toggle the Start menu on release, unless another key
              * was pressed while it was held (i.e. it was a shortcut). */
             if (ev.keycode == KEY_LEFT_META || ev.keycode == KEY_RIGHT_META) {
@@ -2514,6 +2511,41 @@ void desktop_tick(void) {
                     wg_event(&menu_root, &kev);
                     continue;
                 }
+            }
+            /* Global app/window shortcuts. Ctrl+Alt combos stay inside the
+             * desktop so they work from any window. */
+            if ((ev.modifiers & KMOD_CTRL) && (ev.modifiers & KMOD_ALT)) {
+                if (ev.keycode == KEY_T) { launch_terminal(); continue; }
+                if (ev.keycode == KEY_B) { launch_browser(); continue; }
+                if (ev.keycode == KEY_F) { app_open_files(); continue; }
+                if (ev.keycode == KEY_E) { app_open_editor(); continue; }
+            }
+            if ((ev.modifiers & KMOD_CTRL) && ev.keycode == KEY_TAB) {
+                wm_cycle_next();
+                continue;
+            }
+            if ((ev.modifiers & KMOD_CTRL) && ev.keycode == KEY_W) {
+                wm_window_t *fw = wm_focused();
+                if (fw) wm_close(fw);
+                continue;
+            }
+            if ((ev.modifiers & KMOD_CTRL) && ev.keycode == KEY_M) {
+                wm_window_t *fw = wm_focused();
+                if (fw) {
+                    if (fw->flags & WF_MINIMIZED) {
+                        fw->flags &= ~WF_MINIMIZED;
+                        wm_raise(fw);
+                    } else {
+                        fw->flags |= WF_MINIMIZED;
+                    }
+                    wm_invalidate_all();
+                }
+                continue;
+            }
+            if (((ev.modifiers & KMOD_CTRL) && (ev.modifiers & KMOD_SHIFT) &&
+                 ev.keycode == KEY_S) || ev.keycode == KEY_PRINT_SCREEN) {
+                app_open_screenshot();
+                continue;
             }
             if ((ev.modifiers & KMOD_META) && ev.keycode == KEY_D) {
                 wm_minimize_all();
@@ -2607,11 +2639,48 @@ void desktop_tick(void) {
 
     /* The clock only needs redrawing once a second */
     uint32_t secs = timer_get_seconds();
+    bool clock_tick = false;
     if (secs != last_clock_s) {
         last_clock_s = secs;
         desktop_format_clock(clock_buf, sizeof(clock_buf), true);
         fb_add_damage(0, 0, scr_w, topbar_h + 20);
+        clock_tick = true;
     }
+
+    /* ---- Frame gate: composite only when the scene changed ----------------
+     * Input is always dispatched above, so click/key latency is unaffected;
+     * idle frames skip the whole paint pass instead of rebuilding the
+     * wallpaper + every window + chrome 60x a second. Anything without an
+     * explicit trigger is swept up by a 250 ms heartbeat. A pure pointer
+     * move is NOT a scene change: it takes the cursor fast path below. */
+    static uint32_t last_build_ms;
+    uint32_t now_ms = timer_get_ms();
+    bool build = scene_event || hover_changed || clock_tick ||
+                 (uint32_t)(now_ms - last_build_ms) >= 250;
+    if (wm_any_dirty()) build = true;
+    if (menu_open || notif_center_open) build = true;
+    if (current_toast.active) build = true;
+    if (dnd_dragging) build = true;
+    if (tray_popups_built &&
+        (wg_popup_is_open(&tray_vol) || wg_popup_is_open(&tray_net) ||
+         wg_popup_is_open(&tray_batt) || wg_popup_is_open(&tray_cal)))
+        build = true;
+    {
+        power_state_t pwr_gate;
+        power_get_state(&pwr_gate);
+        if (pwr_gate.is_standby) build = true;
+    }
+    if (!build) {
+        /* Cursor-only fast path: the scene is unchanged but the pointer may
+         * have moved. cursor_draw() restores the pixels under the old spot
+         * and repaints the cursor at the new one, damaging just two small
+         * rects — a mouse sweep costs a couple of 30x30 blits instead of a
+         * full wallpaper + windows + chrome rebuild. */
+        cursor_draw();
+        fb_flush();
+        return;
+    }
+    last_build_ms = now_ms;
 
     uint32_t *bb = fb_get_backbuffer();
     if (!bb) return;
@@ -2633,7 +2702,6 @@ void desktop_tick(void) {
     draw_desktop_icons(bb, stride);
     if (dnd_dragging) dnd_draw(bb, stride);
     draw_top_bar(bb, stride);
-    draw_left_nav(bb, stride);
     draw_dock(bb, stride);
     draw_menu(bb, stride);
     draw_notifications(bb, stride);
@@ -2661,7 +2729,6 @@ void desktop_tick(void) {
 
     /* Track component hover damages */
     static int prev_dock_hot = -1;
-    static int prev_lnav_hot = -1;
     static int prev_menu_hot = -1;
     static bool prev_menu_open = false;
 
@@ -2671,12 +2738,25 @@ void desktop_tick(void) {
         fb_add_damage(dx, dy, dock_w + 20, dock_h + 20);
         prev_dock_hot = dock_hot;
     }
-    if (lnav_hot != prev_lnav_hot) {
-        int lx = lnav_x - 10; if (lx < 0) lx = 0;
-        int ly = lnav_y - 10; if (ly < 0) ly = 0;
-        fb_add_damage(lx, ly, lnav_w + 20, lnav_h + 20);
-        prev_lnav_hot = lnav_hot;
+
+    /* Track the dock running-app dots (launch/exit/minimize of any slotted
+     * app). Without this the dot only reached the screen when unrelated
+     * damage happened to cover the dock. */
+    {
+        static bool prev_running[7] = {false};
+        bool running[7] = {false};
+        for (int i = 0; i < 7; i++)
+            running[i] = (i == 0) ? menu_open : (dock_window_for(i) != NULL);
+        int slot_w = dock_w / 7;
+        for (int i = 0; i < 7; i++) {
+            if (running[i] != prev_running[i]) {
+                int cx = dock_x + slot_w / 2 + i * slot_w;
+                fb_add_damage(cx - 24, dock_y + dock_h - 12, 48, 12);
+                prev_running[i] = running[i];
+            }
+        }
     }
+
     if (menu_hot != prev_menu_hot || menu_open != prev_menu_open) {
         int mmw = 310, mmh = 380;
         int mmx = (scr_w - mmw) / 2;

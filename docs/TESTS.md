@@ -91,17 +91,18 @@ M3 done: local HTML page renders in MyOS window.
 - [ ] threads/mutexes work
 - [ ] signals work
 - [ ] pipes, poll/select with timeouts
-- [ ] sockets: TCP client, UDP, nonblocking
-- [ ] DNS resolver works
-- [ ] RTC time accurate
+- [ ] sockets: TCP client, UDP, nonblocking - wrappers: sys_socket, sys_bind, sys_listen, sys_accept, sys_connect
+- [ ] DNS resolver works - sys_dns_resolve syscall (SYS_DNS_RESOLVE 111)
+- [ ] RTC time accurate - sys_time, sys_get_time wrappers
 - [ ] filesystem write path on NovaFS/ext2: create, delete, rename, large files
 - [ ] persistent user data in /home/<user>
 - [ ] shared memory for window surfaces
 - [ ] clipboard IPC
 - [ ] audio buffers
 - [ ] input events (PS/2 + USB HID)
-- [ ] power actions (shutdown, reboot via ACPI)
-- [ ] Multi-user: users database, hashed passwords (salted), login/lock screen, per-user home, permission checks
+- [ ] power actions (shutdown, reboot via ACPI) - SYS_POWER_STATUS/STANDBY/CHARGING
+- [ ] Multi-user: users database, hashed passwords (salted), login/lock screen, per-user home, permission checks - SYS_OS_CONTROL cases
+- [ ] brk syscall for heap management
 
 ## Phase 8 — QUALITY GATES AND DELIVERABLES
 For each phase, verified:

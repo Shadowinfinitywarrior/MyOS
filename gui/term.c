@@ -17,6 +17,7 @@ extern const uint8_t _binary_build_user_sh_elf_end[];
 #define TERM_PAD_X 10
 #define TERM_PAD_Y 8
 #define CURSOR_BLINK_MS 530
+#define TERM_MAX_LINES 1000  /* Safety limit */
 
 static term_window_t *term_of(wm_window_t *w) { return (term_window_t *)w->user; }
 

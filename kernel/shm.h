@@ -15,8 +15,8 @@
 
 typedef struct shm_segment {
     char name[SHM_NAME_MAX];
-    uint32_t size;
-    uint32_t phys_addr;
+    uint64_t size;
+    uint64_t phys_addr;
     uint32_t ref_count;
     uint32_t flags;
     pid_t    owner_pid;
@@ -36,7 +36,7 @@ typedef struct shm_fb_info {
 /* Access to segment array for mmap integration */
 extern shm_segment_t *shm_get_segments(void);
 
-int      shm_create(const char *name, uint32_t size);
+int      shm_create(const char *name, uint64_t size);
 int      shm_create_framebuffer(uint32_t width, uint32_t height, uint32_t bpp);
 int      shm_open(const char *name);
 int      shm_unlink(const char *name);
@@ -47,7 +47,7 @@ void     shm_init(void);
 
 /* Framebuffer operations */
 int      shm_get_framebuffer(void);
-void    *shm_map_framebuffer(process_t *proc, uint32_t addr);
+void    *shm_map_framebuffer(process_t *proc, uint64_t addr);
 
 /* Get shmid from file descriptor (used by mmap) */
 int      get_shmid_from_fd(process_t *proc, int fd);

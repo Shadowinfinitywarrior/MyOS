@@ -1,42 +1,29 @@
-/* Linker script for user-space programs */
+/* Linker script for user-space programs: x86-64 ELF only.
+ * Must stay within the kernel's user VMA band
+ * [ELF_USER_VMA_MIN=0x40000000, ELF_USER_VMA_MAX=0xBFFFF000). */
+OUTPUT_FORMAT(elf64-x86-64)
 ENTRY(_start)
-OUTPUT_FORMAT(elf32-i386)
 
 SECTIONS
 {
-    /* User programs loaded at 0x08048000 (Linux convention) */
-    . = 0x08048000;
-
-    .text ALIGN(4K) :
-    {
-        *(.text)
-        *(.text.*)
+    /* Align every segment to a page so the loader's page-granular
+     * mappings fully contain each segment. */
+    . = 0x40000000;
+    .text : ALIGN(4K) {
+        *(.text*)
+        *(.rodata*)
     }
-
-    .rodata ALIGN(4K) :
-    {
-        *(.rodata)
-        *(.rodata.*)
+    . = ALIGN(4K);
+    .data : ALIGN(4K) {
+        *(.data*)
     }
-
-    .data ALIGN(4K) :
-    {
-        *(.data)
-        *(.data.*)
-    }
-
-    .bss ALIGN(4K) :
-    {
-        *(.bss)
-        *(.bss.*)
+    . = ALIGN(4K);
+    .bss : ALIGN(4K) {
+        *(.bss*)
         *(COMMON)
     }
-
-    /DISCARD/ :
-    {
+    /DISCARD/ : {
         *(.comment)
         *(.note*)
-        *(.eh_frame*)
     }
 }
-

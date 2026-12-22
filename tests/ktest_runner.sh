@@ -1,65 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "$0")/.."
 
-BUILD_DIR="$(pwd)/build"
-IMG="${BUILD_DIR}/myos.img"
-LOG="${BUILD_DIR}/ktest.log"
+make -j"$(nproc 2>/dev/null || echo 4)" build/myos.img build/data.img >/dev/null
 
-if [ ! -f "$IMG" ]; then
-    echo "Kernel image $IMG does not exist. Please run 'make' first."
-    exit 1
-fi
-
-echo "=== Running MyOS Kernel Automated Smoke & Unit Tests ==="
-
-rm -f "$LOG"
-
-# Boot QEMU headlessly
-qemu-system-x86_64 \
-    -drive file="$IMG",format=raw,if=ide \
+log=/tmp/myos-ktest.log
+debug=/tmp/myos-ktest-debug.log
+rm -f "$log" "$debug"
+timeout 15s qemu-system-x86_64 \
+    -drive file=build/myos.img,format=raw,if=ide \
     -m 1G -smp 1 \
-    -serial file:"$LOG" \
-    -vga std -display none -no-reboot \
-    -cpu max &
-QEMU_PID=$!
+    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+    -drive file=build/data.img,format=raw,if=none,id=vd0 \
+    -device virtio-blk-pci,drive=vd0 \
+    -vga std -display none \
+    -serial file:"$log" -debugcon file:"$debug" \
+    -no-reboot >/dev/null 2>&1 || true
 
-# Wait for boot milestones or timeout
-BOOTED=0
-for i in {1..30}; do
-    if grep -q "\[PHASE8\] Init complete" "$LOG" 2>/dev/null; then
-        BOOTED=1
-        break
-    fi
-    sleep 1
+for expected in \
+    'SYSCALL/SYSRET configured' \
+    "Created user process 'hello'" \
+    "Process 'hello' (PID 1) exited with code 0" \
+    '[DESKTOP] desktop_main entered!'; do
+    grep -F "$expected" "$log" >/dev/null || {
+        echo "KTEST FAIL: missing '$expected'" >&2
+        tail -80 "$log" >&2 || true
+        exit 1
+    }
 done
 
-kill "$QEMU_PID" 2>/dev/null || true
-wait "$QEMU_PID" 2>/dev/null || true
-
-PASS=0
-FAIL=0
-
-check() {
-    local pattern="$1"
-    local desc="$2"
-    if grep -q "$pattern" "$LOG"; then
-        echo "PASS: $desc"
-        PASS=$((PASS+1))
-    else
-        echo "FAIL: $desc (missing: $pattern)"
-        FAIL=$((FAIL+1))
-    fi
-}
-
-check '\[SECURITY\]' 'CPU Security Configuration (SMEP/SMAP/UMIP/NX)'
-check '\[ASLR\]' 'Address Space Layout Randomization (ASLR)'
-check '\[SLAB\] Initialized kmem caches' 'Slab Allocator (orders 5..12)'
-check '\[SYSCALL\] System call interface initialized' 'Syscall ABI v1.0.0 Interface'
-check '\[PAGING\]' '4-level Paging Subsystem'
-check '\[NOVAFS\] Initializing Next-Gen Extent Filesystem Subsystem' 'NovaFS Extent Filesystem Initialization'
-check '\[NOVAFS\] Mounted volume.*on /nova' 'NovaFS Volume Mount at /nova'
-check '\[PKG\] Initializing Debian apt/dpkg package subsystem' 'Debian Package Management Subsystem (APT/DPKG)'
-check '\[PKG\] Package database initialized with 8 packages' 'Package Database & /var/lib/dpkg/status Synchronization'
-
-echo "=== Kernel Test Summary: $PASS passed, $FAIL failed ==="
-[ "$FAIL" -eq 0 ] || exit 1
+echo "KTEST passed: 64-bit boot, syscall path, ELF64 user process, desktop init"

@@ -28,6 +28,20 @@
 #include "pkg.h"
 #include "../fs/novafs.h"
 
+/* Forward declarations for file operation wrappers */
+static int32_t sys_file_read_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                     uint64_t a4, uint64_t a5, uint64_t a6);
+static int32_t sys_file_write_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                      uint64_t a4, uint64_t a5, uint64_t a6);
+static int32_t sys_file_create_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                       uint64_t a4, uint64_t a5, uint64_t a6);
+static int32_t sys_file_delete_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                       uint64_t a4, uint64_t a5, uint64_t a6);
+static int32_t sys_file_list_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                     uint64_t a4, uint64_t a5, uint64_t a6);
+static int32_t sys_file_info_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                     uint64_t a4, uint64_t a5, uint64_t a6);
+
 extern char keyboard_getchar(void);
 
 /* User pointer validation. With the kernel identity-mapped below 0x40000000
@@ -386,8 +400,7 @@ static int32_t syscall_mmap(uint64_t addr, uint64_t length, uint64_t prot,
                             uint64_t flags, uint64_t fd, uint64_t offset) {
     process_t *proc = process_get_current();
     if (!proc) return (int32_t)(uintptr_t)MAP_FAILED;
-    void *ret = sys_mmap(proc, (uint32_t)addr, (uint32_t)length,
-                         (uint32_t)prot, (uint32_t)flags, (int)fd, (uint32_t)offset);
+    void *ret = sys_mmap(proc, addr, length, prot, flags, (int)fd, offset);
     return (int32_t)(uintptr_t)ret;
 }
 
@@ -396,7 +409,7 @@ static int32_t syscall_munmap(uint64_t addr, uint64_t length, uint64_t a3,
     (void)a3; (void)a4; (void)a5; (void)a6;
     process_t *proc = process_get_current();
     if (!proc) return -1;
-    return sys_munmap(proc, (uint32_t)addr, (uint32_t)length);
+    return sys_munmap(proc, addr, length);
 }
 
 static int32_t syscall_mprotect(uint64_t addr, uint64_t length, uint64_t prot,
@@ -404,12 +417,12 @@ static int32_t syscall_mprotect(uint64_t addr, uint64_t length, uint64_t prot,
     (void)a4; (void)a5; (void)a6;
     process_t *proc = process_get_current();
     if (!proc) return -1;
-    return sys_mprotect(proc, (uint32_t)addr, (uint32_t)length, (uint32_t)prot);
+    return sys_mprotect(proc, addr, length, (uint32_t)prot);
 }
 
 /* --- Shared Memory Syscalls --- */
 
-extern int shm_create(const char *name, uint32_t size);
+extern int shm_create(const char *name, uint64_t size);
 extern int shm_open(const char *name);
 extern void *shm_attach(int shmid);
 extern int shm_detach(int shmid, void *addr);
@@ -426,7 +439,7 @@ static int32_t sys_shmget(uint64_t name_ptr, uint64_t size, uint64_t flags,
         return -1;
     
     /* Create or open shared memory segment */
-    int shmid = shm_create(name, (uint32_t)size);
+    int shmid = shm_create(name, size);
     if (shmid < 0) {
         /* Try to open existing */
         shmid = shm_open(name);
@@ -481,17 +494,40 @@ extern void rust_gui_get_fb_info(int *width, int *height, int *pitch);
 /* --- MYDP Syscalls (Phase 5) --- */
 extern void rust_gui_destroy_window(uint64_t id);
 
+/* Surface handle registry - opaque handles instead of raw pointers */
+#define MAX_SURFACES 64
+static void *surface_registry[MAX_SURFACES];
+
+static void *surface_lookup(uint64_t handle) {
+    if (handle == 0 || handle >= MAX_SURFACES) return NULL;
+    return surface_registry[handle];
+}
+
+static uint64_t surface_register(void *surf) {
+    if (!surf) return 0;
+    for (uint64_t i = 1; i < MAX_SURFACES; i++) {
+        if (surface_registry[i] == NULL) {
+            surface_registry[i] = surf;
+            return i;
+        }
+    }
+    return 0;  /* Registry full */
+}
+
 static int32_t sys_gui_create_surface(uint64_t w, uint64_t h, uint64_t a3,
                                       uint64_t a4, uint64_t a5, uint64_t a6) {
     (void)a3; (void)a4; (void)a5; (void)a6;
     void *surf = rust_gui_create_surface((int)w, (int)h);
-    return (int32_t)(uintptr_t)surf;
+    uint64_t handle = surface_register(surf);
+    return (int32_t)handle;
 }
 
-static int32_t sys_gui_blit_surface(uint64_t surf, uint64_t x, uint64_t y,
+static int32_t sys_gui_blit_surface(uint64_t surf_handle, uint64_t x, uint64_t y,
                                     uint64_t a4, uint64_t a5, uint64_t a6) {
     (void)a4; (void)a5; (void)a6;
-    return rust_gui_blit_surface((void *)(uintptr_t)surf, (int)x, (int)y);
+    void *surf = surface_lookup(surf_handle);
+    if (!surf) return -1;
+    return rust_gui_blit_surface(surf, (int)x, (int)y);
 }
 
 static int32_t sys_gui_invalidate(uint64_t id, uint64_t x, uint64_t y,
@@ -557,6 +593,11 @@ static int32_t sys_gui_render_frame(uint64_t a1, uint64_t a2, uint64_t a3,
 static int32_t sys_gui_set_framebuffer(uint64_t fb, uint64_t width, uint64_t height,
                                        uint64_t pitch, uint64_t a5, uint64_t a6) {
     (void)a5; (void)a6;
+    /* SECURITY: Validate framebuffer pointer is in user space range
+     * This prevents arbitrary kernel memory write primitives */
+    if (!in_user_range(fb, (size_t)(pitch * height))) {
+        return -1;
+    }
     rust_gui_set_framebuffer((uint32_t *)(uintptr_t)fb, (uint32_t)width,
                              (uint32_t)height, (uint32_t)pitch);
     return 0;
@@ -568,12 +609,8 @@ static int32_t sys_gui_window_count(uint64_t a1, uint64_t a2, uint64_t a3,
     return rust_gui_window_count();
 }
 
-static int32_t sys_gui_get_window(uint64_t index, uint64_t a2, uint64_t a3,
-                                  uint64_t a4, uint64_t a5, uint64_t a6) {
-    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    window_t *win = rust_gui_get_window((int32_t)index);
-    return (int32_t)(uintptr_t)win;
-}
+/* sys_gui_get_window REMOVED - violated FFI.md invariant 4 (returned raw kernel pointer)
+ * No kernel callers existed. Use sys_gui_get_window_rect for window properties instead. */
 
 static int32_t sys_gui_push_key_event(uint64_t event_type, uint64_t scancode,
                                       uint64_t ascii, uint64_t modifiers,
@@ -1262,6 +1299,19 @@ static int32_t sys_poll_wrapper(uint64_t fds, uint64_t nfds, uint64_t timeout, u
     return poll((struct pollfd *)fds, (nfds_t)nfds, (int)timeout);
 }
 
+extern int dns_resolve(const char *hostname, uint32_t *out_ip);
+
+static int32_t sys_dns_resolve_wrapper(uint64_t hostname, uint64_t out_ip, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    if (!hostname || !out_ip) return -EINVAL;
+    const char *h = (const char *)hostname;
+    uint32_t ip = 0;
+    int ret = dns_resolve(h, &ip);
+    if (ret != 0) return -EHOSTUNREACH;
+    *(uint32_t *)out_ip = ip;
+    return 0;
+}
+
 static int32_t sys_dlopen_wrapper(uint64_t path, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) {
     (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
     char kpath[256];
@@ -1322,7 +1372,7 @@ void syscall_init(void) {
     syscall_table[SYS_GUI_RENDER_FRAME]          = sys_gui_render_frame;
     syscall_table[SYS_GUI_SET_FRAMEBUFFER]       = sys_gui_set_framebuffer;
     syscall_table[SYS_GUI_WINDOW_COUNT]          = sys_gui_window_count;
-    syscall_table[SYS_GUI_GET_WINDOW]            = sys_gui_get_window;
+    /* sys_gui_get_window REMOVED - violated FFI invariant 4 (returned raw kernel pointer) */
     syscall_table[SYS_GUI_PUSH_KEY_EVENT]        = sys_gui_push_key_event;
     syscall_table[SYS_GUI_PUSH_MOUSE_EVENT]      = sys_gui_push_mouse_event;
     syscall_table[SYS_GUI_FOCUS_WINDOW]          = sys_gui_focus_window;
@@ -1361,12 +1411,234 @@ void syscall_init(void) {
     syscall_table[SYS_ACCEPT]         = sys_accept_wrapper;
     syscall_table[SYS_CONNECT]        = sys_connect_wrapper;
     syscall_table[SYS_POLL]           = sys_poll_wrapper;
+    syscall_table[SYS_DNS_RESOLVE]  = sys_dns_resolve_wrapper;
     syscall_table[SYS_DLOPEN]         = sys_dlopen_wrapper;
     syscall_table[SYS_DLSYM]          = sys_dlsym_wrapper;
     syscall_table[SYS_DLCLOSE]        = sys_dlclose_wrapper;
 
+    /* User-space file operations */
+    syscall_table[SYS_FILE_READ]      = sys_file_read_wrapper;
+    syscall_table[SYS_FILE_WRITE]     = sys_file_write_wrapper;
+    syscall_table[SYS_FILE_CREATE]    = sys_file_create_wrapper;
+    syscall_table[SYS_FILE_DELETE]    = sys_file_delete_wrapper;
+    syscall_table[SYS_FILE_LIST]      = sys_file_list_wrapper;
+    syscall_table[SYS_FILE_INFO]      = sys_file_info_wrapper;
+
     kprintf("[SYSCALL] System call interface initialized (ABI v%d.%d.%d, %d calls)\n",
             ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, NUM_SYSCALLS);
+}
+
+/* User-space file operations */
+static int32_t sys_file_read_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                     uint64_t a4, uint64_t a5, uint64_t a6) {
+    /* a1=path_ptr, a2=buf_ptr, a3=buf_size, a4=offset */
+    (void)a4; (void)a5; (void)a6;
+    process_t *proc = process_get_current();
+    if (!proc) return -EPERM;
+
+    char path[256];
+    if (copy_str_from_user(path, sizeof(path), (const char *)(uintptr_t)a1) != 0)
+        return -EFAULT;
+
+    vfs_node_t *node = vfs_resolve_path(path);
+    if (!node || !(node->flags & VFS_FILE)) return -ENOENT;
+
+    uint32_t offset = (uint32_t)a4;
+    uint32_t size = (uint32_t)a3;
+    if (size > 65536) size = 65536;  /* Max read size */
+
+    uint8_t *buf = kmalloc(size);
+    if (!buf) return -ENOMEM;
+
+    int read = vfs_read(node, offset, size, buf);
+    if (read < 0) {
+        kfree(buf);
+        return read;
+    }
+
+    if (copy_to_user((void *)(uintptr_t)a2, buf, (size_t)read) != 0) {
+        kfree(buf);
+        return -EFAULT;
+    }
+
+    kfree(buf);
+    return (int32_t)read;
+}
+
+static int32_t sys_file_write_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                      uint64_t a4, uint64_t a5, uint64_t a6) {
+    /* a1=path_ptr, a2=buf_ptr, a3=buf_size, a4=offset */
+    (void)a4; (void)a5; (void)a6;
+    process_t *proc = process_get_current();
+    if (!proc) return -EPERM;
+
+    char path[256];
+    if (copy_str_from_user(path, sizeof(path), (const char *)(uintptr_t)a1) != 0)
+        return -EFAULT;
+
+    vfs_node_t *node = vfs_resolve_path(path);
+    if (!node || !(node->flags & VFS_FILE)) return -ENOENT;
+
+    uint32_t offset = (uint32_t)a4;
+    uint32_t size = (uint32_t)a3;
+    if (size > 65536) size = 65536;
+
+    uint8_t *buf = kmalloc(size);
+    if (!buf) return -ENOMEM;
+
+    if (copy_from_user(buf, (const void *)(uintptr_t)a2, size) != 0) {
+        kfree(buf);
+        return -EFAULT;
+    }
+
+    int written = vfs_write(node, offset, size, buf);
+    kfree(buf);
+    return (int32_t)written;
+}
+
+static int32_t sys_file_create_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                       uint64_t a4, uint64_t a5, uint64_t a6) {
+    /* a1=path_ptr, a2=flags */
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    process_t *proc = process_get_current();
+    if (!proc) return -EPERM;
+
+    char path[256];
+    if (copy_str_from_user(path, sizeof(path), (const char *)(uintptr_t)a1) != 0)
+        return -EFAULT;
+
+    /* Simple file creation - find parent directory */
+    char parent[256], name[64];
+    int last_slash = -1;
+    for (int i = 0; path[i]; i++) {
+        if (path[i] == '/') last_slash = i;
+    }
+    if (last_slash <= 0) return -EINVAL;
+
+    strncpy(parent, path, last_slash);
+    parent[last_slash] = '\0';
+    strncpy(name, path + last_slash + 1, sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+
+    vfs_node_t *dir = vfs_resolve_path(parent);
+    if (!dir || !(dir->flags & VFS_DIRECTORY)) return -ENOENT;
+
+    /* Create file */
+    if (dir->create) {
+        return dir->create(dir, name, 0);
+    }
+    return -ENOSYS;
+}
+
+static int32_t sys_file_delete_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                       uint64_t a4, uint64_t a5, uint64_t a6) {
+    /* a1=path_ptr */
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    process_t *proc = process_get_current();
+    if (!proc) return -EPERM;
+
+    char path[256];
+    if (copy_str_from_user(path, sizeof(path), (const char *)(uintptr_t)a1) != 0)
+        return -EFAULT;
+
+    /* Find parent directory */
+    char parent[256], name[64];
+    int last_slash = -1;
+    for (int i = 0; path[i]; i++) {
+        if (path[i] == '/') last_slash = i;
+    }
+    if (last_slash <= 0) return -EINVAL;
+
+    strncpy(parent, path, last_slash);
+    parent[last_slash] = '\0';
+    strncpy(name, path + last_slash + 1, sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+
+    vfs_node_t *dir = vfs_resolve_path(parent);
+    if (!dir || !(dir->flags & VFS_DIRECTORY)) return -ENOENT;
+
+    /* Delete file */
+    if (dir->unlink) {
+        return dir->unlink(dir, name);
+    }
+    return -ENOSYS;
+}
+
+static int32_t sys_file_list_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                     uint64_t a4, uint64_t a5, uint64_t a6) {
+    /* a1=path_ptr, a2=buf_ptr, a3=buf_size */
+    (void)a4; (void)a5; (void)a6;
+    process_t *proc = process_get_current();
+    if (!proc) return -EPERM;
+
+    char path[256];
+    if (copy_str_from_user(path, sizeof(path), (const char *)(uintptr_t)a1) != 0)
+        return -EFAULT;
+
+    vfs_node_t *dir = vfs_resolve_path(path);
+    if (!dir || !(dir->flags & VFS_DIRECTORY)) return -ENOENT;
+
+    if (!dir->readdir) return -ENOSYS;
+
+    uint32_t size = (uint32_t)a3;
+    if (size > 65536) size = 65536;
+    uint8_t *buf = kmalloc(size);
+    if (!buf) return -ENOMEM;
+
+    uint32_t pos = 0;
+    for (uint32_t i = 0; pos < size - 256 && i < 1000; i++) {
+        vfs_node_t *child = dir->readdir(dir, i);
+        if (!child) break;
+
+        /* Write filename and flags */
+        int name_len = strlen(child->name);
+        if (pos + name_len + 8 >= size) break;
+
+        memcpy(buf + pos, child->name, name_len);
+        pos += name_len;
+        buf[pos++] = '\0';
+        buf[pos++] = (child->flags & VFS_DIRECTORY) ? 1 : 0;
+        buf[pos++] = 0; buf[pos++] = 0; buf[pos++] = 0; buf[pos++] = 0; buf[pos++] = 0; buf[pos++] = 0; buf[pos++] = 0;
+    }
+
+    if (copy_to_user((void *)(uintptr_t)a2, buf, pos) != 0) {
+        kfree(buf);
+        return -EFAULT;
+    }
+
+    kfree(buf);
+    return (int32_t)pos;
+}
+
+static int32_t sys_file_info_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                     uint64_t a4, uint64_t a5, uint64_t a6) {
+    /* a1=path_ptr, a2=info_ptr */
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    process_t *proc = process_get_current();
+    if (!proc) return -EPERM;
+
+    char path[256];
+    if (copy_str_from_user(path, sizeof(path), (const char *)(uintptr_t)a1) != 0)
+        return -EFAULT;
+
+    vfs_node_t *node = vfs_resolve_path(path);
+    if (!node) return -ENOENT;
+
+    /* Simple file info structure */
+    struct file_info {
+        uint64_t size;
+        uint32_t flags;
+        uint32_t type;
+    } info;
+
+    info.size = node->length;
+    info.flags = node->flags;
+    info.type = (node->flags & VFS_DIRECTORY) ? 1 : 0;
+
+    if (copy_to_user((void *)(uintptr_t)a2, &info, sizeof(info)) != 0)
+        return -EFAULT;
+
+    return 0;
 }
 
 /* Called from syscall_entry in ASM.  Args follow the SysV convention:

@@ -15,6 +15,8 @@
 #include "../lib/string.h"
 #include "../drivers/serial.h"
 #include "../drivers/framebuffer.h"
+#include "../drivers/keyboard.h"
+#include "../gui/input.h"
 #include "../gui/wm.h"
 #include "../gui/desktop.h"
 #include "../gui/login.h"
@@ -46,7 +48,8 @@ static uint32_t last_periodic_ms;
 static void cmd_help(void) {
     kprintf("[DBG] commands: dbfb framebuffer | dbwin windows | dbtime frame time |"
             " dbgon/dbgoff periodic frame log | fbmode WxH switch display mode |"
-            " dbmem heap/pmm/proc stats | dbgunlock | browse /path-or-url |"
+            " dbmem heap/pmm/proc stats | dbgunlock | launch <App> | closeterm |"
+            " type <text> | menutype <text> | altf4 | hb on/off | browse /path-or-url |"
             " netstat | fetch http://host/path\n");
 }
 
@@ -200,6 +203,117 @@ static void cmd_browse(const char *arg) {
     kfree(buf);
 }
 
+/* launch <AppName> - desktop_launch by name; the same call the Start menu's
+ * Enter handler makes, driven from the serial console for automated tests. */
+static void cmd_launch(const char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) {
+        kprintf("[DBG] usage: launch Terminal|Browser|Files|...\n");
+        return;
+    }
+    if (!desktop_launch(arg))
+        kprintf("[DBG] launch failed: %s\n", arg);
+}
+
+/* closeterm - close the terminal window exactly like Alt+F4 would. */
+static void cmd_closeterm(void) {
+    wm_window_t *w = wm_find("MyOS Terminal");
+    if (!w) {
+        kprintf("[DBG] no terminal window open\n");
+        return;
+    }
+    wm_close(w);
+    kprintf("[DBG] terminal window closed\n");
+}
+
+/* type <text> - inject key down/up pairs into the GUI input queue exactly as
+ * the keyboard driver would (keycode = USB-HID usage, ascii = driver's
+ * translation, Enter = '\n'). With `menutype`, a Win tap precedes the text so
+ * the Start menu opens first: this replicates the interactive
+ * "open menu, type an app name, press Enter" session from the serial console. */
+
+static void dbg_push_key(uint16_t keycode, char ascii, uint8_t modifiers) {
+    gui_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.timestamp = timer_get_ms();
+    e.type    = EV_KEY_DOWN;
+    e.keycode = keycode;
+    e.ascii   = ascii;
+    e.modifiers = modifiers;
+    input_push(&e);
+    e.type = EV_KEY_UP;
+    input_push(&e);
+}
+
+static bool dbg_key_for(char c, uint16_t *kc) {
+    if (c >= 'a' && c <= 'z')      { *kc = 0x04 + (uint16_t)(c - 'a'); return true; }
+    if (c >= '1' && c <= '9')      { *kc = 0x1E + (uint16_t)(c - '1'); return true; }
+    if (c == '0')                  { *kc = 0x27; return true; }
+    if (c == ' ')                  { *kc = 0x2C; return true; }
+    if (c == '-')                  { *kc = 0x2D; return true; }
+    return false;
+}
+
+static void dbg_type_text(const char *arg) {
+    for (const char *p = arg; *p; p++) {
+        uint16_t kc;
+        if (!dbg_key_for(*p, &kc)) {
+            kprintf("[DBG] type: unsupported char '%c'\n", *p);
+            return;
+        }
+        dbg_push_key(kc, *p, 0);
+    }
+    dbg_push_key(KEY_ENTER, '\n', 0);
+    kprintf("[DBG] typed %u keys + Enter\n", (unsigned)strlen(arg));
+}
+
+static void cmd_type(const char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) {
+        kprintf("[DBG] usage: type myos       (plain typing + Enter)\n");
+        return;
+    }
+    dbg_type_text(arg);
+}
+
+static void cmd_menutype(const char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) {
+        kprintf("[DBG] usage: menutype browser (Win tap, type, Enter)\n");
+        return;
+    }
+    dbg_push_key(KEY_LEFT_META, 0, KMOD_META);
+    dbg_type_text(arg);
+}
+
+static bool dbg_hb;   /* heartbeat enabled by `hb on` */
+
+/* hb [on|off] - toggle the per-frame heartbeat used by frame-anchored repro. */
+static void cmd_hb(const char *arg) {
+    while (*arg == ' ') arg++;
+    if (strncmp(arg, "on", 2) == 0) {
+        dbg_hb = true;
+        kprintf("[DBG] heartbeat on\n");
+    } else if (strncmp(arg, "off", 3) == 0) {
+        dbg_hb = false;
+        kprintf("[DBG] heartbeat off\n");
+    } else {
+        kprintf("[DBG] heartbeat %s\n", dbg_hb ? "on" : "off");
+    }
+}
+
+/* altf4 - close the focused window exactly like the QMP send-key combo. */
+static void cmd_altf4(void) {
+    gui_event_t e;
+    memset(&e, 0, sizeof(e));
+    e.timestamp = timer_get_ms();
+    e.type = EV_KEY_DOWN; e.keycode = KEY_LEFT_ALT; e.modifiers = KMOD_ALT; input_push(&e);
+    e.type = EV_KEY_DOWN; e.keycode = KEY_F4;       e.modifiers = KMOD_ALT; input_push(&e);
+    e.type = EV_KEY_UP;   e.keycode = KEY_F4;       e.modifiers = KMOD_ALT; input_push(&e);
+    e.type = EV_KEY_UP;   e.keycode = KEY_LEFT_ALT; input_push(&e);
+    kprintf("[DBG] alt+f4 sent\n");
+}
+
 static void cmd_dbtime(void) {
     if (sample_count == 0) {
         kprintf("[DBG][TIME] frames=%llu (no deltas yet)\n", frame_count);
@@ -235,6 +349,12 @@ static void dbg_exec(const char *cmd) {
         kprintf("[DBG] lock screen dismissed\n");
     }
     else if (strncmp(cmd, "browse ", 7) == 0) cmd_browse(cmd + 7);
+    else if (strncmp(cmd, "launch ", 7) == 0) cmd_launch(cmd + 7);
+    else if (strncmp(cmd, "type ", 5) == 0)   cmd_type(cmd + 5);
+    else if (strncmp(cmd, "menutype ", 9) == 0) cmd_menutype(cmd + 9);
+    else if (strncmp(cmd, "hb ", 3) == 0)       cmd_hb(cmd + 3);
+    else if (strcmp(cmd, "altf4") == 0)       cmd_altf4();
+    else if (strcmp(cmd, "closeterm") == 0)   cmd_closeterm();
     else if (strcmp(cmd, "browse") == 0)      cmd_browse(NULL);
     else if (strcmp(cmd, "netstat") == 0)     cmd_netstat();
     else if (strncmp(cmd, "fetch ", 6) == 0)  cmd_fetch(cmd + 6);
@@ -244,6 +364,13 @@ static void dbg_exec(const char *cmd) {
 
 void dbgcmd_poll(void) {
     int c;
+    /* Heartbeat: one line per desktop_tick frame, used by the repro driver
+     * to anchor key injection to guest frames instead of host time. Off by
+     * default; enable with `hb on` from the serial console. */
+    if (dbg_hb) {
+        static unsigned hb;
+        kprintf("[HB] %u\n", ++hb);
+    }
     while ((c = serial_read()) >= 0) {
         if (c == '\r' || c == '\n') {
             serial_write('\n');

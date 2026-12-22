@@ -61,7 +61,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st) {
 
     efi_print(st, u"Loaded kernel.bin\r\n");
     void *kernel_entry = (void*)0x100000;
-    __builtin_memcpy(kernel_entry, kernel_buf, read_size);
+    for (UINTN i = 0; i < read_size; i++)
+        ((uint8_t *)kernel_entry)[i] = ((uint8_t *)kernel_buf)[i];
     file->Close(file);
     root->Close(root);
 

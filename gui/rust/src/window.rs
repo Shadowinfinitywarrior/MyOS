@@ -77,6 +77,7 @@ pub fn create_window(title: &str, x: i32, y: i32, w: i32, h: i32) -> Option<Wind
             flags: 0,
             visible: true,
             focused: true,
+            _pad: [0u8; 10],
         };
 
         WM.windows[WM.window_count] = Some(window);

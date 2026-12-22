@@ -105,7 +105,7 @@ static void fat16_format_name(const fat16_dir_entry_t *entry, char *out) {
 }
 
 /* VFS operations for FAT16 files */
-static int fat16_file_read(vfs_node_t *node, uint32_t offset,
+static int fat16_file_read(vfs_node_t *node, uint64_t offset,
                            uint32_t size, void *buf) {
     fat16_fs_t *fs = (fat16_fs_t *)node->private_data;
     /* Simplified: read entire file into temp buffer */

@@ -13,6 +13,7 @@
 #include "../drivers/virtio.h"
 #include "../drivers/virtio_blk.h"
 #include "../drivers/virtio_net.h"
+#include "../drivers/pci.h"
 #include "../fs/vfs.h"
 #include "../fs/devfs.h"
 #include "../fs/ramfs.h"
@@ -262,7 +263,6 @@ void init_phase8(void) {
     extern int hda_init(void);
     extern int ac97_probe(void);
     extern void power_net_init(void);
-    driver_seed_core();
     pci_init();
     ide_init();
     e1000_init();
@@ -272,6 +272,20 @@ void init_phase8(void) {
 
     fb_init();
     screen_init(); // Re-initialize screen to pick up fbcon!
+    driver_seed_core();
+
+    {
+        int nics = 0;
+        for (int i = 0; i < pci_device_count(); i++) {
+            const pci_device_t *d = pci_get_device(i);
+            if (!d || d->class_code != 0x02 || d->subclass != 0x00) continue;
+            nics++;
+            kprintf("[PCI-ETH] %02x:%02x.%u %04x:%04x irq=%u bar0=0x%x bar1=0x%x\n",
+                    d->loc.bus, d->loc.slot, d->loc.func,
+                    d->vendor, d->device, d->irq_line, d->bars[0], d->bars[1]);
+        }
+        kprintf("[PCI-ETH] %d ethernet controller(s) found\n", nics);
+    }
 
     print_splash();
 

@@ -1,132 +1,45 @@
 #include "storage.h"
 #include "../drivers/virtio_blk.h"
+#include "../drivers/ata.h"
 #include "../drivers/usb.h"
 #include "../gui/login.h"
 #include "../include/system.h"
 #include "../lib/string.h"
 #include "../lib/printf.h"
 
-/* ATA IO Ports for Primary Bus */
-#define ATA_DATA         0x1F0
-#define ATA_ERROR        0x1F1
-#define ATA_SEC_COUNT    0x1F2
-#define ATA_LBA_LO       0x1F3
-#define ATA_LBA_MID      0x1F4
-#define ATA_LBA_HI       0x1F5
-#define ATA_DRIVE_HEAD   0x1F6
-#define ATA_STATUS_CMD   0x1F7
-
-#define ATA_STATUS_BSY   0x80
-#define ATA_STATUS_DRQ   0x08
-#define ATA_STATUS_ERR   0x01
-#define ATA_STATUS_DF    0x20
-
-#define ATA_CMD_READ     0x20
-#define ATA_CMD_WRITE    0x30
-
 static bool has_virtio = false;
 static bool has_ata = false;
 static bool storage_initialized = false;
-static uint32_t write_count = 0;
-
-/* Wait for ATA drive to become ready (BSY clears) */
-static int ata_wait_ready(void) {
-    uint32_t timeout = 100000;
-    while (timeout--) {
-        uint8_t status = inb(ATA_STATUS_CMD);
-        if (!(status & ATA_STATUS_BSY)) return 0;
-    }
-    return -1;
-}
-
-/* Wait for DRQ to set (data ready) */
-static int ata_wait_drq(void) {
-    uint32_t timeout = 100000;
-    while (timeout--) {
-        uint8_t status = inb(ATA_STATUS_CMD);
-        if (status & ATA_STATUS_ERR) return -1;
-        if (status & ATA_STATUS_DRQ) return 0;
-    }
-    return -1;
-}
-
-/* ATA 28-bit PIO Read Sectors */
-static int ata_pio_read(uint32_t lba, uint32_t count, void *buf) {
-    if (!buf || count == 0) return -1;
-    uint16_t *ptr = (uint16_t *)buf;
-
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t cur_lba = lba + i;
-        if (ata_wait_ready() < 0) return -1;
-
-        outb(ATA_DRIVE_HEAD, 0xE0 | ((cur_lba >> 24) & 0x0F));
-        outb(ATA_SEC_COUNT, 1);
-        outb(ATA_LBA_LO, (uint8_t)(cur_lba & 0xFF));
-        outb(ATA_LBA_MID, (uint8_t)((cur_lba >> 8) & 0xFF));
-        outb(ATA_LBA_HI, (uint8_t)((cur_lba >> 16) & 0xFF));
-        outb(ATA_STATUS_CMD, ATA_CMD_READ);
-
-        if (ata_wait_drq() < 0) return -1;
-
-        for (int w = 0; w < 256; w++) {
-            *ptr++ = inw(ATA_DATA);
-        }
-    }
-    return 0;
-}
-
-/* ATA 28-bit PIO Write Sectors */
-static int ata_pio_write(uint32_t lba, uint32_t count, const void *buf) {
-    if (!buf || count == 0) return -1;
-    const uint16_t *ptr = (const uint16_t *)buf;
-
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t cur_lba = lba + i;
-        if (ata_wait_ready() < 0) return -1;
-
-        outb(ATA_DRIVE_HEAD, 0xE0 | ((cur_lba >> 24) & 0x0F));
-        outb(ATA_SEC_COUNT, 1);
-        outb(ATA_LBA_LO, (uint8_t)(cur_lba & 0xFF));
-        outb(ATA_LBA_MID, (uint8_t)((cur_lba >> 8) & 0xFF));
-        outb(ATA_LBA_HI, (uint8_t)((cur_lba >> 16) & 0xFF));
-        outb(ATA_STATUS_CMD, ATA_CMD_WRITE);
-
-        if (ata_wait_drq() < 0) return -1;
-
-        for (int w = 0; w < 256; w++) {
-            outw(ATA_DATA, *ptr++);
-        }
-
-        /* Flush drive cache */
-        outb(ATA_STATUS_CMD, 0xE7);
-        ata_wait_ready();
-    }
-    write_count += count;
-    return 0;
-}
+static ata_device_t *ata_dev = NULL;
 
 void storage_init(void) {
     if (storage_initialized) return;
 
-    /* Check VirtIO-Blk first */
     uint64_t vcap = virtio_blk_get_capacity();
     if (vcap > 0) {
         has_virtio = true;
         kprintf("[STORAGE] VirtIO-Blk backend detected (%llu sectors)\n", (unsigned long long)vcap);
     } else {
-        /* Probe ATA Primary Master */
-        uint8_t status = inb(ATA_STATUS_CMD);
-        if (status != 0xFF && status != 0x7F) {
-            has_ata = true;
-            kprintf("[STORAGE] ATA IDE PIO backend detected (status=0x%02X)\n", status);
+        for (int i = 0; i < 4; i++) {
+            ata_device_t *d = ata_get_device(i);
+            if (d && d->present && !d->is_atapi) {
+                ata_dev = d;
+                has_ata = true;
+                kprintf("[STORAGE] ATA backend detected: %s (%u sectors)\n",
+                        d->model, d->sectors);
+                break;
+            }
         }
     }
 
-    storage_initialized = true;
-    kprintf("[STORAGE] Persistent storage engine online: %s\n", storage_get_backend_name());
+    if (has_virtio || has_ata) {
+        storage_initialized = true;
+        kprintf("[STORAGE] Persistent storage engine online: %s\n", storage_get_backend_name());
+    }
 }
 
 bool storage_is_available(void) {
+    if (!storage_initialized) storage_init();
     return has_virtio || has_ata;
 }
 
@@ -143,8 +56,8 @@ int storage_read_sectors(uint32_t sector_offset, uint32_t count, void *buf) {
     if (has_virtio) {
         return virtio_blk_read(lba, count, buf);
     }
-    if (has_ata) {
-        return ata_pio_read(lba, count, buf);
+    if (has_ata && ata_dev) {
+        return ata_read_sectors(ata_dev, lba, count, buf);
     }
     return -1;
 }
@@ -156,8 +69,8 @@ int storage_write_sectors(uint32_t sector_offset, uint32_t count, const void *bu
     if (has_virtio) {
         return virtio_blk_write(lba, count, buf);
     }
-    if (has_ata) {
-        return ata_pio_write(lba, count, buf);
+    if (has_ata && ata_dev) {
+        return ata_write_sectors(ata_dev, lba, count, buf);
     }
     return -1;
 }

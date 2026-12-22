@@ -120,6 +120,9 @@ wm_window_t *wm_window_at_point(int x, int y);
 
 /* Draw the whole stack plus decorations into the back buffer and flush. */
 void      wm_compose(void);
+/* True when any visible window needs repaint or the Alt+Tab overlay is live.
+ * The desktop's frame gate uses this to skip idle composites. */
+bool      wm_any_dirty(void);
 /* Client-area sub-rect the compositor should repaint for a damaged window. */
 void      wm_window_damage(const wm_window_t *w);
 

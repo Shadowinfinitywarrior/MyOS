@@ -121,12 +121,12 @@ vfs_node_t *vfs_finddir(vfs_node_t *node, const char *name) {
     return NULL;
 }
 
-int vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, void *buf) {
+int vfs_read(vfs_node_t *node, uint64_t offset, uint32_t size, void *buf) {
     if (node && node->read) return node->read(node, offset, size, buf);
     return -1;
 }
 
-int vfs_write(vfs_node_t *node, uint32_t offset, uint32_t size, const void *buf) {
+int vfs_write(vfs_node_t *node, uint64_t offset, uint32_t size, const void *buf) {
     if (node && node->write) return node->write(node, offset, size, buf);
     return -1;
 }

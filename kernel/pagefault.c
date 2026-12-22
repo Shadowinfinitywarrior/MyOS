@@ -235,8 +235,8 @@ void pagefault_handler(registers_t *regs) {
     shm_segment_t *segments = shm_get_segments();
     for (int i = 0; i < SHM_MAX_SEGMENTS; i++) {
         if (segments[i].in_use) {
-            uint32_t shm_virt_base = 0xC0000000 + i * 0x100000;
-            uint32_t shm_virt_end = shm_virt_base + segments[i].size;
+            uint64_t shm_virt_base = 0xC0000000ULL + (uint64_t)i * 0x100000;
+            uint64_t shm_virt_end = shm_virt_base + segments[i].size;
             if (fault_addr >= shm_virt_base && fault_addr < shm_virt_end) {
                 /* Map the shared memory page */
                 uint64_t page_offset = (fault_addr - shm_virt_base) & ~(PAGE_SIZE - 1);

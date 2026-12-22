@@ -3,11 +3,14 @@
 
 #include "rect.h"
 
-/* Colours are 0x00RRGGBB, matching the BGA LFB's little-endian BGRX layout. */
+/* Colours are 0xAARRGGBB (ARGB format) to match Rust Color
+ * Previous format was 0x00RRGGBB (BGRX) but Rust uses ARGB (alpha in top byte)
+ * This ensures cross-language compatibility: alpha=255 for opaque colors
+ */
 typedef uint32_t color_t;
 
-#define RGB(r, g, b) ((color_t)(((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b)))
-#define RGBA(r, g, b, a) RGB(r, g, b)
+#define RGB(r, g, b) ((color_t)((0xFFu << 24) | ((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b)))
+#define RGBA(r, g, b, a) ((color_t)(((uint32_t)(a) << 24) | ((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b)))
 
 /* All blits take a source and destination pixel pitch in bytes so they work on
  * the framebuffer back buffer, on surfaces, and on the LFB alike. */

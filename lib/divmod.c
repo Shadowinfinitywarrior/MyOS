@@ -1,16 +1,23 @@
-/* Minimal 128-bit division support for -m32 target.
-   __udivdi3 is called by the compiler for unsigned 64/64 -> 64 division. */
+/* Minimal division support for wide kernel arithmetic.
+ * __udivdi3/__umoddi3 are called by the compiler for unsigned 64/64 -> 64 division. */
 #include "../include/types.h"
-#pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
-#pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
-uint32_t __udivdi3(uint32_t numerator, uint32_t denominator) {
-    /* Simple approximation – exact division not required for boot. */
-    if (denominator == 0) return 0;
-    return numerator / denominator;
+
+uint64_t __udivdi3(uint64_t numerator, uint64_t denominator) {
+    uint64_t quotient, remainder;
+    __asm__ volatile("xor %%edx, %%edx\n\t"
+                     "divq %3\n\t"
+                     : "=a"(quotient), "=d"(remainder)
+                     : "a"(numerator), "m"(denominator)
+                     : "cc");
+    return quotient;
 }
 
-/* __umoddi3 for modulo if needed. */
-uint32_t __umoddi3(uint32_t numerator, uint32_t denominator) {
-    if (denominator == 0) return 0;
-    return numerator % denominator;
+uint64_t __umoddi3(uint64_t numerator, uint64_t denominator) {
+    uint64_t quotient, remainder;
+    __asm__ volatile("xor %%edx, %%edx\n\t"
+                     "divq %3\n\t"
+                     : "=a"(quotient), "=d"(remainder)
+                     : "a"(numerator), "m"(denominator)
+                     : "cc");
+    return remainder;
 }

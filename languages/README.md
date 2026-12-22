@@ -6,9 +6,9 @@ Host build:
 gcc -std=c99 languages/compiler.c languages/interpreter.c -o mylang_tool
 ```
 
-Cross build for MyOS:
+Cross build for MyOS (use x86_64 toolchain, not i686-elf-gcc):
 ```
-i686-elf-gcc -ffreestanding -O2 -Iinclude languages/compiler.c -c -o build/compiler.o
+x86_64-elf-gcc -ffreestanding -O2 -Iinclude languages/compiler.c -c -o build/compiler.o
 ```
 
 ## Usage
@@ -31,6 +31,6 @@ mylang_interpret(&prog);   // prints 50
 - Kernel heap
 - VGA/serial output
 - VFS for source files
-- Cross-compiler i686-elf-gcc
+- Cross-compiler x86_64-elf-gcc (MyOS is x86_64, not i686)
 
 Composer currently stub; full version will translate bytecode to x86 and link via linker.ld.

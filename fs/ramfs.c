@@ -6,21 +6,21 @@
 
 
 
-int ramfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, void *buf) {
+int ramfs_read(vfs_node_t *node, uint64_t offset, uint32_t size, void *buf) {
     if (!node || !(node->flags & VFS_FILE)) return -1;
     ramfs_node_t *rn = (ramfs_node_t *)node;
     if (offset >= rn->size) return 0;
-    uint32_t to_read = size;
+    uint64_t to_read = size;
     if (offset + to_read > rn->size) to_read = rn->size - offset;
     memcpy(buf, rn->data + offset, to_read);
-    return to_read;
+    return (int)to_read;
 }
 
-int ramfs_write(vfs_node_t *node, uint32_t offset, uint32_t size, const void *buf) {
+int ramfs_write(vfs_node_t *node, uint64_t offset, uint32_t size, const void *buf) {
     if (!node || !(node->flags & VFS_FILE)) return -1;
     ramfs_node_t *rn = (ramfs_node_t *)node;
     if (offset + size > rn->capacity) {
-        uint32_t new_cap = rn->capacity;
+        uint64_t new_cap = rn->capacity;
         while (new_cap < offset + size) new_cap = new_cap ? new_cap * 2 : 512;
         uint8_t *new_data = (uint8_t *)kmalloc(new_cap);
         if (!new_data) return -1;

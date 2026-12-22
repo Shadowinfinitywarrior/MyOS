@@ -70,7 +70,7 @@ typedef struct trap_frame {
 /* File descriptor */
 typedef struct file_descriptor {
     struct vfs_node *node;
-    uint32_t         offset;
+    uint64_t         offset;
     uint32_t         flags;
     int              in_use;
 } file_descriptor_t;
@@ -88,6 +88,7 @@ typedef struct process {
     trap_frame_t    *trap_frame;      /* Saved user-mode registers */
     uint64_t         kernel_stack;    /* Top of kernel stack */
     uint64_t         kernel_stack_base;
+    bool             stack_guard_reported; /* overflow logged once */
     bool             is_user;         /* Ring-3: needs TSS/syscall stacks + VMA cleanup */
 
     /* Memory */
@@ -139,6 +140,8 @@ process_t *process_get_current(void);
 process_t *process_get_by_pid(pid_t pid);
 /* Rebind every process controlling vty `from` onto `to` (terminal teardown). */
 void process_rebind_vtty(struct vtty *from, struct vtty *to);
+/* Verify the guard page below a process's kernel stack (context switch). */
+void process_stack_guard_check(process_t *p);
 pid_t      process_fork(registers_t *frame);
 int        process_exec(const char *path, const char **argv);
 int        process_wait(pid_t pid, int *status);

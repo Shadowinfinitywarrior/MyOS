@@ -18,14 +18,20 @@
 #define TRAMPOLINE_SIZE     0x1000
 #define AP_STACK_SIZE       8192
 
-#define OFF_STACK_PTR   0x38
-#define OFF_CR3         0x3C
-#define OFF_IDT_PTR     0x40
-#define OFF_ENTRY       0x48
-#define OFF_READY_FLAG  0x4C
+#define OFF_STACK_PTR   0x100
+#define OFF_CR3         0x108
+#define OFF_IDT_PTR     0x110
+#define OFF_IDT_PTR_SZ  10
+#define OFF_ENTRY       0x120
+#define OFF_READY_FLAG  0x128
 
 #define MSR_GS_BASE        0xC0000101
 #define MSR_KERNEL_GS_BASE 0xC0000102
+
+typedef struct {
+    uint16_t limit;
+    uint64_t base;
+} PACKED smp_idt_ptr_t;
 
 per_cpu_data_t per_cpu_data[MAX_CPUS];
 
@@ -36,6 +42,7 @@ static uint8_t ap_stacks[MAX_CPUS][AP_STACK_SIZE] ALIGNED(16);
 
 extern uint8_t TRAMPOLINE_START[];
 extern uint8_t TRAMPOLINE_END[];
+extern void syscall_init_64(void);
 
 static void write_msr(uint32_t msr, uint64_t val) {
     __asm__ __volatile__("wrmsr" : : "a"((uint32_t)val), "d"((uint32_t)(val >> 32)), "c"(msr));
@@ -72,6 +79,7 @@ void ap_main(uint32_t apic_id) {
     /* Enable APIC and security on this AP */
     apic_init();
     cpu_enable_security();
+    syscall_init_64();
 
     /* Flush TLB */
     __asm__ volatile("movq %cr3, %rax\n\tmovq %rax, %cr3");
@@ -146,22 +154,25 @@ void smp_init(void) {
                 spinlock_init(&per_cpu_data[ap_index].rq.lock);
 
                 uint8_t *tramp = (uint8_t *)TRAMPOLINE_PHYS;
-                uint32_t stack_top = (uint32_t)&ap_stacks[ap_index][AP_STACK_SIZE];
-                *(uint32_t *)(tramp + OFF_STACK_PTR) = stack_top;
-                *(uint32_t *)(tramp + OFF_CR3) = read_cr3();
-                uint16_t idt_ptr[3];
-                __asm__ __volatile__("sidt (%0)" : : "r"(idt_ptr));
-                memcpy(tramp + OFF_IDT_PTR, idt_ptr, 6);
-                *(uint32_t *)(tramp + OFF_ENTRY) = (uint32_t)ap_main;
+                uint64_t stack_top = (uint64_t)&ap_stacks[ap_index][AP_STACK_SIZE];
+                *(uint64_t *)(tramp + OFF_STACK_PTR) = stack_top;
+                *(uint64_t *)(tramp + OFF_CR3) = read_cr3();
+                smp_idt_ptr_t idt_ptr;
+                __asm__ __volatile__("sidt %0" : "=m"(idt_ptr));
+                memcpy(tramp + OFF_IDT_PTR, &idt_ptr, sizeof(idt_ptr));
+                *(uint64_t *)(tramp + OFF_ENTRY) = (uint64_t)ap_main;
                 ap_ready = 0;
-                *(uint32_t *)(tramp + OFF_READY_FLAG) = (uint32_t)&ap_ready;
+                *(uint64_t *)(tramp + OFF_READY_FLAG) = (uint64_t)&ap_ready;
 
-                apic_send_ipi(lapic->apic_id, 0x00004500);
+                /* INIT, then the two SIPIs required to leave the AP in the
+                 * trampoline. A SIPI vector selects a 256-byte page, so
+                 * 0x8000 is vector 0x80. */
+                apic_send_ipi(lapic->apic_id, APIC_ICR_INIT);
                 timer_sleep(10);
-                uint32_t vector = TRAMPOLINE_PHYS / PAGE_SIZE;
-                apic_send_ipi(lapic->apic_id, 0x00004600 | vector);
+                uint32_t sipi = APIC_ICR_STARTUP | (TRAMPOLINE_PHYS >> 8);
+                apic_send_ipi(lapic->apic_id, sipi);
                 timer_sleep(1);
-                apic_send_ipi(lapic->apic_id, 0x00004600 | vector);
+                apic_send_ipi(lapic->apic_id, sipi);
                 timer_sleep(1);
 
                 int timeout = 1000;
