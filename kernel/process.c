@@ -593,7 +593,7 @@ void process_sleep(uint32_t ms) {
     uint64_t eflags = read_eflags();
     cli();
     cur->state = PROC_SLEEPING;
-    cur->sleep_until = (uint32_t)timer_get_ticks() + ms;
+    cur->sleep_until = timer_get_ticks() + ms;
     scheduler_schedule();
     if (eflags & 0x200) sti();
 }
