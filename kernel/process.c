@@ -616,6 +616,18 @@ void process_unblock(process_t *proc) {
     if (proc->state == PROC_BLOCKED || proc->state == PROC_SLEEPING) {
         proc->state = PROC_READY;
         scheduler_add(proc);
+        /* If the just-unblocked task has higher effective priority than the
+           current task, pre-empt immediately instead of waiting for the
+           next timer tick. */
+        process_t *cur = process_get_current();
+        if (cur && cur->pid != proc->pid) {
+            runqueue_t *rq = get_runqueue();
+            uint32_t cur_eff = sched_effective_priority(cur, rq);
+            uint32_t new_eff = sched_effective_priority(proc, rq);
+            if (new_eff < cur_eff) {
+                scheduler_schedule();
+            }
+        }
     }
     if (eflags & 0x200) sti();
 }
