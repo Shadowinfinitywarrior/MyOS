@@ -355,7 +355,7 @@ $(BUILD)/%.o: lib/%.c | $(BUILD)
 
 $(BUILD)/gui/%.o: gui/%.c | $(BUILD)
 	@mkdir -p $(dir $@)
-	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -c $< -o $@
 
 NSUTILS_O = $(NSUTILS:netsurf-all-3.11/%.c=$(BUILD)/netsurf/%.o)
 NSWAPC_O  = $(NSWAPC:netsurf-all-3.11/%.c=$(BUILD)/netsurf/%.o)
