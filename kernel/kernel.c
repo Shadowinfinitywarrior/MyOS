@@ -28,6 +28,7 @@
 extern void init_phases_main(void);
 extern void syscall_init(void);
 extern void syscall_init_64(void);
+extern void latency_test_main(void);
 extern void serial_printf(const char *fmt, ...);
 
 extern void crash_dump_save(const char *msg, registers_t *regs);
@@ -303,6 +304,17 @@ void kernel_main_64(boot_info_t *boot_info){
     serial_write('X');
     serial_write('\n');
     kprintf("[KERNEL] BSP: calling scheduler_start and scheduler_schedule\n");
+#if defined(MYOS_LATENCY)
+    /* spawn a thread that will start the latency measurement after the
+       scheduler has begun timeslicing – scheduler_start() never returns,
+       so we create a short‑lived kernel thread instead. */
+    process_t *lat_thread = process_create_kernel("latency_thread",
+                                                  latency_thread_func);
+    if (lat_thread) {
+        lat_thread->priority = 0;
+        scheduler_add(lat_thread);
+    }
+#endif
     scheduler_start();
     kprintf("[KERNEL] BSP: about to call scheduler_schedule (first time)\n");
     scheduler_schedule();
@@ -315,4 +327,12 @@ void kernel_main_64(boot_info_t *boot_info){
     for(;;) {
         hlt();
     }
+}
+
+static void latency_thread_func(void)
+{
+    /* give the scheduler a few ticks to start its timeslicing */
+    process_sleep(200);            /* 200 ms ≈ 200 ticks @ 1 kHz */
+    latency_test_main();           /* now the scheduler is running */
+    process_exit(0);               /* cleanly terminate the thread */
 }
