@@ -50,9 +50,8 @@ isr_common_stub:
     mov fs, ax
     mov gs, ax
     mov rdi, rsp
-    push rdi           ; save original RSP; also aligns RSP to 16 bytes for call
-    call isr_handler
-    pop rsp            ; restore original RSP
+    call isr_handler   ; invoke ISR handler
+
 
     pop r15
     pop r14
