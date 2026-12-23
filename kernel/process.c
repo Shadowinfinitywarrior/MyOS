@@ -42,6 +42,7 @@ static int current_cpu_slot(void) {
 extern void context_switch(cpu_context_t *old, cpu_context_t *new);
 extern void usermode_enter_trampoline(void);
 extern void fork_child_iret(void);
+extern void kernel_task_trampoline(void);
 static void address_space_free_dir(page_directory_t *dir);
 
 void process_wake_waiters(process_t *child);
@@ -187,7 +188,8 @@ process_t *process_create_kernel(const char *name, void (*entry)(void)) {
     /* Set up initial context for first switch */
     proc->context.rsp = proc->kernel_stack;
     proc->context.rbp = proc->kernel_stack;
-    proc->context.rip = (uint64_t)entry;
+    proc->context.r12 = (uint64_t)entry;
+    proc->context.rip = (uint64_t)kernel_task_trampoline;
     proc->context.rflags = 0x202;
     memset(proc->context.fpu, 0, sizeof(proc->context.fpu));
 

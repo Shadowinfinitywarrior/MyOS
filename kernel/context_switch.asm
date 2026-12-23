@@ -293,3 +293,10 @@ syscall_entry64:
     mov  rbx, [rsp + 0x68]
     mov  rsp, [rsp + 0xA0]     ; user RSP
     o64 sysret
+
+global kernel_task_trampoline
+kernel_task_trampoline:
+    and rsp, -16        ; align the stack for the C call
+    sti
+    call r12            ; entry function
+    ud2                 ; a task must not return
