@@ -326,7 +326,7 @@ void scheduler_schedule(void) {
     set_current_task(next);
     process_set_current(next);
 
-    spin_unlock_irqrestore(&rq->lock, flags);
+    spin_unlock_irqrestore(&rq->lock, flags & ~0x200ULL);
 
     /* Keep the per-CPU ring-0 stacks honest: the TSS rsp0 (used when a
      * Ring-3 interrupt pushes a frame) and the SYSCALL kernel stack must
@@ -357,6 +357,7 @@ void scheduler_schedule(void) {
     threads_on_switch(next);
     /* Direct call - no intervening function calls to clobber registers */
     context_switch(current ? &current->context : NULL, &next->context);
+    if (flags & 0x200) sti();
 }
 
 __attribute__((optimize("no-optimize-sibling-calls"), noinline))
