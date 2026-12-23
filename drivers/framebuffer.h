@@ -19,6 +19,7 @@ typedef struct fb_info {
 
 bool        fb_detect(void);
 void        fb_init(void);
+void        fb_init_from_bootinfo(void *fb_info);  /* Initialize from UEFI GOP boot info */
 void        fb_fill(uint32_t color);
 void        fb_draw_pixel(uint32_t x, uint32_t y, uint32_t color);
 uint32_t    fb_get_pixel(uint32_t x, uint32_t y);

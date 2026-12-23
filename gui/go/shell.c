@@ -1,6 +1,6 @@
 /* MyOS Go Shell - Phase 3 Desktop Shell (C implementation for now)
  * Provides taskbar, start menu, desktop icons, and notifications.
- * Uses kernel syscalls for Rust GUI communication.
+ * Uses kernel syscalls to talk to the GUI engine.
  */
 
 #include "../kernel/syscall.h"

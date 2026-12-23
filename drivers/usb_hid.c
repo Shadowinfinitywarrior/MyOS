@@ -1,6 +1,8 @@
 #include "usb_hid.h"
 #include "keyboard.h"
 #include "mouse.h"
+#include "xhci.h"
+#include "driver.h"
 #include "../lib/printf.h"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
@@ -15,11 +17,14 @@ static uint8_t usb_hid_last_keys[USB_HID_MAX_SLOTS][6];
 static uint8_t usb_hid_key_count[USB_HID_MAX_SLOTS];
 
 int usb_hid_init(void) {
+    driver_register("usb-hid", "input", xhci_is_ready() ? "ready" : "standby",
+                    "USB HID Boot Keyboard/Mouse Class Driver");
     kprintf("[HID] HID decoder ready (boot protocol keyboard/mouse)\n");
     return 0;
 }
 
 int usb_hid_poll(void) {
+    xhci_poll();
     return 0;
 }
 
@@ -122,12 +127,6 @@ static void usb_hid_kbd_report(uint8_t slot, const uint8_t *buf, uint32_t len) {
     for (uint8_t i = 0; i < n; i++)
         usb_hid_last_keys[slot][i] = cur[i];
     usb_hid_key_count[slot] = n;
-
-    kprintf("[HID] KBD: mods=0x%X keys=[", mods);
-    for (uint8_t i = 0; i < n; i++) {
-        kprintf("%u%s", usb_hid_last_keys[slot][i], i + 1 < n ? "," : "");
-    }
-    kprintf("]\n");
 }
 
 static void usb_hid_mouse_report(uint8_t slot, const uint8_t *buf, uint32_t len) {
@@ -140,8 +139,6 @@ static void usb_hid_mouse_report(uint8_t slot, const uint8_t *buf, uint32_t len)
     int8_t wheel = (len >= 4) ? (int8_t)buf[3] : 0;
 
     mouse_input(buttons, dx, dy, wheel);
-    kprintf("[HID] MS: b=0x%X dx=%d dy=%d wh=%d\n",
-            buttons, dx, dy, wheel);
 }
 
 void usb_hid_report(uint8_t slot, const uint8_t *buf, uint32_t len, uint8_t epid) {

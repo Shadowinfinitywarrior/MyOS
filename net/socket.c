@@ -1,4 +1,5 @@
 #include "socket.h"
+#include "net.h"
 #include "udp.h"
 #include "tcp.h"
 #include "ip.h"
@@ -188,6 +189,7 @@ int send(int sockfd, const void *buf, size_t len, int flags) {
 int recv(int sockfd, void *buf, size_t len, int flags) {
     (void)flags;
     if (sockfd < 3 || sockfd >= MAX_FD_SOCKETS) return -1;
+    net_poll();
     if (sock_table[sockfd].type == SK_TCP) {
         return tcp_recv(sock_table[sockfd].internal_id, buf, (uint16_t)len);
     }
@@ -227,6 +229,7 @@ int recvfrom(int sockfd, void *buf, uint32_t len, int flags,
     int idx = sock_table[sockfd].internal_id;
     if (idx < 0 || idx >= MAX_UDP_SOCKETS || !udp_sockets[idx].in_use) return -1;
 
+    net_poll();
     udp_socket_t *sock = &udp_sockets[idx];
     if (sock->rx_size == 0) return 0;
 
@@ -281,6 +284,7 @@ int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t
 
 int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
     (void)timeout;
+    net_poll();
     int ready = 0;
     for (nfds_t i = 0; i < nfds; i++) {
         fds[i].revents = 0;
@@ -295,6 +299,7 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
 
 int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout) {
     (void)exceptfds; (void)timeout;
+    net_poll();
     int count = 0;
     for (int i = 0; i < nfds && i < MAX_FD_SOCKETS; i++) {
         if (sock_table[i].type != SK_NONE) {

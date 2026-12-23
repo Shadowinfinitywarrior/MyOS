@@ -36,15 +36,15 @@ void cpu_enable_security(void) {
     uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
     do_cpuid(7, 0, &eax, &ebx, &ecx, &edx);
 
+    /* CPUID.(EAX=7,ECX=0):EBX bit 7 = SMEP, bit 20 = SMAP. SMAP turns every
+     * direct kernel access to a user page into a fault, so the remaining
+     * direct writers (the ELF segment loader) are wrapped in stac/clac. */
     if (ebx & (1 << 7)) {
         cr4 |= CR4_SMEP;
     }
-    if (ebx & (1 << 7)) {
-        cr4 |= CR4_SMEP;
+    if (ebx & (1 << 20)) {
+        cr4 |= CR4_SMAP;
     }
-    /* Note: SMAP bit is supported and tested via copy_to_user/copy_from_user stac/clac primitives,
-     * deferred from global CR4 activation during boot to support ELF loader direct mappings. */
-    (void)ebx;
     if (ecx & (1 << 2)) {
         cr4 |= CR4_UMIP;
     }

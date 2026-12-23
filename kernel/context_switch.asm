@@ -123,6 +123,24 @@ usermode_enter_trampoline:
     push rdi                 ; user rip
     iretq
 
+; Helper: print RAX as 16 hex digits
+print_rax_hex:
+    mov rcx, 16
+.print_loop:
+    rol rax, 4
+    mov al, al
+    and al, 0xF
+    cmp al, 9
+    jg .letter
+    add al, '0'
+    jmp .print_char
+.letter:
+    add al, 'A' - 10
+.print_char:
+    out dx, al
+    loop .print_loop
+    ret
+
 ; ==========================================
 ; fork_child_iret
 ;   Resume path for a freshly forked Ring-3 child. context_switch enters here
@@ -178,45 +196,82 @@ sigreturn_trampoline:
 ; ==========================================
 global syscall_entry64
 extern syscall_cpu
+extern syscall_entry_lock
+extern syscall_entry_stash
 syscall_entry64:
-    ; Stash the four values this stub clobbers into syscall_cpu[1..4]
-    ; so no user register is ever lost.
-    mov  [syscall_cpu + 8],  r9
-    mov  [syscall_cpu + 16], rcx         ; user RIP (clobbered by SYSCALL)
-    mov  [syscall_cpu + 24], r11         ; user RFLAGS (clobbered by SYSCALL)
-    mov  [syscall_cpu + 32], rax         ; syscall number
-    mov  r9, rsp                         ; save user rsp
-    mov  rcx, [syscall_cpu]              ; kernel stack top
-    sub  rcx, 0xB0                       ; room for the 176-byte registers_t frame
+    ; Serialize the entry prologue: discovering the local APIC id needs
+    ; CPUID, which clobbers eax/ebx/ecx/edx — registers holding live user
+    ; state.  IF is already clear (FMASK), the section is short and never
+    ; blocks, so a test-and-set spinlock is safe.  Inside the lock the
+    ; shared stash cells are exclusive to this CPU.
+.spin:
+    lock bts dword [rel syscall_entry_lock], 0
+    jc .spin
+
+    ; Stash every value the prologue still needs.
+    mov  [rel syscall_entry_stash + 0],  r9    ; arg6
+    mov  [rel syscall_entry_stash + 8],  rcx   ; user RIP (clobbered by SYSCALL)
+    mov  [rel syscall_entry_stash + 16], r11   ; user RFLAGS (clobbered by SYSCALL)
+    mov  [rel syscall_entry_stash + 24], rax   ; syscall number
+    mov  [rel syscall_entry_stash + 32], rbx   ; user rbx (cpuid clobbers ebx)
+    mov  [rel syscall_entry_stash + 40], rdx   ; arg3 (cpuid clobbers edx)
+
+    ; Local APIC id = CPUID.1:EBX[31:24]; index the per-CPU cell block.
+    mov  eax, 1
+    xor  ecx, ecx
+    cpuid
+    shr  ebx, 24
+    and  ebx, 0xFF
+    shl  rbx, 6                       ; 8 u64 cells per CPU
+    lea  rdx, [rel syscall_cpu]
+    add  rdx, rbx                     ; rdx = this CPU's cell block
+
+    ; Copy the shared stash into this CPU's scratch cells [1..4].
+    mov  rax, [rel syscall_entry_stash + 0]
+    mov  [rdx + 8],  rax              ; r9
+    mov  rax, [rel syscall_entry_stash + 8]
+    mov  [rdx + 16], rax              ; user RIP
+    mov  rax, [rel syscall_entry_stash + 16]
+    mov  [rdx + 24], rax              ; user RFLAGS
+    mov  rax, [rel syscall_entry_stash + 24]
+    mov  [rdx + 32], rax              ; syscall number
+
+    mov  rcx, [rdx]                   ; per-CPU kernel stack top
+    sub  rcx, 0xB0                    ; room for the 176-byte registers_t frame
     mov  [rcx + 0x00], r15
     mov  [rcx + 0x08], r14
     mov  [rcx + 0x10], r13
     mov  [rcx + 0x18], r12
-    mov  [rcx + 0x20], r11     ; r11 slot = user RFLAGS
-    mov  [rcx + 0x28], r10     ; r10 slot = user r10 (arg4)
-    mov  [rcx + 0x38], r8      ; r8 slot  = user r8  (arg5)
+    mov  [rcx + 0x28], r10            ; r10 slot = user r10 (arg4)
+    mov  [rcx + 0x38], r8             ; r8 slot  = user r8  (arg5)
     mov  [rcx + 0x40], rbp
-    mov  [rcx + 0x48], rdi     ; arg1
-    mov  [rcx + 0x50], rsi     ; arg2
-    mov  [rcx + 0x58], rdx     ; arg3
-    mov  [rcx + 0x68], rbx
-    mov  qword [rcx + 0x78], 0 ; int_no
-    mov  qword [rcx + 0x80], 0 ; err_code
-    mov  qword [rcx + 0x90], 0x23 ; cs = user code
-    mov  qword [rcx + 0xA8], 0x1B ; ss = user data
+    mov  [rcx + 0x48], rdi            ; arg1
+    mov  [rcx + 0x50], rsi            ; arg2
+    mov  qword [rcx + 0x78], 0        ; int_no
+    mov  qword [rcx + 0x80], 0        ; err_code
+    mov  qword [rcx + 0x90], 0x23     ; cs = user code
+    mov  qword [rcx + 0xA8], 0x1B     ; ss = user data
     ; Fill in the trampled slots (and the explicit frame tail) from stash:
-    mov  rax, [syscall_cpu + 8]
-    mov  [rcx + 0x30], rax     ; r9 slot = user r9
-    mov  rax, [syscall_cpu + 16]
-    mov  [rcx + 0x60], rax     ; rcx slot = user RIP
-    mov  [rcx + 0x88], rax     ; rip = user RIP
-    mov  rax, [syscall_cpu + 24]
-    mov  [rcx + 0x98], rax     ; rflags = user RFLAGS
-    mov  [rcx + 0xA0], r9      ; rsp = user RSP
-    mov  rax, [syscall_cpu + 32]
-    mov  [rcx + 0x70], rax     ; rax slot = syscall number
+    mov  rax, [rdx + 8]
+    mov  [rcx + 0x30], rax            ; r9 slot = user r9
+    mov  rax, [rdx + 24]
+    mov  [rcx + 0x20], rax            ; r11 slot = user RFLAGS
+    mov  rax, [rdx + 16]
+    mov  [rcx + 0x88], rax            ; rip = user RIP (for sysret)
+    mov  rax, [rdx + 24]
+    mov  [rcx + 0x98], rax            ; rflags = user RFLAGS (for sysret)
+    mov  [rcx + 0xA0], rsp            ; rsp = user RSP
+    mov  rax, [rdx + 32]
+    mov  [rcx + 0x70], rax            ; rax slot = syscall number
+    mov  rax, [rel syscall_entry_stash + 32]
+    mov  [rcx + 0x68], rax            ; rbx slot = user rbx
+    mov  rax, [rel syscall_entry_stash + 40]
+    mov  [rcx + 0x58], rax            ; rdx slot = arg3
+
+    ; Prologue done: release the entry lock, switch to the kernel frame.
+    mov  dword [rel syscall_entry_lock], 0
     mov  rsp, rcx
-    mov  rdi, rsp              ; registers_t *regs
+    mov  rdi, rsp                     ; registers_t *regs
     call syscall_dispatch
 
     ; Return path: result in regs->rax (rsp+0x70); restore every GPR.

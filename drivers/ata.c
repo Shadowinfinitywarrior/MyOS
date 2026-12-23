@@ -1,8 +1,11 @@
+#include "../include/spinlock.h"
 #include "ata.h"
 #include "../include/system.h"
 #include "../lib/string.h"
 #include "../lib/printf.h"
 #include "driver.h"
+static spinlock_t ata_lock;
+
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
 
@@ -37,6 +40,7 @@
 
 static ata_device_t g_ata_devs[4];
 ata_device_t *ata_devices[4] = { NULL, NULL, NULL, NULL };
+int ata_disk_count = 0;
 
 static void ata_delay_400ns(uint16_t ctrl) {
     inb(ctrl); inb(ctrl); inb(ctrl); inb(ctrl);
@@ -140,6 +144,7 @@ void ata_init(void) {
             if (ata_identify(dev) == 0 && dev->present) {
                 ata_devices[idx] = dev;
                 found++;
+                ata_disk_count++;
                 kprintf("[ATA] Disk %d (%s %s): %s (%u sectors, %u MB)\n",
                         idx, ch == 0 ? "Primary" : "Secondary",
                         drv == 0 ? "Master" : "Slave",
@@ -157,12 +162,13 @@ void ata_init(void) {
 
 int ata_read_sectors(ata_device_t *dev, uint32_t lba, uint32_t count, void *buf) {
     if (!dev || !dev->present || !buf || count == 0) return -1;
+    uint64_t flags = spin_lock_irqsave(&ata_lock);
     uint16_t *ptr = (uint16_t *)buf;
 
     for (uint32_t i = 0; i < count; i++) {
         uint32_t cur_lba = lba + i;
 
-        if (ata_wait_bsy(dev->io_base, dev->ctrl_base) < 0) return -1;
+        if (ata_wait_bsy(dev->io_base, dev->ctrl_base) < 0) { spin_unlock_irqrestore(&ata_lock, flags); return -1; }
 
         uint8_t drive_sel = (dev->drive == 0xB0 ? 0xF0 : 0xE0) | ((cur_lba >> 24) & 0x0F);
         outb(dev->io_base + ATA_REG_DRIVE, drive_sel);
@@ -174,23 +180,25 @@ int ata_read_sectors(ata_device_t *dev, uint32_t lba, uint32_t count, void *buf)
         outb(dev->io_base + ATA_REG_LBA_HI, (uint8_t)((cur_lba >> 16) & 0xFF));
         outb(dev->io_base + ATA_REG_COMMAND, ATA_CMD_READ_PIO);
 
-        if (ata_wait_drq(dev->io_base, dev->ctrl_base) < 0) return -1;
+        if (ata_wait_drq(dev->io_base, dev->ctrl_base) < 0) { spin_unlock_irqrestore(&ata_lock, flags); return -1; }
 
         for (int w = 0; w < 256; w++) {
             *ptr++ = inw(dev->io_base + ATA_REG_DATA);
         }
     }
+    spin_unlock_irqrestore(&ata_lock, flags);
     return 0;
 }
 
 int ata_write_sectors(ata_device_t *dev, uint32_t lba, uint32_t count, const void *buf) {
     if (!dev || !dev->present || !buf || count == 0) return -1;
+    uint64_t flags = spin_lock_irqsave(&ata_lock);
     const uint16_t *ptr = (const uint16_t *)buf;
 
     for (uint32_t i = 0; i < count; i++) {
         uint32_t cur_lba = lba + i;
 
-        if (ata_wait_bsy(dev->io_base, dev->ctrl_base) < 0) return -1;
+        if (ata_wait_bsy(dev->io_base, dev->ctrl_base) < 0) { spin_unlock_irqrestore(&ata_lock, flags); return -1; }
 
         uint8_t drive_sel = (dev->drive == 0xB0 ? 0xF0 : 0xE0) | ((cur_lba >> 24) & 0x0F);
         outb(dev->io_base + ATA_REG_DRIVE, drive_sel);
@@ -202,7 +210,7 @@ int ata_write_sectors(ata_device_t *dev, uint32_t lba, uint32_t count, const voi
         outb(dev->io_base + ATA_REG_LBA_HI, (uint8_t)((cur_lba >> 16) & 0xFF));
         outb(dev->io_base + ATA_REG_COMMAND, ATA_CMD_WRITE_PIO);
 
-        if (ata_wait_drq(dev->io_base, dev->ctrl_base) < 0) return -1;
+        if (ata_wait_drq(dev->io_base, dev->ctrl_base) < 0) { spin_unlock_irqrestore(&ata_lock, flags); return -1; }
 
         for (int w = 0; w < 256; w++) {
             outw(dev->io_base + ATA_REG_DATA, *ptr++);
@@ -211,6 +219,7 @@ int ata_write_sectors(ata_device_t *dev, uint32_t lba, uint32_t count, const voi
         outb(dev->io_base + ATA_REG_COMMAND, ATA_CMD_FLUSH_CACHE);
         ata_wait_bsy(dev->io_base, dev->ctrl_base);
     }
+    spin_unlock_irqrestore(&ata_lock, flags);
     return 0;
 }
 

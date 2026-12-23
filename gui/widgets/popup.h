@@ -8,6 +8,10 @@
 /* =========================================================================
  * Tray popup: a small clamped panel with status lines, an optional slider,
  * and action rows. Screen-space, painted on top of windows.
+ *
+ * Open and close are animated: `closing` popups stay `open` (so they keep
+ * painting and keep the frame loop rebuilding) until the slide-out ends,
+ * then painting clears them. Events are ignored while closing.
  * ====================================================================== */
 
 #define WG_POPUP_MAX_LINES 4
@@ -25,6 +29,8 @@ struct wg_popup {
     bool open;
     int  x, y, w, h;
     int  hot_row;
+    bool closing;             /* slide-out pending; still painted    */
+    uint32_t anim_ms;         /* timer_get_ms() at open/close        */
     /* status lines */
     const char *lines[WG_POPUP_MAX_LINES];
     int line_count;

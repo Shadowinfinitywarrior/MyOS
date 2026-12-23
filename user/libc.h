@@ -48,6 +48,8 @@ extern int errno;
 #define SYS_SHUTDOWN 30
 #define SYS_MEMINFO  31
 #define SYS_READDIR  32
+#define SYS_LSEEK    33
+#define SYS_DMESG    121
 #define SYS_GUI_CREATE_SURFACE 40
 #define SYS_GUI_BLIT_SURFACE   41
 #define SYS_GUI_INVALIDATE     42
@@ -111,6 +113,8 @@ long os_control(long cmd, long a1, long a2, long a3);
 void exit(int code);
 pid_t fork(void);
 pid_t exec(const char *path);
+pid_t execv(const char *path, char *const argv[]);
+pid_t execve(const char *path, char *const argv[], char *const envp[]);
 pid_t wait(pid_t pid, int *status);
 int kill(pid_t pid, int sig);
 pid_t getpid(void);
@@ -128,6 +132,9 @@ void sleep_ms(unsigned int ms);
 void yield(void);
 void putchar(char c);
 char getchar(void);
+
+/* Kernel log (dmesg) */
+int dmesg(char *buf, size_t len);
 
 /* Memory mapping */
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset);
@@ -200,6 +207,34 @@ void *memset(void *s, int c, size_t n);
 void *memcpy(void *dest, const void *src, size_t n);
 void *memmove(void *dest, const void *src, size_t n);
 int memcmp(const void *s1, const void *s2, size_t n);
+
+/* Memory allocation */
+void *malloc(size_t size);
+void free(void *ptr);
+void *calloc(size_t nmemb, size_t size);
+void *realloc(void *ptr, size_t size);
+
+/* Formatted input */
+int sscanf(const char *str, const char *format, ...);
+
+/* Open flags */
+#define O_RDONLY    0x0000
+#define O_WRONLY    0x0001
+#define O_RDWR      0x0002
+#define O_CREAT     0x0040
+#define O_TRUNC     0x0200
+#define O_APPEND    0x0400
+
+/* lseek whence values */
+#define SEEK_SET    0
+#define SEEK_CUR    1
+#define SEEK_END    2
+
+/* off_t type for lseek */
+typedef int64_t off_t;
+
+/* lseek */
+off_t lseek(int fd, off_t offset, int whence);
 
 /* I/O helpers */
 void puts(const char *s);

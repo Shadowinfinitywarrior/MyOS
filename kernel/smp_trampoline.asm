@@ -70,7 +70,12 @@ long_mode_ap:
     lidt [AP_IDT_PTR]
 
     mov rsp, [AP_STACK_PTR]
+    ; Pass the local APIC id in RDI (ap_main's argument) and flag readiness
+    ; so the BSP's poll loop sees AP_READY_FLAG instead of timing out.
+    mov rdi, [AP_APIC_ID]
     mov rax, [AP_ENTRY]
+    mov rbx, [AP_READY_FLAG]
+    mov dword [rbx], 1
     jmp rax
 
     cli
@@ -89,6 +94,7 @@ AP_IDT_PTR:     dw 0
 align 8
 AP_ENTRY:       dq 0
 AP_READY_FLAG:  dq 0
+AP_APIC_ID:     dq 0
 
 align 8
 TRAMPOLINE_GDT:

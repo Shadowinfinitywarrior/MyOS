@@ -1,6 +1,7 @@
 #include "elf.h"
 #include "pmm.h"
 #include "heap.h"
+#include "../include/system.h"
 #include "../lib/string.h"
 #include "../lib/printf.h"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
@@ -61,12 +62,14 @@ uint64_t elf_load64(page_directory_t *page_dir, const uint8_t *data, uint64_t si
     uint32_t count = 0;
     uint64_t *map_addrs = NULL;
     uint64_t *map_phys = NULL;
+    uint64_t *map_flags = NULL;
 
     int ok = 1;
     do {
         map_addrs = (uint64_t *)kmalloc(cap * sizeof(uint64_t));
         map_phys = (uint64_t *)kmalloc(cap * sizeof(uint64_t));
-        if (!map_addrs || !map_phys) { ok = 0; break; }
+        map_flags = (uint64_t *)kmalloc(cap * sizeof(uint64_t));
+        if (!map_addrs || !map_phys || !map_flags) { ok = 0; break; }
     } while (0);
     if (!ok) return 0;
 
@@ -94,38 +97,55 @@ uint64_t elf_load64(page_directory_t *page_dir, const uint8_t *data, uint64_t si
             if (phys) continue;   /* already mapped, do not double-map */
             phys = pmm_alloc_page();
             if (!phys) { ok = 0; break; }
-            paging_map(addr, phys, flags);
+            /* Map writable so the loader can copy file contents and zero
+             * .bss; final permissions are applied after all segments load. */
+            paging_map(addr, phys, flags | PAGE_WRITE);
             if (count == cap) {
                 uint32_t new_cap = cap * 2;
                 uint64_t *na = (uint64_t *)kmalloc(new_cap * sizeof(uint64_t));
                 uint64_t *np = (uint64_t *)kmalloc(new_cap * sizeof(uint64_t));
-                if (!na || !np) { ok = 0; break; }
+                uint64_t *nf = (uint64_t *)kmalloc(new_cap * sizeof(uint64_t));
+                if (!na || !np || !nf) { ok = 0; break; }
                 memcpy(na, map_addrs, count * sizeof(uint64_t));
                 memcpy(np, map_phys, count * sizeof(uint64_t));
+                memcpy(nf, map_flags, count * sizeof(uint64_t));
                 kfree(map_addrs);
                 kfree(map_phys);
+                kfree(map_flags);
                 map_addrs = na;
                 map_phys = np;
+                map_flags = nf;
                 cap = new_cap;
             }
             map_addrs[count] = addr;
             map_phys[count] = phys;
+            map_flags[count] = flags;
             count++;
         }
         if (!ok) break;
 
         if (phdr->p_filesz) {
+            /* Direct writes to user pages: with SMAP enabled these need the
+             * stac/clac window, exactly like copy_from_user. */
+            stac();
             memcpy((void *)(uintptr_t)phdr->p_vaddr, data + phdr->p_offset, phdr->p_filesz);
+            clac();
         }
         if (phdr->p_memsz > phdr->p_filesz) {
+            stac();
             memset((void *)(uintptr_t)(phdr->p_vaddr + phdr->p_filesz), 0,
                    phdr->p_memsz - phdr->p_filesz);
+            clac();
         }
     }
 
     uint64_t entry = 0;
     if (ok) {
         entry = hdr->e_entry;
+        /* Apply final per-page permissions now that all contents are written. */
+        for (uint32_t i = 0; i < count; i++) {
+            paging_map(map_addrs[i], map_phys[i], map_flags[i]);
+        }
         paging_switch_directory(old_dir);
     } else {
         for (uint32_t i = 0; i < count; i++) {
@@ -137,6 +157,7 @@ uint64_t elf_load64(page_directory_t *page_dir, const uint8_t *data, uint64_t si
 
     kfree(map_addrs);
     kfree(map_phys);
+    kfree(map_flags);
     return entry;
 }
 

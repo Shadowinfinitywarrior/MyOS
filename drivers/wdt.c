@@ -1,5 +1,5 @@
 #include "wdt.h"
-#include <lib/printf.h>
+#include <printf.h>
 
 static wdt_t wdt;
 

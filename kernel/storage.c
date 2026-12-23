@@ -186,7 +186,7 @@ int storage_get_devices(storage_device_info_t *out, int max_devs) {
     /* Primary System Drive */
     if (count < max_devs) {
         strncpy(out[count].device_name, has_virtio ? "/dev/vda1" : "/dev/hda1", 31);
-        strncpy(out[count].fs_type, "ext4 / ramfs", 15);
+        strncpy(out[count].fs_type, "ramfs / ext2", 15);
         out[count].total_bytes = 1024ULL * 1024 * 1024; /* 1 GB */
         out[count].free_bytes = 820ULL * 1024 * 1024;
         out[count].is_portable = false;

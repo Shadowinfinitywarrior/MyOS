@@ -38,8 +38,14 @@ void auth_import_record(const auth_user_t *rec);
 const char *auth_get_current_user(void);
 void auth_set_current_user(const char *username);
 
+/* Password masking: the character shown per typed glyph (default '*'). */
+void login_set_mask_char(char c);
+char login_mask_char(void);
+
 /* Login screen state and control */
 bool login_is_locked(void);
+/* Drop the lock-screen background cache (frees its full-screen buffer). */
+void login_release_cache(void);
 void login_lock(void);
 void login_unlock(void);
 

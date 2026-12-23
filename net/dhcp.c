@@ -26,6 +26,11 @@ void dhcp_init(void)
     dhcp_xid = 0x12345678;
 }
 
+void dhcp_set_mac(const uint8_t *mac)
+{
+    if (mac) memcpy(dhcp_mac, mac, 6);
+}
+
 static void dhcp_set_xid(uint8_t *pkt, uint32_t xid)
 {
     pkt[4] = (xid >> 24) & 0xFF;

@@ -1,5 +1,5 @@
 #include "gpio.h"
-#include <lib/printf.h>
+#include <printf.h>
 
 static gpio_t gpio;
 
@@ -11,9 +11,11 @@ int gpio_init(void) {
 }
 
 void gpio_set(int pin, int val) {
-    // TODO
+    (void)pin;
+    (void)val;
 }
 
 int gpio_get(int pin) {
+    (void)pin;
     return -1;
 }

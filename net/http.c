@@ -67,6 +67,7 @@ int http_parse_request(const char *buf, int len, http_request_t *req) {
                 req->host[hval_len] = '\0';
             } else if (strncasecmp(p, "Content-Length", 14) == 0) {
                 req->content_length = atoi(hval);
+                if (req->content_length > (64 << 20)) req->content_length = -1;
             } else if (strncasecmp(p, "Content-Type", 12) == 0) {
                 if (hval_len >= (int)sizeof(req->content_type)) hval_len = sizeof(req->content_type) - 1;
                 memcpy(req->content_type, hval, hval_len);
@@ -105,7 +106,9 @@ static int http_body_complete(const char *buf, int len) {
     http_response_t meta;
     if (http_parse_response(buf, len, &meta) != 0) return 0;
     if (meta.content_length <= 0) return 1;
-    return len >= header_len + meta.content_length;
+    /* int64 math: header_len + a saturated INT_MAX Content-Length overflowed
+     * signed int and could mark a truncated body "complete". */
+    return (int64_t)len >= (int64_t)header_len + (int64_t)meta.content_length;
 }
 
 int http_parse_response(const char *buf, int len, http_response_t *resp) {
@@ -149,6 +152,7 @@ int http_parse_response(const char *buf, int len, http_response_t *resp) {
             if (hval_len > 0 && *(hval + hval_len - 1) == '\r') hval_len--;
             if (strncasecmp(p, "Content-Length", 14) == 0) {
                 resp->content_length = atoi(hval);
+                if (resp->content_length > (64 << 20)) resp->content_length = -1;
             } else if (strncasecmp(p, "Content-Type", 12) == 0) {
                 if (hval_len >= (int)sizeof(resp->content_type)) hval_len = sizeof(resp->content_type) - 1;
                 memcpy(resp->content_type, hval, hval_len);

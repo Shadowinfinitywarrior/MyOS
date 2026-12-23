@@ -40,4 +40,11 @@ void surface_pixel_blend(surface_t *s, int x, int y, color_t c, uint32_t alpha);
 /* Present a screen-space rect of this surface at (dx,dy) on the back buffer. */
 void surface_present(surface_t *s, int dx, int dy, const rect_t *src);
 
+/* Present the whole surface stretched into the dest rect (dx,dy,dw,dh) with a
+ * global alpha (0-255) and rounded corners (radius in dest pixels, 4x
+ * subpixel AA). Used by the WM for window animations; identity size with
+ * alpha 255 and radius 0 degenerates to a plain clipped blit. */
+void surface_present_fx(surface_t *s, int dx, int dy, int dw, int dh,
+                        int alpha, int radius);
+
 #endif

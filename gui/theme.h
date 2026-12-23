@@ -54,6 +54,8 @@ bool ui_theme_is_dark(void);
 #define TH_BORDER           (ui_theme.border)
 #define TH_SURFACE_RAISED   (ui_theme.surface_alt)
 #define TH_BTN_HOVER        (ui_theme.accent_hover)
+/* Keyboard focus: the 1px accent ring drawn two pixels outside a control. */
+#define TH_FOCUS_RING       (ui_theme.accent)
 #define TH_BTN_CLOSE        (ui_theme.danger)
 #define TH_BTN_MIN          (ui_theme.warning)
 #define TH_BTN_MAX          (ui_theme.success)
@@ -94,8 +96,16 @@ int  theme_scale(int px);
 
 /* --- Flat surface rendering (back buffer, pitch in bytes) --- */
 
-/* Soft drop shadow behind a rounded rectangle. */
+/* Soft drop shadow behind a rounded rectangle. A stack of 1px rings whose
+ * alpha falls off with distance from the shape, biased down-right, so the
+ * composite is a smooth ramp instead of two hard offset bands. */
 void ui_drop_shadow(uint32_t *bb, int stride, const rect_t *r, int radius);
+/* One anti-aliased rounded-rect ring (stroke inside the rect) on the back
+ * buffer. The WM stacks these for the ambient window shadow. Alpha is weighted
+ * across the stroke by distance from the shape's edge (nearest = brightest),
+ * so stacked bands merge into a continuous ramp instead of hard steps. */
+void ui_bb_ring(uint32_t *bb, int stride, const rect_t *r, int radius,
+                color_t c, int thickness, int alpha);
 /* Opaque panel: shadow, surface fill, 1px border. */
 void ui_render_panel(uint32_t *bb, int stride, const rect_t *r);
 /* Opaque text input: alt-surface fill, 1px border. */
@@ -104,6 +114,12 @@ void ui_render_field(uint32_t *bb, int stride, const rect_t *r);
 void ui_render_button(uint32_t *bb, int stride, const rect_t *r,
                       const char *label, const baked_font_t *font,
                       bool hover, bool active, color_t text_color);
+/* Extended flat button: adds a keyboard focus ring and a disabled (inert)
+ * state. Additive — ui_render_button stays the default path. */
+void ui_render_button_ex(uint32_t *bb, int stride, const rect_t *r,
+                         const char *label, const baked_font_t *font,
+                         bool hover, bool active, bool focus, bool disabled,
+                         color_t text_color);
 /* Toast: surface panel, 1px border, accent edge. */
 void ui_render_notification(uint32_t *bb, int stride,
                             int x, int y, int w, int h,
@@ -119,8 +135,32 @@ void ui_surface_card(surface_t *s, const rect_t *area, const char *title);
 void ui_surface_button(surface_t *s, const rect_t *r,
                        const char *label, const baked_font_t *font,
                        bool hover, bool active, color_t text_color);
+void ui_surface_button_ex(surface_t *s, const rect_t *r,
+                          const char *label, const baked_font_t *font,
+                          bool hover, bool active, bool focus, bool disabled,
+                          color_t text_color);
 void ui_surface_textfield(surface_t *s, const rect_t *r,
                           const char *text, const char *placeholder,
                           bool focused);
+/* Textfield that also draws a focus ring outside its own 1px border, so the
+ * caret state stays legible next to a selected row. */
+void ui_surface_textfield_focus(surface_t *s, const rect_t *r,
+                                const char *text, const char *placeholder);
+
+/* --- Flat surface helpers (additive) ------------------------------------ */
+
+/* 1px accent focus ring around `r`, drawn just outside it so it never covers a
+ * control's own border. `radius` follows the control's corner token. */
+void ui_focus_ring(uint32_t *bb, int stride, const rect_t *r, int radius,
+                   color_t c);
+
+/* Accent pill badge with a centered label. Ink is chosen for contrast against
+ * the accent, so any accent colour reads. */
+void ui_render_badge(uint32_t *bb, int stride, const rect_t *r,
+                     const char *label, color_t accent);
+/* 1px accent focus ring, drawn two pixels outside `r` so it clears a
+ * control's own 1px border. */
+void ui_focus_ring(uint32_t *bb, int stride, const rect_t *r, int radius,
+                   color_t c);
 
 #endif

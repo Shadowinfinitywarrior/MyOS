@@ -1,1 +1,0 @@
-{"nodes": [{"id": "pkg_myos", "label": "myos", "file_type": "code", "type": "package", "ecosystem": "go", "source_file": "gui/go/go.mod", "source_location": "L1"}], "edges": []}

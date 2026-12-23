@@ -5,7 +5,7 @@
 #include "../lib/printf.h"
 #include "../drivers/framebuffer.h"
 #include "../kernel/timer.h"
-#include "../include/rust_gui.h"
+#include "../include/c_gui.h"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
 
@@ -59,8 +59,8 @@ static bool expecting_4th_byte = false;
 static bool mouse_awaiting_ack = false;
 
 /* Mouse settings */
-static uint8_t mouse_sensitivity = 3;  /* 1-10, lowered for better control */
-static bool mouse_acceleration = false;  /* disabled for consistent feel */
+static uint8_t mouse_sensitivity = 5;  /* 1-10, 5 = 1:1 on 1600x900 */
+static bool mouse_acceleration = true;   /* gentle acceleration for fast sweeps */
 static int16_t last_dx = 0, last_dy = 0;
 
 /* Previous button state for event detection */
@@ -79,19 +79,19 @@ static void mouse_queue_event(mouse_event_type_t type, int16_t x, int16_t y, uin
         mouse_queue_head = next;
     }
     
-    /* Also push to Rust GUI event queue */
-    uint8_t rust_type = 0;
+    /* Also push to the GUI event queue */
+    uint8_t gui_type = 0;
     int32_t delta = 0;
-    uint8_t rust_button = button + 1; // Rust uses 1=left, 2=middle, 3=right
+    uint8_t gui_button = button + 1; // GUI event codes: 1=left, 2=middle, 3=right
     
     switch (type) {
-        case MOUSE_EVENT_MOVE: rust_type = 4; break;
-        case MOUSE_EVENT_BUTTON_DOWN: rust_type = 5; break;
-        case MOUSE_EVENT_BUTTON_UP: rust_type = 6; break;
-        case MOUSE_EVENT_SCROLL: rust_type = 7; delta = scroll_delta; break;
-        case MOUSE_EVENT_SCROLL_H: rust_type = 8; delta = scroll_delta; break;
+        case MOUSE_EVENT_MOVE: gui_type = 4; break;
+        case MOUSE_EVENT_BUTTON_DOWN: gui_type = 5; break;
+        case MOUSE_EVENT_BUTTON_UP: gui_type = 6; break;
+        case MOUSE_EVENT_SCROLL: gui_type = 7; delta = scroll_delta; break;
+        case MOUSE_EVENT_SCROLL_H: gui_type = 8; delta = scroll_delta; break;
     }
-    rust_gui_push_mouse_event(rust_type, x, y, rust_button, delta);
+    c_gui_push_mouse_event(gui_type, x, y, gui_button, delta);
 }
 
 /* Wait for mouse controller input buffer empty */
@@ -148,8 +148,14 @@ static int apply_sensitivity(int delta) {
     int abs_delta = delta < 0 ? -delta : delta;
     int sign = delta < 0 ? -1 : 1;
     
-    /* Apply sensitivity (1-10, default 3) directly for consistent, predictable movement */
-    int scaled = (abs_delta * (int)mouse_sensitivity + 4) / 5;
+    /* Gentle acceleration for fast sweeps while keeping slow precision 1:1 */
+    int boosted = abs_delta;
+    if (mouse_acceleration && abs_delta > 4) {
+        boosted += (abs_delta - 4) / 2;
+    }
+
+    /* Apply sensitivity (1-10, default 5 = 1:1) */
+    int scaled = (boosted * (int)mouse_sensitivity + 4) / 5;
     if (scaled < 1) scaled = 1;
     
     return scaled * sign;

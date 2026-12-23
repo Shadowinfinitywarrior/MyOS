@@ -1,7 +1,5 @@
 package toolkit;
 
-import java.awt.*;
-
 /**
  * BorderLayout arranges components in five regions: NORTH, SOUTH, EAST, WEST, CENTER.
  */

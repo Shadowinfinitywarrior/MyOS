@@ -1,7 +1,5 @@
 package toolkit;
 
-import java.awt.*;
-
 /**
  * Interface for layout managers.
  * Defines how components are arranged within a container.

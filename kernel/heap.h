@@ -11,3 +11,20 @@ void kfree(void *ptr);
 void heap_stats(size_t *used_bytes, size_t *free_bytes);
 
 #endif
+void *kmalloc_tagged(size_t size, uint32_t tag);
+size_t heap_leak_report(char *buf, size_t buf_size);
+
+/* Allocation tags for leak tracking (C2). 0 = untagged legacy allocation. */
+enum {
+    HEAP_TAG_NONE     = 0,
+    HEAP_TAG_VTTY     = 1,
+    HEAP_TAG_TERM     = 2,
+    HEAP_TAG_WM       = 3,
+    HEAP_TAG_GUI      = 4,
+    HEAP_TAG_VFS      = 5,
+    HEAP_TAG_PROC     = 6,
+    HEAP_TAG_SYSCALL  = 7,
+    HEAP_TAG_DRIVER   = 8,
+    HEAP_TAG_PROCFS   = 9,
+    HEAP_TAG_SWAP     = 10,
+};

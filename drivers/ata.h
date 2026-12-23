@@ -18,6 +18,7 @@ struct ata_device {
 typedef struct ata_device ata_device_t;
 
 extern ata_device_t *ata_devices[4];
+extern int ata_disk_count;
 
 void ata_init(void);
 int  ata_read_sectors(ata_device_t *dev, uint32_t lba, uint32_t count, void *buf);

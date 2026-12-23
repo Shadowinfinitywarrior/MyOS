@@ -8,7 +8,7 @@
 #include "../drivers/framebuffer.h"
 #include "../lib/printf.h"
 #include "../kernel/process.h"
-#include "../include/rust_gui.h"
+#include "../include/c_gui.h"
 
 /* Bring up the graphical session.
  *
@@ -28,7 +28,7 @@ static void desktop_main(void) {
     desktop_run();
 }
 
-/* Desktop boot - uses Rust GUI core for rendering, window management, and desktop shell.
+/* Desktop boot - uses the C GUI engine for rendering, window management, and the desktop shell.
  * C window manager and desktop are deprecated but kept for compatibility. */
 void desktop_boot(void) {
     fb_info_t *fb = fb_get_info();
@@ -46,9 +46,9 @@ void desktop_boot(void) {
 
     kprintf("[GUI] Starting desktop at %ux%u\n", fb->width, fb->height);
 
-    /* Initialize Rust GUI system */
-    rust_gui_init(fb->width, fb->height);
-    rust_gui_set_framebuffer(fb_get_backbuffer(), fb->width, fb->height, fb->pitch);
+    /* Initialize the GUI engine */
+    c_gui_init(fb->width, fb->height);
+    c_gui_set_framebuffer(fb_get_backbuffer(), fb->width, fb->height, fb->pitch);
 
     /* Initialize fonts from C baked font data */
     extern const uint16_t *ui_gw_ptr;
@@ -87,7 +87,7 @@ void desktop_boot(void) {
     extern const uint8_t *blocks_bitmap_ptr;
     extern const uint32_t blocks_bitmap_size;
     
-    rust_gui_init_fonts(
+    c_gui_init_fonts(
         ui_gw_ptr, ui_gh_ptr, ui_xo_ptr, ui_yo_ptr, ui_xa_ptr, ui_bo_ptr, ui_bitmap_ptr, ui_bitmap_size,
         mono_gw_ptr, mono_gh_ptr, mono_xo_ptr, mono_yo_ptr, mono_xa_ptr, mono_bo_ptr, mono_bitmap_ptr, mono_bitmap_size,
         ubold_gw_ptr, ubold_gh_ptr, ubold_xo_ptr, ubold_yo_ptr, ubold_xa_ptr, ubold_bo_ptr, ubold_bitmap_ptr, ubold_bitmap_size,
@@ -117,11 +117,6 @@ void desktop_boot(void) {
         return;
     }
 
-    /* Hand the CPU over for good. The boot context has no saved context of
-     * its own, so yielding from it is one-way; from here the timer-driven
-     * scheduler alternates the desktop with the ring-3 shell. */
-    process_yield();
-
-    /* Only reached if nothing is runnable, which would mean no scheduler. */
-    for (;;) __asm__ volatile("hlt");
+    /* The scheduler will start right after init_phases_main() returns and
+     * alternate the desktop process with userspace tasks. */
 }

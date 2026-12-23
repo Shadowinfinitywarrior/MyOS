@@ -19,7 +19,8 @@ void shm_init(void) {
 
 int shm_create(const char *name, uint64_t size) {
     for (int i = 0; i < SHM_MAX_SEGMENTS; i++) {
-        if (segments[i].in_use && strcmp(segments[i].name, name) == 0) return -1;
+        if (segments[i].in_use && !(segments[i].flags & SHM_FLAG_DELETED) &&
+            strcmp(segments[i].name, name) == 0) return -1;
     }
     int slot = -1;
     for (int i = 0; i < SHM_MAX_SEGMENTS; i++) if (!segments[i].in_use) { slot = i; break; }
@@ -40,7 +41,8 @@ int shm_create(const char *name, uint64_t size) {
 /* shm_open - POSIX-style shared memory open */
 int shm_open(const char *name) {
     for (int i = 0; i < SHM_MAX_SEGMENTS; i++) {
-        if (segments[i].in_use && strcmp(segments[i].name, name) == 0) return i;
+        if (segments[i].in_use && !(segments[i].flags & SHM_FLAG_DELETED) &&
+            strcmp(segments[i].name, name) == 0) return i;
     }
     return -1;
 }
@@ -48,14 +50,13 @@ int shm_open(const char *name) {
 /* shm_unlink - mark segment for destruction when last reference closes */
 int shm_unlink(const char *name) {
     for (int i = 0; i < SHM_MAX_SEGMENTS; i++) {
-        if (segments[i].in_use && strcmp(segments[i].name, name) == 0) {
-            /* Mark as unlinked - will be destroyed when ref_count reaches 0 */
-            segments[i].in_use = false;  /* Simplified: destroy immediately if no refs */
-            if (segments[i].ref_count == 0) {
-                uint64_t pages = segments[i].size / PAGE_SIZE;
-                for (uint64_t p = 0; p < pages; p++) pmm_free_page(segments[i].phys_addr + p*PAGE_SIZE);
-                memset(&segments[i], 0, sizeof(shm_segment_t));
-            }
+        if (segments[i].in_use && !(segments[i].flags & SHM_FLAG_DELETED) &&
+            strcmp(segments[i].name, name) == 0) {
+            /* Mark deleted but keep in_use: existing mappings stay valid
+             * until the last reference detaches. The segment is reclaimed
+             * by shm_detach()/shm_destroy() once ref_count hits 0. */
+            segments[i].flags |= SHM_FLAG_DELETED;
+            if (segments[i].ref_count == 0) return shm_destroy(i);
             return 0;
         }
     }
@@ -64,7 +65,7 @@ int shm_unlink(const char *name) {
 
 void *shm_attach(int shmid) {
     if (shmid < 0 || shmid >= SHM_MAX_SEGMENTS) return NULL;
-    if (!segments[shmid].in_use) return NULL;
+    if (!segments[shmid].in_use || (segments[shmid].flags & SHM_FLAG_DELETED)) return NULL;
     shm_segment_t *seg = &segments[shmid];
     uint64_t virt = 0xC0000000ULL + (uint64_t)shmid * 0x100000;
     uint64_t pages = seg->size / PAGE_SIZE;
@@ -76,9 +77,19 @@ void *shm_attach(int shmid) {
 }
 
 int shm_detach(int shmid, void *addr) {
-    (void)addr;
     if (shmid < 0 || shmid >= SHM_MAX_SEGMENTS) return -1;
-    if (segments[shmid].ref_count > 0) segments[shmid].ref_count--;
+    shm_segment_t *seg = &segments[shmid];
+    if (!seg->in_use) return -1;
+    /* Unmap the segment's fixed attachment window (0xC0000000 + slot*1MB)
+     * from the active address space, then drop the reference. */
+    uint64_t virt = 0xC0000000ULL + (uint64_t)shmid * 0x100000;
+    uint64_t pages = seg->size / PAGE_SIZE;
+    for (uint64_t p = 0; p < pages; p++) paging_unmap(virt + p * PAGE_SIZE);
+    (void)addr;
+    if (seg->ref_count > 0) seg->ref_count--;
+    /* Last reference on a deleted segment: reclaim the frames now. */
+    if (seg->ref_count == 0 && (seg->flags & SHM_FLAG_DELETED))
+        return shm_destroy(shmid);
     return 0;
 }
 
@@ -86,6 +97,8 @@ int shm_destroy(int shmid) {
     if (shmid < 0 || shmid >= SHM_MAX_SEGMENTS) return -1;
     if (!segments[shmid].in_use) return -1;
     if (segments[shmid].ref_count > 0) return -1;
+    /* Unlink any remaining PTEs in every process before freeing frames is
+     * impractical; callers must detach first (enforced by ref_count). */
     uint64_t pages = segments[shmid].size / PAGE_SIZE;
     for (uint64_t p = 0; p < pages; p++) pmm_free_page(segments[shmid].phys_addr + p*PAGE_SIZE);
     segments[shmid].in_use = false;
@@ -152,6 +165,28 @@ void *shm_map_framebuffer(process_t *proc, uint64_t addr) {
 
 shm_segment_t *shm_get_segments(void) {
     return segments;
+}
+
+/* Drop one mapping reference without unmapping (used by munmap/process
+ * exit, where the PTEs are removed separately). Reclaims the segment when
+ * it was unlinked and this was the last reference. */
+int shm_release_ref(int shmid) {
+    if (shmid < 0 || shmid >= SHM_MAX_SEGMENTS) return -1;
+    shm_segment_t *seg = &segments[shmid];
+    if (!seg->in_use) return -1;
+    if (seg->ref_count > 0) seg->ref_count--;
+    if (seg->ref_count == 0 && (seg->flags & SHM_FLAG_DELETED))
+        return shm_destroy(shmid);
+    return 0;
+}
+
+int shm_owns_phys(uint64_t phys) {
+    for (int i = 0; i < SHM_MAX_SEGMENTS; i++) {
+        shm_segment_t *s = &segments[i];
+        if (!s->in_use) continue;
+        if (phys >= s->phys_addr && phys < s->phys_addr + s->size) return 1;
+    }
+    return 0;
 }
 
 int get_shmid_from_fd(process_t *proc, int fd) {

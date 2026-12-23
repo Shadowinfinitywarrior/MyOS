@@ -1,1 +1,0 @@
-{"nodes": [{"id": "$graphify-root$_netsurf_all_3_11_netsurf_frontends_monkey_options_h", "label": "options.h", "file_type": "code", "source_file": "netsurf-all-3.11/netsurf/frontends/monkey/options.h", "source_location": "L1"}], "edges": [], "raw_calls": [], "parse_errors": {"first_error_line": 26, "multiline_error": false}}

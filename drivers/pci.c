@@ -49,20 +49,18 @@ int pci_find_device(uint16_t vendor, uint16_t device, pci_dev_info_t *info) {
                     info->vendor   = (uint16_t)(vd & 0xFFFF);
                     info->device   = (uint16_t)(vd >> 16);
 
-                    /* BAR0 decode: i/o or mmio flag in bit0, 64-bit marker in bit2.
-                     * A 64-bit BAR spans dwords 0x10/0x14; on this 32-bit (no-paging)
-                     * kernel only the low half can be a usable address. */
+                    /* BAR0 decode: i/o or mmio flag in bit0, 64-bit marker in bit2. */
                     uint32_t bar0_lo = pci_read_cfg(bus, slot, func, 0x10);
-                    uint32_t bar0_hi = pci_read_cfg(bus, slot, func, 0x14);
-                    if (bar0_lo & 0x04) {
-                        if (bar0_hi) {
-                            /* high half non-zero -> base above 4GB, not reachable */
-                            info->bar0 = 0;
-                        } else {
-                            info->bar0 = bar0_lo & 0xFFFFFFF0;
-                        }
+                    if (bar0_lo & 0x01) {
+                        info->bar0_64 = bar0_lo & 0xFFFFFFFCULL;
+                        info->bar0 = (uint32_t)info->bar0_64;
+                    } else if (bar0_lo & 0x04) {
+                        uint32_t bar0_hi = pci_read_cfg(bus, slot, func, 0x14);
+                        info->bar0_64 = ((uint64_t)bar0_hi << 32) | (bar0_lo & 0xFFFFFFF0ULL);
+                        info->bar0 = bar0_hi ? 0 : (bar0_lo & 0xFFFFFFF0u);
                     } else {
-                        info->bar0 = bar0_lo & 0xFFFFFFF0;
+                        info->bar0_64 = bar0_lo & 0xFFFFFFF0ULL;
+                        info->bar0 = bar0_lo & 0xFFFFFFF0u;
                     }
 
                     info->irq_line = pci_read_cfg8(bus, slot, func, 0x3C);
@@ -97,6 +95,18 @@ int pci_find_by_class(uint8_t class_code, uint8_t subclass, pci_device_t *out) {
     return 0;
 }
 
+int pci_find_by_class_progif(uint8_t class_code, uint8_t subclass, uint8_t progif, pci_device_t *out) {
+    for (int i = 0; i < pci_dev_count; i++) {
+        if (pci_devices[i].class_code == class_code &&
+            pci_devices[i].subclass == subclass &&
+            pci_devices[i].progif == progif) {
+            if (out) *out = pci_devices[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int pci_enable_bus_master(uint8_t bus, uint8_t slot, uint8_t func) {
     uint16_t cmd = pci_read_cfg16(bus, slot, func, 0x04);
     cmd |= (1 << 0) | (1 << 1) | (1 << 2); /* I/O Space + Memory Space + Bus Master */
@@ -108,10 +118,24 @@ uint32_t pci_get_bar(uint8_t bus, uint8_t slot, uint8_t func, int bar_idx) {
     if (bar_idx < 0 || bar_idx > 5) return 0;
     uint32_t raw = pci_read_cfg(bus, slot, func, 0x10 + (bar_idx * 4));
     if (raw & 1) {
-        return raw & ~0x3; /* I/O Port */
+        return raw & ~0x3u; /* I/O Port */
     } else {
-        return raw & ~0xF; /* MMIO Base */
+        return raw & ~0xFu; /* MMIO Base */
     }
+}
+
+uint64_t pci_get_bar64(uint8_t bus, uint8_t slot, uint8_t func, int bar_idx) {
+    if (bar_idx < 0 || bar_idx > 5) return 0;
+    uint32_t raw = pci_read_cfg(bus, slot, func, (uint8_t)(0x10 + bar_idx * 4));
+    if (raw & 1) {
+        return (uint64_t)(raw & ~0x3u);
+    }
+    uint64_t addr = (uint64_t)(raw & ~0xFu);
+    if ((raw & 0x6u) == 0x4u && bar_idx < 5) {
+        uint32_t hi = pci_read_cfg(bus, slot, func, (uint8_t)(0x10 + (bar_idx + 1) * 4));
+        addr |= ((uint64_t)hi << 32);
+    }
+    return addr;
 }
 
 void pci_init(void) {
@@ -119,11 +143,14 @@ void pci_init(void) {
 
     for (int bus = 0; bus < 256; bus++) {
         for (int slot = 0; slot < 32; slot++) {
-            uint8_t header_type = pci_read_cfg8((uint8_t)bus, (uint8_t)slot, 0, 0x0E);
-            int max_func = (header_type & 0x80) ? 8 : 1;
+            uint32_t vd0 = pci_read_cfg((uint8_t)bus, (uint8_t)slot, 0, 0x00);
+            if ((vd0 & 0xFFFF) == 0xFFFF || (vd0 & 0xFFFF) == 0x0000) continue;
+
+            uint8_t ht0 = pci_read_cfg8((uint8_t)bus, (uint8_t)slot, 0, 0x0E);
+            int max_func = (ht0 & 0x80) ? 8 : 1;
 
             for (int func = 0; func < max_func; func++) {
-                uint32_t vd = pci_read_cfg((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x00);
+                uint32_t vd = (func == 0) ? vd0 : pci_read_cfg((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x00);
                 uint16_t vendor = (uint16_t)(vd & 0xFFFF);
                 uint16_t device = (uint16_t)(vd >> 16);
 
@@ -138,7 +165,7 @@ void pci_init(void) {
                     dev->loc.func = (uint8_t)func;
                     dev->vendor = vendor;
                     dev->device = device;
-                    dev->header_type = header_type;
+                    dev->header_type = pci_read_cfg8((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x0E);
 
                     uint32_t class_rev = pci_read_cfg((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x08);
                     dev->revision = (uint8_t)(class_rev & 0xFF);
@@ -152,10 +179,20 @@ void pci_init(void) {
                         uint32_t raw_bar = pci_read_cfg((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x10 + b * 4);
                         if (raw_bar & 1) {
                             dev->bar_is_io[b] = 1;
-                            dev->bars[b] = raw_bar & ~0x3;
+                            dev->bars[b] = raw_bar & ~0x3u;
+                            dev->bars64[b] = dev->bars[b];
                         } else {
                             dev->bar_is_io[b] = 0;
-                            dev->bars[b] = raw_bar & ~0xF;
+                            dev->bars[b] = raw_bar & ~0xFu;
+                            dev->bars64[b] = dev->bars[b];
+                            if ((raw_bar & 0x6u) == 0x4u && b < 5) {
+                                uint32_t hi = pci_read_cfg((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x10 + (b + 1) * 4);
+                                dev->bars64[b] |= ((uint64_t)hi << 32);
+                                b++;
+                                dev->bar_is_io[b] = 0;
+                                dev->bars[b] = hi;
+                                dev->bars64[b] = 0;
+                            }
                         }
                     }
                 }

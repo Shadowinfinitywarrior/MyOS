@@ -24,6 +24,7 @@
 #define OFF_IDT_PTR_SZ  10
 #define OFF_ENTRY       0x120
 #define OFF_READY_FLAG  0x128
+#define OFF_APIC_ID     0x130
 
 #define MSR_GS_BASE        0xC0000101
 #define MSR_KERNEL_GS_BASE 0xC0000102
@@ -38,6 +39,7 @@ per_cpu_data_t per_cpu_data[MAX_CPUS];
 static cpu_info_t cpus[MAX_CPUS];
 static int cpu_count = 0;
 static volatile uint32_t ap_ready = 0;
+volatile uint32_t smp_init_complete = 0;
 static uint8_t ap_stacks[MAX_CPUS][AP_STACK_SIZE] ALIGNED(16);
 
 extern uint8_t TRAMPOLINE_START[];
@@ -60,6 +62,7 @@ void ipi_reschedule(uint32_t target_cpu) {
 void ipi_reschedule_handler(registers_t *regs) {
     (void)regs;
     apic_eoi();
+    kprintf("[IPI] CPU %d: reschedule IPI received\n", THIS_CPU()->cpu_id);
     scheduler_schedule();
 }
 
@@ -76,18 +79,41 @@ void ap_main(uint32_t apic_id) {
     write_msr(MSR_GS_BASE, (uint64_t)&per_cpu_data[cpu_id]);
     write_msr(MSR_KERNEL_GS_BASE, 0);
 
+    /* Initialize this AP's runqueue lock */
+    spinlock_init(&per_cpu_data[cpu_id].rq.lock);
+    per_cpu_data[cpu_id].rq.ready_head = NULL;
+    per_cpu_data[cpu_id].rq.task_count = 0;
+    per_cpu_data[cpu_id].rq.idle_task = NULL;
+    per_cpu_data[cpu_id].rq.current = NULL;
+    per_cpu_data[cpu_id].rq.tick_count = 0;
+
     /* Enable APIC and security on this AP */
     apic_init();
+    /* Don't initialize LAPIC timer on AP - it causes issues with BSP */
+    // timer_init_ap();
     cpu_enable_security();
     syscall_init_64();
 
     /* Flush TLB */
     __asm__ volatile("movq %cr3, %rax\n\tmovq %rax, %cr3");
 
-    kprintf("[SMP] CPU %d (APIC %d) online and entering scheduler\n", cpu_id, apic_id);
+    kprintf("[SMP] CPU %d (APIC %d) online, waiting for init...\n", cpu_id, apic_id);
+
+    /* Inherit the BSP's tick count so per-CPU timers don't start at 0. */
+    timer_sync_cpu(apic_id, cpus[0].apic_id);
+
+    /* Wait for BSP to complete initialization */
+    while (!smp_init_complete) {
+        __asm__ volatile("pause");
+    }
 
     sti();
+    kprintf("[SMP] CPU %d (APIC %d) entering scheduler\n", cpu_id, apic_id);
+    /* ap_main cleared this runqueue above, which can wipe the idle task link
+     * the BSP published for this CPU. Re-attach before the first pick. */
+    scheduler_cpu_idle_attach(cpu_id);
     scheduler_schedule();
+    kprintf("[SMP] CPU %d: scheduler_schedule returned, entering hlt loop\n", cpu_id);
 
     while (1) {
         hlt();
@@ -163,13 +189,14 @@ void smp_init(void) {
                 *(uint64_t *)(tramp + OFF_ENTRY) = (uint64_t)ap_main;
                 ap_ready = 0;
                 *(uint64_t *)(tramp + OFF_READY_FLAG) = (uint64_t)&ap_ready;
+                *(uint64_t *)(tramp + OFF_APIC_ID) = (uint64_t)lapic->apic_id;
 
                 /* INIT, then the two SIPIs required to leave the AP in the
                  * trampoline. A SIPI vector selects a 256-byte page, so
                  * 0x8000 is vector 0x80. */
                 apic_send_ipi(lapic->apic_id, APIC_ICR_INIT);
                 timer_sleep(10);
-                uint32_t sipi = APIC_ICR_STARTUP | (TRAMPOLINE_PHYS >> 8);
+                uint32_t sipi = APIC_ICR_STARTUP | ((TRAMPOLINE_PHYS >> 12) & 0xFF);
                 apic_send_ipi(lapic->apic_id, sipi);
                 timer_sleep(1);
                 apic_send_ipi(lapic->apic_id, sipi);

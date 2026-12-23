@@ -12,5 +12,6 @@
 void slab_init(void);
 void *slab_alloc(uint32_t size);
 void slab_free(void *ptr, uint32_t size);
+uint32_t slab_reclaim_empty(void);
 
 #endif

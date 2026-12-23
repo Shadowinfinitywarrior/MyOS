@@ -1,5 +1,5 @@
 #include "ps2.h"
-#include <lib/printf.h>
+#include <printf.h>
 
 static ps2_t ps2;
 
@@ -12,11 +12,11 @@ int ps2_init(void) {
 }
 
 int ps2_keyboard_read(uint8_t *scancode) {
-    // TODO: read from 0x60
+    (void)scancode;
     return -1;
 }
 
 int ps2_mouse_read(uint8_t *data) {
-    // TODO: read mouse packet
+    (void)data;
     return -1;
 }

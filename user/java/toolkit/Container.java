@@ -136,16 +136,18 @@ public class Container extends Widget {
                     e.getXOnScreen(), e.getYOnScreen(),
                     e.getClickCount(), e.isPopupTrigger(), e.getButton()
                 );
-                child.fireMouseEvent(translated);
-                
-                // Also process recursively if child is a container
+                // A nested container delivers to itself and its own children
+                // (it ends with fireMouseEvent), so firing here too would run
+                // the child's listeners twice.
                 if (child instanceof Container) {
                     ((Container) child).processMouseEvent(translated);
+                } else {
+                    child.fireMouseEvent(translated);
                 }
                 break; // Only topmost child gets the event
             }
         }
-        
+
         // Also fire on this container
         fireMouseEvent(e);
     }

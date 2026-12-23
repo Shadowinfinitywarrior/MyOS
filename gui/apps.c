@@ -893,8 +893,6 @@ static bool files_event(wm_window_t *w, const gui_event_t *e) {
         }
     }
 
-    return false;
-
     /* Inline name editing swallows every key until Enter or Esc. */
     if (e->type == EV_KEY_DOWN && st->editing) {
         if (e->keycode == GUIKEY_ESCAPE) {
@@ -1209,6 +1207,7 @@ void app_open_help(void) {
 /* ---- System monitor ------------------------------------------------------ */
 
 #define SYSINFO_ROWS 12
+#define SYSINFO_SCAN 256   /* process_t slots scanned and sorted per paint */
 
 typedef struct {
     int      sel_pid;                /* 0 = nothing selected                */
@@ -1222,6 +1221,21 @@ typedef struct {
 static sysinfo_state_t *sysinfo_of(wm_window_t *w) {
     return (sysinfo_state_t *)w->user;
 }
+
+static const char *sysinfo_state_name(const process_t *p) {
+    switch (p->state) {
+    case PROC_RUNNING: return "running";
+    case PROC_READY:   return "ready";
+    case PROC_BLOCKED: return "blocked";
+    case PROC_SLEEPING:return "sleeping";
+    case PROC_ZOMBIE:  return "zombie";
+    default:           return "other";
+    }
+}
+
+/* Arrow-key bridge: the table is rebuilt and re-sorted on every paint, so back
+ * the selection onto whatever now occupies that slot. */
+static bool sysinfo_move(sysinfo_state_t *st, int delta);
 
 /* Repaint at most once per second so the counters and the table live-update. */
 static void sysinfo_autorefresh(wm_window_t *w, sysinfo_state_t *st) {
@@ -1253,6 +1267,14 @@ static void sysinfo_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     ui_cat_num(buf, sizeof(buf), total, " MiB");
     y = kv_line(s, y, "Physical memory", buf, p.x + 16, p.w - 32);
 
+    /* Kernel heap (grows on demand; see kernel/heap.c) */
+    size_t heap_used = 0, heap_free = 0;
+    heap_stats(&heap_used, &heap_free);
+    ui_strcpy(buf, sizeof(buf), "");
+    ui_cat_num(buf, sizeof(buf), heap_used / 1024, " / ");
+    ui_cat_num(buf, sizeof(buf), (heap_used + heap_free) / 1024, " KiB");
+    y = kv_line(s, y, "Kernel heap", buf, p.x + 16, p.w - 32);
+
     /* Memory usage bar: track, percentage fill, label on the right */
     int pct = (total > 0) ? (int)((used * 100) / total) : 0;
     rect_t bar = { p.x + 16, y + 3, p.w - 32 - 64, 12 };
@@ -1276,24 +1298,41 @@ static void sysinfo_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
 
     y += 12;
     text_draw(s, font_bold(), p.x + 16, y, "Process table", TH_ACCENT_PRIMARY);
-    y += 24;
-    text_draw(s, font_mono(), p.x + 16, y, "  PID  STATE       NAME", TH_TEXT_SECONDARY);
+    y += 22;
+    text_draw(s, font_mono(), p.x + 16, y,
+              "  PID  STATE       NAME            CPU    NICE/PRIO", TH_TEXT_SECONDARY);
     y += 20;
+
+    /* Snapshot the live table and sort it by CPU time so the heavy hitters
+     * stay on top. The scan is quadratic worst case but the pool is small
+     * and a paint runs at most once per second. */
+    process_t *sorted[SYSINFO_SCAN];
+    int nprocs = 0;
+    for (int i = 0; i < process_table_capacity() && nprocs < SYSINFO_SCAN; i++) {
+        process_t *pr = process_table_get(i);
+        if (!pr || pr->pid < 0) continue;
+        sorted[nprocs++] = pr;
+    }
+    for (int i = 1; i < nprocs; i++) {
+        process_t *key = sorted[i];
+        int j = i - 1;
+        while (j >= 0 && sorted[j]->cpu_time_ms < key->cpu_time_ms) {
+            sorted[j + 1] = sorted[j];
+            j--;
+        }
+        sorted[j + 1] = key;
+    }
+
     st->row_count = 0;
-    for (int i = 0; i < SYSINFO_ROWS && y < p.y + p.h - 44; i++) {
-        process_t *p2 = process_get_by_pid(i + 1);
-        if (!p2) continue;
+    for (int i = 0; i < nprocs && i < SYSINFO_ROWS && y < p.y + p.h - 44; i++) {
+        process_t *p2 = sorted[i];
         rect_t row = { p.x + 16, y - 2, p.w - 32, 18 };
         bool sel = (st->sel_pid == p2->pid);
         if (sel) {
             surface_rounded_fill(s, &row, 4, TH_SELECTION);
             surface_rounded_outline(s, &row, 4, TH_ACCENT_PRIMARY, 1);
         }
-        const char *st_name = p2->state == PROC_RUNNING ? "running"
-                           : p2->state == PROC_READY    ? "ready"
-                           : p2->state == PROC_BLOCKED  ? "blocked"
-                           : p2->state == PROC_SLEEPING ? "sleeping"
-                           : p2->state == PROC_ZOMBIE   ? "zombie" : "other";
+        const char *st_name = sysinfo_state_name(p2);
         char pid[8];
         ui_utoa((uint64_t)p2->pid, pid, sizeof(pid));
         char line[96];
@@ -1303,6 +1342,33 @@ static void sysinfo_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
         while (n < 22) line[n++] = ' ';
         for (int i2 = 0; st_name[i2] && n < 34; i2++) line[n++] = st_name[i2];
         while (n < 36) line[n++] = ' ';
+
+        char cput[12] = "";
+        if (p2->cpu_time_ms >= 1000)
+            ui_cat_num(cput, sizeof(cput), p2->cpu_time_ms / 1000, "s");
+        else
+            ui_cat_num(cput, sizeof(cput), p2->cpu_time_ms, "ms");
+        for (int i2 = 0; cput[i2] && n < 44; i2++) line[n++] = cput[i2];
+        while (n < 46) line[n++] = ' ';
+
+        int nice = (int)p2->nice;
+        char np[16] = "";
+        if (nice < 0) {
+            np[0] = '-';
+            ui_utoa((uint64_t)(-nice), np + 1, 4);
+        } else {
+            ui_utoa((uint64_t)nice, np, 16);
+        }
+        int plen = 0;
+        while (np[plen]) plen++;
+        np[plen++] = '/';
+        char pv[8];
+        ui_utoa(p2->priority, pv, sizeof(pv));
+        for (int i2 = 0; pv[i2] && plen < 15; i2++) np[plen++] = pv[i2];
+        np[plen] = 0;
+        for (int i2 = 0; np[i2] && n < 58; i2++) line[n++] = np[i2];
+        while (n < 60) line[n++] = ' ';
+
         for (int i2 = 0; p2->name[i2] && n < 90; i2++) line[n++] = p2->name[i2];
         line[n] = 0;
         color_t col = p2->is_user ? TH_TEXT_PRIMARY : TH_TERM_WARN;
@@ -1324,8 +1390,28 @@ static void sysinfo_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     int kw = text_width(font_bold(), kl);
     text_draw(s, font_bold(), btn.x + (btn.w - kw) / 2, btn.y + 7, kl,
               killable ? TH_TEXT_PRIMARY : TH_TEXT_MUTED);
-    text_draw(s, font_ui(), p.x + 16, p.y + p.h - 27,
-              "Click a row to select; Kill sends SIGKILL", TH_TEXT_SECONDARY);
+
+    if (victim) {
+        /* kv_line-style readout of the live scheduling knobs for the pick */
+        char val[32];
+        ui_strcpy(val, sizeof(val), "");
+        ui_cat_num(val, sizeof(val), victim->cpu_time_ms, " ms");
+        kv_line(s, p.y + p.h - 72, "CPU time", val, p.x + 16, 96);
+        ui_strcpy(val, sizeof(val), "");
+        ui_cat_num(val, sizeof(val), victim->cpu_ticks, " ticks");
+        kv_line(s, p.y + p.h - 53, "CPU ticks", val, p.x + 16, 96);
+    }
+
+    ui_strcpy(buf, sizeof(buf), "");
+    ui_cat(buf, sizeof(buf), "Sel ");
+    if (victim) {
+        ui_cat_num(buf, sizeof(buf), (uint64_t)victim->pid, " ");
+        ui_cat(buf, sizeof(buf), victim->name);
+    } else {
+        ui_cat(buf, sizeof(buf), "none");
+    }
+    ui_cat(buf, sizeof(buf), "   +/- prio  n/N nice  0-7 CPU");
+    text_draw(s, font_ui(), p.x + 16, p.y + p.h - 31, buf, TH_TEXT_SECONDARY);
 }
 
 static bool sysinfo_event(wm_window_t *w, const gui_event_t *e) {
@@ -1360,6 +1446,79 @@ static bool sysinfo_event(wm_window_t *w, const gui_event_t *e) {
         }
     }
 
+    if (e->type == EV_KEY_DOWN) {
+        switch (e->keycode) {
+        case GUIKEY_UP:
+        case GUIKEY_DOWN: {
+            if (sysinfo_move(st, e->keycode == GUIKEY_UP ? -1 : 1)) return true;
+            break;
+        }
+        default:
+            break;
+        }
+        if (!e->ascii) return false;
+        process_t *victim = (st->sel_pid > 0)
+                          ? process_get_by_pid((pid_t)st->sel_pid) : NULL;
+        /* Idle (pid 0) and kernel threads are not ours to retune. */
+        if (!victim || !victim->is_user) return false;
+        if (e->ascii == '+' || e->ascii == '-') {
+            int prio = (int)victim->priority;
+            prio += (e->ascii == '+') ? -1 : 1;      /* lower number = higher */
+            if (prio < 0) prio = 0;
+            if (prio > 255) prio = 255;
+            victim->priority = (uint32_t)prio;
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->ascii == 'n' || e->ascii == 'N') {
+            int nice = (int)victim->nice;
+            nice += (e->ascii == 'n') ? 1 : -1;
+            if (nice < -20) nice = -20;
+            if (nice > 19) nice = 19;
+            victim->nice = nice;
+            wm_invalidate(w);
+            return true;
+        }
+        if (e->ascii >= '0' && e->ascii <= '7') {
+            int cpu = e->ascii - '0';
+            uint64_t bit = 1ULL << cpu;
+            victim->cpu_affinity &= ~bit;
+            if (victim->cpu_affinity == 0) victim->cpu_affinity = 0xFF;
+            else if (victim->cpu_affinity == 0xFF) victim->cpu_affinity = bit;
+            else victim->cpu_affinity |= bit;
+            wm_invalidate(w);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/* Arrow-key bridge: the table is rebuilt and re-sorted on every paint, so back
+ * the selection onto whatever now occupies that slot. Up to
+ * SYSINFO_ROWS tries keeps every row that disappears from under the cursor
+ * landing somewhere sensible instead of clearing the pick. */
+static bool sysinfo_move(sysinfo_state_t *st, int delta) {
+    int tries = st->row_count;
+    while (tries-- > 0) {
+        int idx = -1;
+        for (int i = 0; i < st->row_count; i++) {
+            if (st->row_pids[i] == st->sel_pid) {
+                idx = i;
+                break;
+            }
+        }
+        int next;
+        if (idx < 0)
+            next = (delta > 0) ? 0 : st->row_count - 1;   /* nothing/local */
+        else
+            next = idx + delta;
+        if (next < 0) { st->sel_pid = 0; return true; }
+        if (next >= st->row_count) { st->sel_pid = 0; return true; }
+        st->sel_pid = st->row_pids[next];
+        process_t *p = process_get_by_pid((pid_t)st->sel_pid);
+        if (p && p->pid != 0 && p->is_user) return true;
+    }
     return false;
 }
 
@@ -1373,8 +1532,9 @@ static void sysinfo_on_close(wm_window_t *w) {
 void app_open_sysinfo(void) {
     wm_window_t *w = wm_create("System Monitor", 220, 120, 520, 460);
     if (!w) return;
-    sysinfo_state_t *st = kzalloc(sizeof(sysinfo_state_t));
+    sysinfo_state_t *st = kmalloc_tagged(sizeof(sysinfo_state_t), HEAP_TAG_GUI);
     if (!st) return;
+    memset(st, 0, sizeof(*st));
     st->last_ms = timer_get_ms64();
     w->user = st;
     w->paint = sysinfo_paint;
@@ -4292,37 +4452,29 @@ static void net_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     surface_rounded_fill(s, &btn_eth, 5, net.eth_connected ? RGB(0x3B, 0x50, 0x72) : RGB(0x2A, 0x7B, 0x45));
     text_draw(s, font_ui(), btn_eth.x + 10, btn_eth.y + 4, net.eth_connected ? "Disconnect" : "Connect", TH_TEXT_PRIMARY);
 
-    /* Card 2: Wi-Fi */
+    /* Card 2: Wi-Fi (placeholder - no driver implemented) */
     rect_t card_wifi = { c->x + 12, c->y + 96, card_w, 82 };
     surface_rounded_fill(s, &card_wifi, 8, RGB(0x1B, 0x22, 0x30));
     surface_rounded_outline(s, &card_wifi, 8, RGB(0x2D, 0x3A, 0x52), 1);
-    text_draw(s, font_bold(), card_wifi.x + 12, card_wifi.y + 10, "Wi-Fi (wlan0) - Intel 802.11ac", TH_TEXT_PRIMARY);
-    char wifi_st[96];
-    if (net.wifi_enabled) {
-        snprintf(wifi_st, sizeof(wifi_st), "Connected to: %s (%d%% Signal, %d dBm)", net.wifi_ssid, net.wifi_signal_pct, net.wifi_dbm);
-    } else {
-        snprintf(wifi_st, sizeof(wifi_st), "Wi-Fi Hardware Disabled");
-    }
-    text_draw(s, font_ui(), card_wifi.x + 12, card_wifi.y + 30, wifi_st, net.wifi_enabled ? RGB(50, 205, 120) : TH_TEXT_SECONDARY);
-    text_draw(s, font_mono(), card_wifi.x + 12, card_wifi.y + 50, "Security: WPA3-Personal  |  Band: 5.0 GHz (Ch 36)", TH_TEXT_SECONDARY);
+    text_draw(s, font_bold(), card_wifi.x + 12, card_wifi.y + 10, "Wi-Fi (wlan0) - No driver installed", TH_TEXT_PRIMARY);
+    text_draw(s, font_ui(), card_wifi.x + 12, card_wifi.y + 30, "Wi-Fi hardware not supported", RGB(235, 175, 40));
+    text_draw(s, font_mono(), card_wifi.x + 12, card_wifi.y + 50, "Install a compatible 802.11 driver to enable", TH_TEXT_SECONDARY);
 
     rect_t btn_wifi = { card_wifi.x + card_wifi.w - 84, card_wifi.y + 10, 72, 24 };
-    surface_rounded_fill(s, &btn_wifi, 5, net.wifi_enabled ? RGB(0x84, 0x32, 0x32) : RGB(0x2A, 0x7B, 0x45));
-    text_draw(s, font_ui(), btn_wifi.x + 12, btn_wifi.y + 4, net.wifi_enabled ? "Turn Off" : "Turn On", TH_TEXT_PRIMARY);
+    surface_rounded_fill(s, &btn_wifi, 5, RGB(0x3B, 0x50, 0x72));
+    text_draw(s, font_ui(), btn_wifi.x + 12, btn_wifi.y + 4, "Unavailable", TH_TEXT_SECONDARY);
 
-    /* Card 3: Bluetooth */
+    /* Card 3: Bluetooth (placeholder - no driver implemented) */
     rect_t card_bt = { c->x + 12, c->y + 186, card_w, 76 };
     surface_rounded_fill(s, &card_bt, 8, RGB(0x1B, 0x22, 0x30));
     surface_rounded_outline(s, &card_bt, 8, RGB(0x2D, 0x3A, 0x52), 1);
-    text_draw(s, font_bold(), card_bt.x + 12, card_bt.y + 10, "Bluetooth (bt0) - Intel BT 5.3 LE", TH_TEXT_PRIMARY);
-    text_draw(s, font_ui(), card_bt.x + 12, card_bt.y + 30, net.bt_enabled ? "Status: Enabled (Discoverable)" : "Status: Disabled", net.bt_enabled ? RGB(65, 160, 245) : TH_TEXT_SECONDARY);
-    char bt_dev_str[64];
-    snprintf(bt_dev_str, sizeof(bt_dev_str), "Paired: %s (%d devices)", net.bt_device, net.bt_paired_count);
-    text_draw(s, font_mono(), card_bt.x + 12, card_bt.y + 50, bt_dev_str, TH_TEXT_SECONDARY);
+    text_draw(s, font_bold(), card_bt.x + 12, card_bt.y + 10, "Bluetooth (bt0) - No driver installed", TH_TEXT_PRIMARY);
+    text_draw(s, font_ui(), card_bt.x + 12, card_bt.y + 30, "Bluetooth hardware not supported", RGB(235, 175, 40));
+    text_draw(s, font_mono(), card_bt.x + 12, card_bt.y + 50, "Install a compatible BT driver to enable", TH_TEXT_SECONDARY);
 
     rect_t btn_bt = { card_bt.x + card_bt.w - 84, card_bt.y + 10, 72, 24 };
-    surface_rounded_fill(s, &btn_bt, 5, net.bt_enabled ? RGB(0x84, 0x32, 0x32) : RGB(0x2A, 0x7B, 0x45));
-    text_draw(s, font_ui(), btn_bt.x + 12, btn_bt.y + 4, net.bt_enabled ? "Turn Off" : "Turn On", TH_TEXT_PRIMARY);
+    surface_rounded_fill(s, &btn_bt, 5, RGB(0x3B, 0x50, 0x72));
+    text_draw(s, font_ui(), btn_bt.x + 12, btn_bt.y + 4, "Unavailable", TH_TEXT_SECONDARY);
 }
 
 static bool net_event(wm_window_t *w, const gui_event_t *e) {
@@ -4332,8 +4484,7 @@ static bool net_event(wm_window_t *w, const gui_event_t *e) {
 
     if (e->type == EV_MOUSE_DOWN && e->button == 0) {
         rect_t btn_eth = { c.x + 12 + card_w - 96, c.y + 12 + 10, 84, 24 };
-        rect_t btn_wifi = { c.x + 12 + card_w - 84, c.y + 96 + 10, 72, 24 };
-        rect_t btn_bt = { c.x + 12 + card_w - 84, c.y + 186 + 10, 72, 24 };
+        /* Wi-Fi and Bluetooth buttons are disabled - no drivers */
 
         if (rect_contains_point(&btn_eth, e->x, e->y)) {
             net_toggle_eth();
@@ -4341,18 +4492,7 @@ static bool net_event(wm_window_t *w, const gui_event_t *e) {
             wm_invalidate(w);
             return true;
         }
-        if (rect_contains_point(&btn_wifi, e->x, e->y)) {
-            net_toggle_wifi();
-            sound_play_click();
-            wm_invalidate(w);
-            return true;
-        }
-        if (rect_contains_point(&btn_bt, e->x, e->y)) {
-            net_toggle_bt();
-            sound_play_click();
-            wm_invalidate(w);
-            return true;
-        }
+        /* Wi-Fi and Bluetooth toggles are placeholders only */
     }
 
     if (e->type == EV_KEY_DOWN && e->keycode == GUIKEY_ESCAPE) {
@@ -4384,6 +4524,7 @@ static void power_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     power_get_state(&p);
 
     int card_w = c->w - 24;
+    bool has_battery = (p.battery_percent > 0 || p.voltage_mv > 0);
 
     /* Card 1: Battery & Charger status */
     rect_t card_bat = { c->x + 12, c->y + 12, card_w, 110 };
@@ -4392,26 +4533,37 @@ static void power_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
 
     text_draw(s, font_bold(), card_bat.x + 14, card_bat.y + 10, "ACPI Battery & Power Source", TH_TEXT_PRIMARY);
 
-    /* Visual Battery Gauge */
-    rect_t b_frame = { card_bat.x + 14, card_bat.y + 36, 56, 24 };
-    surface_rounded_outline(s, &b_frame, 4, RGB(140, 160, 190), 2);
-    rect_t b_nub = { b_frame.x + b_frame.w, b_frame.y + 6, 3, 12 };
-    surface_rounded_fill(s, &b_nub, 2, RGB(140, 160, 190));
+    if (has_battery) {
+        /* Visual Battery Gauge */
+        rect_t b_frame = { card_bat.x + 14, card_bat.y + 36, 56, 24 };
+        surface_rounded_outline(s, &b_frame, 4, RGB(140, 160, 190), 2);
+        rect_t b_nub = { b_frame.x + b_frame.w, b_frame.y + 6, 3, 12 };
+        surface_rounded_fill(s, &b_nub, 2, RGB(140, 160, 190));
 
-    int fill_w = (50 * (int)p.battery_percent) / 100;
-    if (fill_w < 2) fill_w = 2;
-    rect_t b_fill = { b_frame.x + 3, b_frame.y + 3, fill_w, 18 };
-    color_t fill_col = p.is_charging ? RGB(45, 200, 110)
-                     : (p.battery_percent > 35 ? RGB(45, 200, 110) : (p.battery_percent > 15 ? RGB(235, 175, 40) : RGB(235, 60, 60)));
-    surface_rounded_fill(s, &b_fill, 2, fill_col);
+        int fill_w = (50 * (int)p.battery_percent) / 100;
+        if (fill_w < 2) fill_w = 2;
+        rect_t b_fill = { b_frame.x + 3, b_frame.y + 3, fill_w, 18 };
+        color_t fill_col = p.is_charging ? RGB(45, 200, 110)
+                         : (p.battery_percent > 35 ? RGB(45, 200, 110) : (p.battery_percent > 15 ? RGB(235, 175, 40) : RGB(235, 60, 60)));
+        surface_rounded_fill(s, &b_fill, 2, fill_col);
 
-    char pct_buf[32];
-    snprintf(pct_buf, sizeof(pct_buf), "%u%% %s", p.battery_percent, p.is_charging ? "(Charging Mode)" : "(Discharging)");
-    text_draw(s, font_bold(), card_bat.x + 84, card_bat.y + 34, pct_buf, p.is_charging ? RGB(50, 220, 130) : TH_TEXT_PRIMARY);
+        char pct_buf[32];
+        snprintf(pct_buf, sizeof(pct_buf), "%u%% %s", p.battery_percent, p.is_charging ? "(Charging)" : "(Discharging)");
+        text_draw(s, font_bold(), card_bat.x + 84, card_bat.y + 34, pct_buf, p.is_charging ? RGB(50, 220, 130) : TH_TEXT_PRIMARY);
 
-    char detail_buf[96];
-    snprintf(detail_buf, sizeof(detail_buf), "Voltage: %u mV  |  Health: 99%% (4,850 mAh / 4,900 mAh)", p.voltage_mv);
-    text_draw(s, font_mono(), card_bat.x + 84, card_bat.y + 54, detail_buf, TH_TEXT_SECONDARY);
+        char detail_buf[96];
+        snprintf(detail_buf, sizeof(detail_buf), "Voltage: %u mV", p.voltage_mv);
+        text_draw(s, font_mono(), card_bat.x + 84, card_bat.y + 54, detail_buf, TH_TEXT_SECONDARY);
+    } else {
+        /* No battery hardware - show empty gauge with N/A */
+        rect_t b_frame = { card_bat.x + 14, card_bat.y + 36, 56, 24 };
+        surface_rounded_outline(s, &b_frame, 4, RGB(80, 90, 110), 2);
+        rect_t b_nub = { b_frame.x + b_frame.w, b_frame.y + 6, 3, 12 };
+        surface_rounded_fill(s, &b_nub, 2, RGB(80, 90, 110));
+
+        text_draw(s, font_bold(), card_bat.x + 84, card_bat.y + 34, "AC Power Online", RGB(50, 220, 130));
+        text_draw(s, font_mono(), card_bat.x + 84, card_bat.y + 54, "No ACPI battery (VM / Desktop)", TH_TEXT_SECONDARY);
+    }
 
     text_draw(s, font_ui(), card_bat.x + 14, card_bat.y + 82, p.status_str, TH_ACCENT_PRIMARY);
 
@@ -4422,9 +4574,15 @@ static void power_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
 
     text_draw(s, font_bold(), card_ctrl.x + 14, card_ctrl.y + 10, "Power State Actions", TH_TEXT_PRIMARY);
 
+    /* AC charger toggle - disabled when no battery */
     rect_t btn_ac = { card_ctrl.x + 14, card_ctrl.y + 36, 150, 32 };
-    surface_rounded_fill(s, &btn_ac, 6, p.is_charging ? RGB(0x28, 0x58, 0x3C) : RGB(0x3B, 0x50, 0x72));
-    text_draw(s, font_ui(), btn_ac.x + 12, btn_ac.y + 8, p.is_charging ? "Unplug AC Charger" : "Plug In AC Charger", TH_TEXT_PRIMARY);
+    if (has_battery) {
+        surface_rounded_fill(s, &btn_ac, 6, p.is_charging ? RGB(0x28, 0x58, 0x3C) : RGB(0x3B, 0x50, 0x72));
+        text_draw(s, font_ui(), btn_ac.x + 12, btn_ac.y + 8, p.is_charging ? "Unplug AC Charger" : "Plug In AC Charger", TH_TEXT_PRIMARY);
+    } else {
+        surface_rounded_fill(s, &btn_ac, 6, RGB(0x2A, 0x30, 0x42));
+        text_draw(s, font_ui(), btn_ac.x + 12, btn_ac.y + 8, "AC Charger (No Battery)", RGB(100, 110, 130));
+    }
 
     rect_t btn_sleep = { card_ctrl.x + 176, card_ctrl.y + 36, 160, 32 };
     surface_rounded_fill(s, &btn_sleep, 6, RGB(0x56, 0x38, 0x82));
@@ -4435,11 +4593,15 @@ static bool power_event(wm_window_t *w, const gui_event_t *e) {
     rect_t c;
     wm_client_screen_rect(w, &c);
 
+    power_state_t p;
+    power_get_state(&p);
+    bool has_battery = (p.battery_percent > 0 || p.voltage_mv > 0);
+
     if (e->type == EV_MOUSE_DOWN && e->button == 0) {
         rect_t btn_ac = { c.x + 12 + 14, c.y + 130 + 36, 150, 32 };
         rect_t btn_sleep = { c.x + 12 + 176, c.y + 130 + 36, 160, 32 };
 
-        if (rect_contains_point(&btn_ac, e->x, e->y)) {
+        if (has_battery && rect_contains_point(&btn_ac, e->x, e->y)) {
             power_toggle_charging();
             sound_play_click();
             wm_invalidate(w);
@@ -5726,9 +5888,12 @@ void app_open_packagemanager(void) {
 /* Decode the image at `path` into a freshly kmalloc'd 0xAARRGGBB buffer
  * (top-down rows; free it with kfree). `info` receives a short "BMP 800x600"
  * style summary. Returns 0 on success, or 1 unreadable, 2 unsupported format,
- * 3 decode failed, 4 out of memory. */
+ * 3 decode failed, 4 out of memory. - DISABLED (NetSurf not built) */
 int iv_decode_file(const char *path, uint32_t **pixels_out, int *w_out,
-                   int *h_out, char *info, int info_cap);
+                   int *h_out, char *info, int info_cap) {
+    (void)path; (void)pixels_out; (void)w_out; (void)h_out; (void)info; (void)info_cap;
+    return 2; /* unsupported format */
+}
 
 typedef struct {
     uint32_t *pixels;

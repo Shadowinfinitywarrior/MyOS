@@ -12,6 +12,7 @@
 #define SHM_FLAG_FRAMEBUF  (1 << 1)  /* Framebuffer-backed segment */
 #define SHM_FLAG_CURSOR    (1 << 2)  /* Hardware cursor buffer */
 #define SHM_FLAG_ZERO_COPY (1 << 3)  /* Zero-copy blitting enabled */
+#define SHM_FLAG_DELETED   (1 << 4)  /* unlinked; freed when refs hit 0 */
 
 typedef struct shm_segment {
     char name[SHM_NAME_MAX];
@@ -51,6 +52,11 @@ void    *shm_map_framebuffer(process_t *proc, uint64_t addr);
 
 /* Get shmid from file descriptor (used by mmap) */
 int      get_shmid_from_fd(process_t *proc, int fd);
+
+/* True when phys lies inside a live segment's frame range (used by
+ * munmap/COW to avoid freeing frames other processes still share). */
+int      shm_owns_phys(uint64_t phys);
+int      shm_release_ref(int shmid);
 
 /* Statistics */
 void     shm_dump_stats(void);

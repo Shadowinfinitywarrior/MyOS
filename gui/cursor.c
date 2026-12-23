@@ -3,7 +3,12 @@
 #include "../lib/string.h"
 #include "../drivers/framebuffer.h"
 
-/* Cursor bitmaps: '#' = black outline, '*' = solid white body, '.' = transparent. */
+/* Cursor bitmaps: '#'/'X' = dark outline, '*' = solid white body, '.' = transparent.
+ * Each row is exactly CURSOR_W characters. Bodies are opaque and outlines carry
+ * a light alpha fringe, which is what keeps the shape readable over any
+ * background in both themes. */
+
+/* Classic arrow: white body, dark outline. */
 static const char *arrow_shape[CURSOR_H] = {
     "#...........",
     "##..........",
@@ -26,6 +31,7 @@ static const char *arrow_shape[CURSOR_H] = {
     "............",
 };
 
+/* Pointing hand: outline around the finger and palm. */
 static const char *hand_shape[CURSOR_H] = {
     "....##......",
     "...#**#..#..",
@@ -48,6 +54,7 @@ static const char *hand_shape[CURSOR_H] = {
     "............",
 };
 
+/* Text I-beam: two serifs top and bottom. */
 static const char *ibeam_shape[CURSOR_H] = {
     "....XX..XX..",
     "....X....X..",
@@ -70,20 +77,21 @@ static const char *ibeam_shape[CURSOR_H] = {
     "............",
 };
 
+/* Horizontal double arrow (left/right window edges). */
 static const char *resize_h_shape[CURSOR_H] = {
     "............",
     "............",
-    "...X....X...",
-    "....X..X....",
-    ".....XX.....",
-    "..X..XX..X..",
-    "...XXXXXX...",
-    "..X..XX..X..",
-    ".....XX.....",
-    "....X..X....",
-    "...X....X...",
     "............",
     "............",
+    "............",
+    "..#......#..",
+    ".#*#....#*#.",
+    "#**#....#**#",
+    "************",
+    "************",
+    "#**#....#**#",
+    ".#*#....#*#.",
+    "..#......#..",
     "............",
     "............",
     "............",
@@ -92,69 +100,95 @@ static const char *resize_h_shape[CURSOR_H] = {
     "............",
 };
 
+/* Vertical double arrow (top/bottom window edges). */
 static const char *resize_v_shape[CURSOR_H] = {
-    ".......X....",
-    ".......X....",
-    "......XX....",
-    "......XX....",
-    ".....XXXXX..",
-    "......XX....",
-    "......XX....",
-    "....XXXXX...",
-    "......XX....",
-    "......XX....",
-    "......XX....",
-    "....XXXXX...",
-    "......XX....",
-    "......XX....",
-    ".....XXXXX..",
-    "......XX....",
-    "......XX....",
-    ".......X....",
-    ".......X....",
+    "....#**#....",
+    "...##**##...",
+    "..#******#..",
+    "..#******#..",
+    "...##**##...",
+    "...##**##...",
+    "...##**##...",
+    "...##**##...",
+    "...##**##...",
+    "...##**##...",
+    "...##**##...",
+    "...##**##...",
+    "...##**##...",
+    "...##**##...",
+    "..#******#..",
+    "..#******#..",
+    "...##**##...",
+    "....#**#....",
+    "............",
 };
 
+/* Diagonal double arrow pointing NW/SE. */
 static const char *resize_nwse_shape[CURSOR_H] = {
-    "......X.X...",
-    ".....X...X..",
-    "....X....X..",
-    "...X.....X..",
-    "..X......X..",
-    "..X......X..",
-    "..X.....X...",
-    ".X..X..X....",
-    ".X.X..X.....",
-    "..X.X..X....",
-    "...X.X..X...",
-    "...X..X..X..",
-    "..X...X..X..",
-    "..X....X..X.",
-    ".X.....X..X.",
-    ".X......X.X.",
-    "............",
-    "............",
-    "............",
+    ".#*#........",
+    "#***#.......",
+    "#***#.......",
+    ".#**#.......",
+    "..#**#......",
+    "..#**#......",
+    "...#**#.....",
+    "...#**#.....",
+    "....#**#....",
+    "....#**#....",
+    ".....#**#...",
+    ".....#**#...",
+    "......#**#..",
+    "......#**#..",
+    ".......#**#.",
+    "......#***#.",
+    ".......#**#.",
+    ".......#***#",
+    "........#*#.",
 };
 
+/* Diagonal double arrow pointing NE/SW (mirror of NWSE). */
 static const char *resize_nesw_shape[CURSOR_H] = {
-    "...X.X......",
-    "..X...X.....",
-    "..X....X....",
-    "..X.....X...",
-    "..X......X..",
-    "..X......X..",
-    "...X.....X..",
-    "....X..X..X.",
-    ".....X..X.X.",
-    "....X..X..X.",
-    "...X..X..X..",
-    "..X..X..X...",
-    "..X..X...X..",
-    ".X..X....X..",
-    ".X..X.....X.",
-    ".X.X......X.",
-    "............",
-    "............",
+    "........#*#.",
+    ".......#***#",
+    ".......#***#",
+    ".......#**#.",
+    "......#**#..",
+    "......#**#..",
+    ".....#**#...",
+    ".....#**#...",
+    "....#**#....",
+    "....#**#....",
+    "...#**#.....",
+    "...#**#.....",
+    "..#**#......",
+    "..#**#......",
+    ".#**#.......",
+    ".#***#......",
+    ".#**#.......",
+    "#***#.......",
+    ".#*#........",
+};
+
+/* Four-way move cursor for window drags. */
+static const char *move_shape[CURSOR_H] = {
+    "....#**#....",
+    "...##**##...",
+    "..#******#..",
+    "...##**##...",
+    "...##**##...",
+    "...##**##...",
+    ".##**##**##.",
+    "#**##**##**#",
+    "************",
+    "************",
+    "#**##**##**#",
+    ".##**##**##.",
+    "...##**##...",
+    "...##**##...",
+    "...##**##...",
+    "..#******#..",
+    "...##**##...",
+    "....#**#....",
     "............",
 };
 
@@ -166,14 +200,35 @@ static const char **shape_for(cursor_shape_t s) {
         case CUR_RESIZE_V:      return (const char **)resize_v_shape;
         case CUR_RESIZE_NWSE:   return (const char **)resize_nwse_shape;
         case CUR_RESIZE_NESW:   return (const char **)resize_nesw_shape;
+        case CUR_MOVE:          return (const char **)move_shape;
         case CUR_ARROW:
         default:                return (const char **)arrow_shape;
     }
 }
 
+/* Default grab point per shape, so the pointer tip lands where the eye expects
+ * (arrow tip, I-beam middle, resize centre) instead of always top-left. */
+static void shape_hotspot(cursor_shape_t s, int *hx, int *hy) {
+    switch (s) {
+        case CUR_HAND:         *hx = 5; *hy = 1;  break;
+        case CUR_IBEAM:        *hx = 6; *hy = 8;  break;
+        case CUR_RESIZE_H:
+        case CUR_RESIZE_V:
+        case CUR_RESIZE_NWSE:
+        case CUR_RESIZE_NESW:
+        case CUR_MOVE:         *hx = 6; *hy = 9;  break;
+        case CUR_ARROW:
+        default:               *hx = 0; *hy = 0;  break;
+    }
+}
+
 static cursor_shape_t shape = CUR_ARROW;
+static cursor_context_t context = CUR_CTX_NORMAL;
 static int hot_x, hot_y;
+static bool hot_pinned = false;   /* true once cursor_set_hotspot() is used */
 static int last_x = -1, last_y = -1;
+static cursor_shape_t drawn_shape = CUR_ARROW;
+static int drawn_hx, drawn_hy;
 
 #define UNDER_W (CURSOR_W + 16)
 #define UNDER_H (CURSOR_H + 16)
@@ -184,22 +239,48 @@ static bool under_valid = false;
 
 void cursor_init(void) {
     shape = CUR_ARROW;
+    context = CUR_CTX_NORMAL;
     hot_x = 0;
     hot_y = 0;
+    hot_pinned = false;
+    drawn_shape = CUR_ARROW;
+    drawn_hx = drawn_hy = 0;
     last_x = last_y = -1;
     under_valid = false;
     memset(under_cursor, 0, sizeof(under_cursor));
 }
 
-void cursor_set_shape(cursor_shape_t s) { shape = s; }
-cursor_shape_t cursor_shape(void) { return shape; }
-void cursor_set_hotspot(int x, int y) { hot_x = x; hot_y = y; }
-
-static inline void put(int x, int y, color_t c, uint32_t *bb, int stride) {
-    fb_info_t *info = fb_get_info();
-    if (x < 0 || y < 0 || x >= (int)info->width || y >= (int)info->height) return;
-    bb[(size_t)y * (size_t)stride + x] = c;
+void cursor_set_shape(cursor_shape_t s) {
+    shape = s;
+    if (!hot_pinned) {
+        int hx, hy;
+        shape_hotspot(s, &hx, &hy);
+        hot_x = hx;
+        hot_y = hy;
+    }
 }
+cursor_shape_t cursor_shape(void) { return shape; }
+void cursor_set_hotspot(int x, int y) {
+    hot_x = x;
+    hot_y = y;
+    hot_pinned = true;
+}
+
+void cursor_set_context(cursor_context_t ctx) {
+    switch (ctx) {
+        case CUR_CTX_HAND:        cursor_set_shape(CUR_HAND);        break;
+        case CUR_CTX_TEXT:        cursor_set_shape(CUR_IBEAM);       break;
+        case CUR_CTX_MOVE:        cursor_set_shape(CUR_MOVE);        break;
+        case CUR_CTX_RESIZE_H:    cursor_set_shape(CUR_RESIZE_H);    break;
+        case CUR_CTX_RESIZE_V:    cursor_set_shape(CUR_RESIZE_V);    break;
+        case CUR_CTX_RESIZE_NWSE: cursor_set_shape(CUR_RESIZE_NWSE); break;
+        case CUR_CTX_RESIZE_NESW: cursor_set_shape(CUR_RESIZE_NESW); break;
+        case CUR_CTX_NORMAL:
+        default:                  cursor_set_shape(CUR_ARROW);       break;
+    }
+    context = ctx;
+}
+cursor_context_t cursor_context(void) { return context; }
 
 static inline void put_blend(int x, int y, color_t c, uint32_t alpha, uint32_t *bb, int stride) {
     fb_info_t *info = fb_get_info();
@@ -245,7 +326,11 @@ void cursor_draw(void) {
     int x = input_mouse_x() - hot_x;
     int y = input_mouse_y() - hot_y;
 
-    if (under_valid && x == last_x && y == last_y) {
+    /* Nothing to do only when the pointer AND the shape/hotspot that was drawn
+     * are unchanged: a context switch with a still pointer must still repaint,
+     * otherwise the new shape appears only after the next mouse move. */
+    if (under_valid && x == last_x && y == last_y &&
+        shape == drawn_shape && hot_x == drawn_hx && hot_y == drawn_hy) {
         return;
     }
 
@@ -255,6 +340,9 @@ void cursor_draw(void) {
 
     last_x = x;
     last_y = y;
+    drawn_shape = shape;
+    drawn_hx = hot_x;
+    drawn_hy = hot_y;
 
     int sx = x - 3;
     int sy = y - 3;
@@ -281,22 +369,25 @@ void cursor_draw(void) {
     const char **map = shape_for(shape);
 
     /* Soft drop shadow: the shape's silhouette, offset down-right, at low
-     * alpha. Two passes (a 1px dilation then the shape) feather the edge. */
+     * alpha. Two passes (a 1px dilation then the shape) feather the edge.
+     * TH_SHADOW is theme-black, so the shadow reads on both palettes. */
     for (int row = 0; row < CURSOR_H; row++) {
         for (int col = 0; col < CURSOR_W; col++) {
             char ch = map[row][col];
             if (ch == '#' || ch == '*' || ch == 'X' || ch == '+') {
-                put_blend(x + col + 2, y + row + 3, RGB(0x06, 0x09, 0x0E), 90, bb, stride);
+                put_blend(x + col + 2, y + row + 3, TH_SHADOW, 90, bb, stride);
             }
             if (row + 1 < CURSOR_H) {
                 char dn = map[row + 1][col];
                 if (ch == '.' && (dn == '#' || dn == '*' || dn == 'X' || dn == '+'))
-                    put_blend(x + col + 2, y + row + 3, RGB(0x06, 0x09, 0x0E), 40, bb, stride);
+                    put_blend(x + col + 2, y + row + 3, TH_SHADOW, 40, bb, stride);
             }
         }
     }
 
-    /* Anti-aliased body: each ASCII pixel is supersampled 2x2 for coverage. */
+    /* Body: each ASCII pixel is drawn opaque; outline pixels border the
+     * transparent area so they get an alpha fringe (a fully exposed tip is the
+     * softest, one flush against the body is opaque and crisp). */
     for (int row = 0; row < CURSOR_H; row++) {
         for (int col = 0; col < CURSOR_W; col++) {
             char ch = map[row][col];

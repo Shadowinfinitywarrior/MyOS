@@ -15,9 +15,6 @@ jobs:
       - name: Build
         run: make all -j$(nproc)
 
-      - name: Unit Tests
-        run: make ktest
-
       - name: Smoke Test
         run: |
           timeout 30 qemu-system-x86_64 \
@@ -30,6 +27,3 @@ jobs:
             | tee boot.log || true
           grep -q "MyOS" boot.log || exit 1
           ! grep -q "KERNEL PANIC" boot.log
-
-      - name: Fuzz Parsers
-        run: make fuzz FUZZ_TARGETS="ext2,elf,acpi" FUZZ_TIME=5

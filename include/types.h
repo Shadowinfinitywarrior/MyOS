@@ -54,6 +54,15 @@ typedef enum { false = 0, true = 1 } bool;
 
 /* Signal constants (shared between process.h and signal.h to avoid circular dependency) */
 #define NSIGNALS   32
+
+/* Resource limits (D9) */
+enum {
+    RLIMIT_CPU = 0,      /* CPU seconds */
+    RLIMIT_FILES,        /* open file descriptors */
+    RLIMIT_MEMORY,       /* address-space bytes */
+    RLIMIT_TASKS,        /* concurrent processes */
+    RLIMIT_NLIMITS
+};
 #define SIGHUP     1
 #define SIGINT     2
 #define SIGQUIT    3

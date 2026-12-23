@@ -12,6 +12,12 @@ int eth_init(void) {
     kprintf("[ETH] Initialized\n");
     return 0;
 }
+void eth_set_mac(const uint8_t *mac) {
+    if (mac) memcpy(my_mac, mac, 6);
+}
+void eth_get_mac(uint8_t *out) {
+    if (out) memcpy(out, my_mac, 6);
+}
 int eth_send(uint8_t *payload, uint16_t len, uint16_t ethertype) {
     uint8_t frame[1500];
     eth_header_t *hdr = (eth_header_t *)frame;
@@ -32,15 +38,16 @@ int eth_send(uint8_t *payload, uint16_t len, uint16_t ethertype) {
     return net_send(frame, len + sizeof(eth_header_t));
 }
 int eth_recv(uint8_t *buf, uint16_t max_len) {
-    uint8_t frame[1500];
-    int len = net_recv(frame, max_len);
-    if ((size_t)len < sizeof(eth_header_t)) return 0;
+    uint8_t frame[1518];
+    int len = net_recv(frame, sizeof(frame));
+    if (len <= 0 || (size_t)len < sizeof(eth_header_t)) return 0;
     eth_header_t *hdr = (eth_header_t *)frame;
-    uint16_t payload_len = len - sizeof(eth_header_t);
+    uint16_t payload_len = (uint16_t)(len - sizeof(eth_header_t));
     if (ntohs(hdr->type) == ETH_TYPE_ARP) {
         arp_handle_packet(frame + sizeof(eth_header_t), payload_len);
         return 0;
     }
+    if (payload_len > max_len) payload_len = max_len;
     memcpy(buf, frame + sizeof(eth_header_t), payload_len);
     return payload_len;
 }

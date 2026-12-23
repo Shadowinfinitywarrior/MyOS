@@ -1,5 +1,6 @@
 #include "virtio_blk.h"
 #include "virtio.h"
+#include "driver.h"
 #include "../kernel/heap.h"
 #include "../kernel/paging.h"
 #include "../include/spinlock.h"
@@ -35,7 +36,11 @@ static uint32_t config_u32(virtio_device_t *d,uint16_t off){
 
 void virtio_blk_init(void){
     dev=virtio_find_device(VIRTIO_DEV_BLK);
-    if(!dev){ kprintf("[VIRTIO-BLK] no device\n"); return; }
+    if(!dev){
+        kprintf("[VIRTIO-BLK] no device\n");
+        driver_register("virtio-blk","storage","none","VirtIO-Blk PCI device not attached");
+        return;
+    }
     virtio_device_reset(dev);
     virtio_set_status(dev,VIRTIO_STATUS_ACK);
     virtio_set_status(dev,VIRTIO_STATUS_ACK|VIRTIO_STATUS_DRIVER);
@@ -57,6 +62,7 @@ void virtio_blk_init(void){
     }
     vq=dev->queues[0];
     virtio_device_ready(dev);
+    driver_register("virtio-blk","storage","ready","VirtIO-Blk PCI/MMIO High-Speed Block Driver");
     kprintf("[VIRTIO-BLK] ready cap=%llu sectors size_max=%u feats=0x%llx status=0x%x transport=%u\n",
             (unsigned long long)cap,size_max,(unsigned long long)want,
             (unsigned)virtio_get_status(dev),(unsigned)dev->transport);

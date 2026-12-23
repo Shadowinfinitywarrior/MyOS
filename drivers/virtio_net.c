@@ -1,7 +1,10 @@
 #include "virtio_net.h"
 #include "virtio.h"
+#include "driver.h"
 #include "../lib/printf.h"
 #include "../net/net.h"
+#include "../net/eth.h"
+#include "../net/dhcp.h"
 #include "../kernel/isr.h"
 #include "../kernel/heap.h"
 #include "../kernel/paging.h"
@@ -42,6 +45,7 @@ int virtio_net_init(void) {
     g_net_dev = virtio_find_device(VIRTIO_DEV_NET);
     if (!g_net_dev) {
         kprintf("[VIRTIO-NET] no device\n");
+        driver_register("virtio-net", "network", "none", "VirtIO-Net PCI NIC not attached");
         return -1;
     }
 
@@ -99,6 +103,10 @@ int virtio_net_init(void) {
         drv.send = virtio_net_send;
         drv.recv = virtio_net_receive;
         net_register_driver(&drv);
+        net_set_driver_name("virtio-net");
+        eth_set_mac(g_mac);
+        dhcp_set_mac(g_mac);
+        driver_register("virtio-net", "network", "ready", "VirtIO-Net PCI Gigabit Virtual NIC");
     }
 
     kprintf("[VIRTIO-NET] init complete\n");

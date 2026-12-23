@@ -15,7 +15,6 @@ public class Button extends Widget {
     protected Color defaultColor = new Color(70, 70, 80);
     protected Color borderColor = new Color(120, 120, 130);
     protected Color textColor = Color.WHITE;
-    protected int borderWidth = 1;
     protected int arcWidth = 4;
     protected int arcHeight = 4;
     

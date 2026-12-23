@@ -91,8 +91,8 @@ const baked_font_t *font_for_cp(uint32_t cp) {
     return NULL;
 }
 
-/* Extern symbols used by gui/desktop_boot.c to hand the font data to the Rust
- * GUI core (rust_gui_init_fonts). They mirror the 15px faces. */
+/* Extern symbols used by gui/desktop_boot.c to hand the font data to the GUI
+ * GUI core (c_gui_init_fonts). They mirror the 15px faces. */
 const uint16_t *ui_gw_ptr     = UI15_gw;
 const uint16_t *ui_gh_ptr     = UI15_gh;
 const int8_t  *ui_xo_ptr      = UI15_xo;

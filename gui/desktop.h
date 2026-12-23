@@ -36,6 +36,12 @@ void desktop_run(void);      /* never returns */
 void desktop_invalidate(void);
 void desktop_invalidate_rect(const rect_t *r);
 
+/* Repaint the wallpaper into an arbitrary back buffer. */
+void desktop_paint_wallpaper(uint32_t *bb, int stride);
+
+/* Bumped every time the wallpaper is (re)generated: theme/mode changes. */
+extern uint32_t desktop_wallpaper_epoch;
+
 /* Taskbar geometry, so the WM can keep windows above the bar. */
 int  desktop_workarea_bottom(void);
 

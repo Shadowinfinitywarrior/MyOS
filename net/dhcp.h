@@ -13,6 +13,7 @@
 #define DHCP_ACK      5
 
 void dhcp_init(void);
+void dhcp_set_mac(const uint8_t *mac);
 int  dhcp_discover(void);
 int  dhcp_renew(void);
 uint32_t dhcp_get_ip(void);

@@ -10,6 +10,8 @@ static acpi_rsdp_t *rsdp = NULL;
 static acpi_rsdt_t *rsdt = NULL;
 static acpi_fadt_t *fadt = NULL;
 static acpi_madt_t *madt = NULL;
+static bool dsdt_has_battery = false;
+static bool dsdt_has_ac_adapter = false;
 static int num_cpus = 0;
 static uint32_t ioapic_address = 0;
 
@@ -40,11 +42,21 @@ static acpi_rsdp_t *find_rsdp(void) {
 
 static acpi_xsdt_t *xsdt = NULL;
 
+static acpi_sdt_header_t *acpi_map_sdt(uint64_t phys) {
+    if (!phys) return NULL;
+    acpi_sdt_header_t *hdr = (acpi_sdt_header_t *)paging_map_mmio(phys, 4096);
+    if (!hdr) return NULL;
+    if (hdr->length > 4096 && hdr->length < 1024 * 1024) {
+        hdr = (acpi_sdt_header_t *)paging_map_mmio(phys, hdr->length);
+    }
+    return hdr;
+}
+
 void *acpi_find_table(const char *sig) {
     if (xsdt) {
         uint32_t entries = (xsdt->header.length - sizeof(acpi_sdt_header_t)) / 8;
         for (uint32_t i = 0; i < entries; i++) {
-            acpi_sdt_header_t *hdr = (acpi_sdt_header_t *)(uintptr_t)xsdt->entries[i];
+            acpi_sdt_header_t *hdr = acpi_map_sdt(xsdt->entries[i]);
             if (hdr && memcmp(hdr->signature, sig, 4) == 0) {
                 if (acpi_checksum(hdr, hdr->length) == 0) return hdr;
             }
@@ -53,7 +65,7 @@ void *acpi_find_table(const char *sig) {
     if (rsdt) {
         uint32_t entries = (rsdt->header.length - sizeof(acpi_sdt_header_t)) / 4;
         for (uint32_t i = 0; i < entries; i++) {
-            acpi_sdt_header_t *hdr = (acpi_sdt_header_t *)(uintptr_t)rsdt->entries[i];
+            acpi_sdt_header_t *hdr = acpi_map_sdt((uint64_t)rsdt->entries[i]);
             if (hdr && memcmp(hdr->signature, sig, 4) == 0) {
                 if (acpi_checksum(hdr, hdr->length) == 0) return hdr;
             }
@@ -62,23 +74,46 @@ void *acpi_find_table(const char *sig) {
     return NULL;
 }
 
-void acpi_init(void) {
-    rsdp = find_rsdp();
+static void acpi_init_common(acpi_rsdp_t *rsdp_ptr) {
+    rsdp = rsdp_ptr;
     if (!rsdp) { kprintf("[ACPI] RSDP not found!\n"); return; }
-    kprintf("[ACPI] RSDP found, OEM: %.6s, revision: %u\n", rsdp->oem_id, rsdp->revision);
+    char oem_id[7];
+    memcpy(oem_id, rsdp->oem_id, 6);
+    oem_id[6] = '\0';
+    kprintf("[ACPI] RSDP found, OEM: %s, revision: %u\n", oem_id, rsdp->revision);
 
     if (rsdp->revision >= 2 && rsdp->xsdt_address) {
-        xsdt = (acpi_xsdt_t *)(uintptr_t)rsdp->xsdt_address;
-        paging_map((uint64_t)xsdt, (uint64_t)xsdt, PAGE_PRESENT | PAGE_WRITE);
+        xsdt = (acpi_xsdt_t *)acpi_map_sdt(rsdp->xsdt_address);
         kprintf("[ACPI] Using 64-bit XSDT at 0x%lx\n", (unsigned long)rsdp->xsdt_address);
     } else if (rsdp->rsdt_address) {
-        rsdt = (acpi_rsdt_t *)(uintptr_t)rsdp->rsdt_address;
-        paging_map((uint32_t)rsdt, (uint32_t)rsdt, PAGE_PRESENT | PAGE_WRITE);
+        rsdt = (acpi_rsdt_t *)acpi_map_sdt((uint64_t)rsdp->rsdt_address);
         kprintf("[ACPI] Using 32-bit RSDT at 0x%x\n", rsdp->rsdt_address);
     }
 
     fadt = (acpi_fadt_t *)acpi_find_table("FACP");
-    if (fadt) kprintf("[ACPI] FADT found\n");
+    if (fadt) {
+        kprintf("[ACPI] FADT found (PM profile=%u)\n", fadt->preferred_pm_profile);
+        uint64_t dsdt_phys = (uint64_t)fadt->dsdt;
+        if (dsdt_phys) {
+            acpi_sdt_header_t *dsdt = acpi_map_sdt(dsdt_phys);
+            if (dsdt && dsdt->length > sizeof(acpi_sdt_header_t)) {
+                const uint8_t *aml = (const uint8_t *)dsdt + sizeof(acpi_sdt_header_t);
+                uint32_t aml_len = dsdt->length - (uint32_t)sizeof(acpi_sdt_header_t);
+                for (uint32_t i = 0; i + 4 <= aml_len; i++) {
+                    if (aml[i] == 0x41 && aml[i + 1] == 0xD0 &&
+                        aml[i + 2] == 0x0C && aml[i + 3] == 0x0A) {
+                        dsdt_has_battery = true;
+                    }
+                    if (i + 8 <= aml_len && memcmp(&aml[i], "ACPI0003", 8) == 0) {
+                        dsdt_has_ac_adapter = true;
+                    }
+                }
+            }
+        }
+        kprintf("[ACPI] Power devices: Battery(PNP0C0A)=%s AC(ACPI0003)=%s\n",
+                dsdt_has_battery ? "yes" : "no",
+                dsdt_has_ac_adapter ? "yes" : "no");
+    }
     madt = (acpi_madt_t *)acpi_find_table("APIC");
     if (madt) {
         kprintf("[ACPI] MADT found\n");
@@ -87,6 +122,7 @@ void acpi_init(void) {
         while (ptr < end) {
             uint8_t type = ptr[0];
             uint8_t length = ptr[1];
+            if (length == 0) break;
             if (type == MADT_LOCAL_APIC) {
                 madt_local_apic_t *lapic = (madt_local_apic_t *)ptr;
                 if (lapic->flags & 1) num_cpus++;
@@ -101,6 +137,41 @@ void acpi_init(void) {
     if (acpi_find_table("HPET")) kprintf("[ACPI] HPET table present\n");
     if (acpi_find_table("MCFG")) kprintf("[ACPI] PCIe MCFG table present\n");
 }
+
+void acpi_init(void) {
+    acpi_rsdp_t *rsdp_ptr = find_rsdp();
+    acpi_init_common(rsdp_ptr);
+}
+
+void acpi_init_with_rsdp(uint64_t rsdp_phys) {
+    if (!rsdp_phys) {
+        kprintf("[ACPI] No RSDP provided, falling back to search\n");
+        acpi_init();
+        return;
+    }
+    acpi_rsdp_t *rsdp_ptr = (acpi_rsdp_t *)(uintptr_t)rsdp_phys;
+    /* Validate RSDP signature */
+    if (memcmp(rsdp_ptr->signature, "RSD PTR ", 8) != 0) {
+        kprintf("[ACPI] Invalid RSDP signature at 0x%lx, falling back to search\n", rsdp_phys);
+        acpi_init();
+        return;
+    }
+    /* Validate checksum (20 bytes for ACPI 1.0, full length for 2.0+) */
+    uint32_t checksum_len = (rsdp_ptr->revision >= 2) ? rsdp_ptr->length : 20;
+    if (acpi_checksum(rsdp_ptr, checksum_len) != 0) {
+        kprintf("[ACPI] RSDP checksum failed at 0x%lx, falling back to search\n", rsdp_phys);
+        acpi_init();
+        return;
+    }
+    kprintf("[ACPI] Using RSDP from bootloader at 0x%lx\n", rsdp_phys);
+    acpi_init_common(rsdp_ptr);
+}
+
+bool acpi_is_present(void) { return rsdp != NULL; }
+bool acpi_has_battery(void) { return dsdt_has_battery; }
+bool acpi_has_ac_adapter(void) { return dsdt_has_ac_adapter; }
+acpi_fadt_t *acpi_get_fadt(void) { return fadt; }
+uint8_t acpi_get_pm_profile(void) { return fadt ? fadt->preferred_pm_profile : 0; }
 
 void acpi_shutdown(void) {
     kprintf("[ACPI] Initiating shutdown...\n");

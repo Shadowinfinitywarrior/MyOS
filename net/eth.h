@@ -13,6 +13,8 @@ typedef struct eth_header {
 } PACKED eth_header_t;
 
 int eth_init(void);
+void eth_set_mac(const uint8_t *mac);
+void eth_get_mac(uint8_t *out);
 int eth_send(uint8_t *payload, uint16_t len, uint16_t ethertype);
 int eth_recv(uint8_t *buf, uint16_t max_len);
 

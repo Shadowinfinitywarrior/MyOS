@@ -2,6 +2,7 @@
 #include "../kernel/paging.h"
 #include "../kernel/pmm.h"
 #include "../include/system.h"
+#include "../include/boot_info.h"
 #include "../lib/printf.h"
 #include "../lib/string.h"
 #include "../kernel/timer.h"
@@ -9,6 +10,23 @@
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
 
 static fb_info_t fb = {0};
+
+/* Map the linear framebuffer write-combining, using 2 MiB leaves for the
+ * aligned bulk (a 1600x900x32 LFB would otherwise cost ~1400 page-table
+ * entries) and 4 KiB pages for the unaligned remainder. */
+static void fb_map_lfb(uint64_t virt, uint64_t phys, uint32_t bytes) {
+    uint32_t offset = 0;
+    while (bytes - offset >= 2u * 1024u * 1024u &&
+           ((phys + offset) & 0x1FFFFFUL) == 0 &&
+           ((virt + offset) & 0x1FFFFFUL) == 0) {
+        paging_map_large(virt + offset, phys + offset,
+                         PAGE_PRESENT | PAGE_WRITE | PAGE_WC);
+        offset += 2u * 1024u * 1024u;
+    }
+    for (; offset < bytes; offset += PAGE_SIZE) {
+        paging_map(virt + offset, phys + offset, PAGE_PRESENT | PAGE_WRITE | PAGE_WC);
+    }
+}
 
 /* ---- Back buffer + damage tracking -------------------------------------- */
 
@@ -150,9 +168,7 @@ void fb_init(void) {
         fb.virt_addr = 0xE0000000;
         uint32_t fb_size = (uint32_t)w * (uint32_t)h * (bpp / 8);
         uint32_t fb_size_pages = (fb_size + PAGE_SIZE - 1) / PAGE_SIZE;
-        for (uint32_t offset = 0; offset < fb_size_pages * PAGE_SIZE; offset += PAGE_SIZE) {
-            paging_map(fb.virt_addr + offset, fb.phys_addr + offset, PAGE_PRESENT | PAGE_WRITE | PAGE_WC);
-        }
+        fb_map_lfb(fb.virt_addr, fb.phys_addr, fb_size_pages * PAGE_SIZE);
     } else {
         fb.virt_addr = fb_phys;
     }
@@ -184,6 +200,69 @@ void fb_init(void) {
     }
 
     kprintf("[FB] Initialized BGA %ux%u pitch=%u phys=0x%X%s\n",
+            fb.width, fb.height, fb.pitch, fb.phys_addr,
+            bb_ready ? " (double-buffered)" : " (direct)");
+
+    if (bb) {
+        fb_fill(0x000000);
+        fb_flush_all();
+    }
+}
+
+/* Initialize framebuffer from UEFI GOP boot info */
+void fb_init_from_bootinfo(void *fb_info) {
+    boot_fb_info_t *info = (boot_fb_info_t *)fb_info;
+
+    if (!info->phys_addr || !info->width || !info->height) {
+        kprintf("[FB] Invalid boot info framebuffer\n");
+        return;
+    }
+
+    kprintf("[FB] Using UEFI GOP framebuffer: %ux%u phys=0x%lx pitch=%u bpp=%u\n",
+            info->width, info->height, info->phys_addr, info->pitch, info->bpp);
+
+    fb.phys_addr = (uint32_t)info->phys_addr;
+    fb.width = info->width;
+    fb.height = info->height;
+    fb.pitch = info->pitch;
+    fb.bpp = info->bpp;
+    fb.depth = info->bpp;
+    fb.refresh_rate = 60;
+    fb.vsync_enabled = false;
+
+    /* Map framebuffer into kernel virtual address space */
+    uint64_t cr0 = read_cr0();
+    if (cr0 & 0x80000000ULL) {
+        fb.virt_addr = 0xE0000000;
+        uint32_t fb_size = fb.width * fb.height * (fb.bpp / 8);
+        uint32_t fb_size_pages = (fb_size + PAGE_SIZE - 1) / PAGE_SIZE;
+        fb_map_lfb(fb.virt_addr, fb.phys_addr, fb_size_pages * PAGE_SIZE);
+        kprintf("[FB] Mapped LFB at virt=0x%X (%u bytes, 2 MiB leaves where aligned)\n",
+                fb.virt_addr, fb_size_pages * PAGE_SIZE);
+    } else {
+        fb.virt_addr = fb.phys_addr;
+    }
+
+    /* Allocate back buffer */
+    uint32_t pages = (uint32_t)(((uint64_t)FB_MAX_W * FB_MAX_H * 4 + PAGE_SIZE - 1) / PAGE_SIZE);
+    uint64_t p = pmm_alloc_contiguous(pages);
+    if (p) {
+        uint64_t base = 0xE4000000ULL;
+        for (uint32_t i = 0; i < pages; i++) {
+            paging_map(base + (uint64_t)i * PAGE_SIZE, p + (uint64_t)i * PAGE_SIZE,
+                       PAGE_PRESENT | PAGE_WRITE);
+        }
+        bb = (uint32_t *)(uintptr_t)base;
+        bb_stride = (int)fb.width;
+        bb_ready = true;
+        kprintf("[FB] Back buffer allocated at 0x%lx (%u pages)\n", base, pages);
+    } else {
+        bb = NULL;
+        bb_stride = (int)fb.width;
+        kprintf("[FB] Failed to allocate back buffer\n");
+    }
+
+    kprintf("[FB] Initialized UEFI GOP %ux%u pitch=%u phys=0x%X%s\n",
             fb.width, fb.height, fb.pitch, fb.phys_addr,
             bb_ready ? " (double-buffered)" : " (direct)");
 

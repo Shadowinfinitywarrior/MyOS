@@ -77,16 +77,39 @@ void surface_pixel(surface_t *s, int x, int y, color_t c) {
     ((uint32_t *)((uint8_t *)s->pixels + (size_t)y * s->pitch))[x] = c;
 }
 
+/* Clip a rect to a surface's bounds with overflow-safe arithmetic. The blit
+ * layer clamps against the framebuffer, which is right for the back buffer
+ * but wrong for a small surface (a 64x64 icon filled with a screen-sized
+ * rect would write megabytes past it). Surfaces know their own size, so
+ * the entry points below clip here. Returns false when nothing is left. */
+static bool surface_clip(const surface_t *s, const rect_t *r,
+                         int *ox, int *oy, int *ow, int *oh) {
+    if (!s || !r || s->w <= 0 || s->h <= 0 || r->w <= 0 || r->h <= 0) return false;
+    int x1 = (r->x > s->w - r->w) ? s->w : r->x + r->w;
+    int y1 = (r->y > s->h - r->h) ? s->h : r->y + r->h;
+    *ox = r->x < 0 ? 0 : r->x;
+    *oy = r->y < 0 ? 0 : r->y;
+    if (x1 < *ox) x1 = *ox;
+    if (y1 < *oy) y1 = *oy;
+    *ow = x1 - *ox;
+    *oh = y1 - *oy;
+    return *ow > 0 && *oh > 0;
+}
+
 void surface_fill_rect(surface_t *s, const rect_t *r, color_t c) {
-    if (!s) return;
-    blit_fill(s->pixels, s->pitch, r, c);
-    surface_damage(s, r);
+    int x0, y0, w, h;
+    if (!surface_clip(s, r, &x0, &y0, &w, &h)) return;
+    rect_t vis = { x0, y0, w, h };
+    blit_fill(s->pixels, s->pitch, &vis, c);
+    surface_damage(s, &vis);
 }
 
 void surface_gradient_v(surface_t *s, const rect_t *r, color_t top, color_t bottom) {
-    if (!s) return;
-    blit_vertical_gradient(s->pixels, s->pitch, r, top, bottom);
-    surface_damage(s, r);
+    int x0, y0, w, h;
+    if (!surface_clip(s, r, &x0, &y0, &w, &h)) return;
+    rect_t vis = { x0, y0, w, h };
+    blit_vertical_gradient(s->pixels, s->pitch, &vis, top, bottom);
+    surface_damage(s, &vis);
 }
 
 void surface_horizontal_gradient(surface_t *s, const rect_t *r, color_t left, color_t right) {
@@ -255,4 +278,130 @@ void surface_present(surface_t *s, int dx, int dy, const rect_t *src) {
     blit_copy_offset(bb, fb_get_stride() * 4, vis.x, vis.y,
                      s->pixels, s->pitch, sx, sy, vis.w, vis.h);
     fb_add_damage(vis.x, vis.y, vis.w, vis.h);
+}
+
+/* ---- scaled / alpha / rounded present ------------------------------------ */
+
+/* 0-255 coverage of a rounded rect (dest space, rect origin at 0,0) for one
+ * pixel. 4x4 subpixel taps, same scheme as surface_rounded_fill. */
+static int rr_coverage(int x, int y, int w, int h, int r) {
+    if (r <= 0) return 255;
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    if (r <= 0) return 255;
+    /* Only the four r-by-r corner boxes can be partial; everything else is
+     * fully covered. */
+    bool cx = (x < r) || (x >= w - r);
+    bool cy = (y < r) || (y >= h - r);
+    if (!(cx && cy)) return 255;
+
+    int ccx, ccy;
+    if (x < r && y < r)            { ccx = r;     ccy = r;     }
+    else if (x >= w - r && y < r)  { ccx = w - r; ccy = r;     }
+    else if (x < r)                { ccx = r;     ccy = h - r; }
+    else                           { ccx = w - r; ccy = h - r; }
+
+    int r4 = r * 4, r4sq = r4 * r4;
+    int cov = 0;
+    for (int sy = 1; sy <= 3; sy += 2) {
+        for (int sx = 1; sx <= 3; sx += 2) {
+            int ddx = (x * 4 + sx) - ccx * 4;
+            int ddy = (y * 4 + sy) - ccy * 4;
+            if (ddx * ddx + ddy * ddy <= r4sq) cov++;
+        }
+    }
+    if (cov == 4) return 255;
+    int a = cov * 64 - 1;
+    return a < 0 ? 0 : a;
+}
+
+static inline uint32_t px_blend_over(uint32_t d, uint32_t s, uint32_t a) {
+    if (a >= 255) return s;
+    uint32_t r = (((s >> 16) & 0xFF) * a + ((d >> 16) & 0xFF) * (255 - a)) >> 8;
+    uint32_t g = (((s >> 8) & 0xFF) * a + ((d >> 8) & 0xFF) * (255 - a)) >> 8;
+    uint32_t b = ((s & 0xFF) * a + (d & 0xFF) * (255 - a)) >> 8;
+    return (r << 16) | (g << 8) | b;
+}
+
+void surface_present_fx(surface_t *s, int dx, int dy, int dw, int dh,
+                        int alpha, int radius) {
+    uint32_t *bb = fb_get_backbuffer();
+    if (!bb || !s || !s->pixels) return;
+    fb_info_t *fb = fb_get_info();
+    if (!fb) return;
+    if (dw <= 0 || dh <= 0 || alpha <= 0) return;
+    if (alpha > 255) alpha = 255;
+    if (radius < 0) radius = 0;
+    if (radius * 2 > dw) radius = dw / 2;
+    if (radius * 2 > dh) radius = dh / 2;
+
+    /* Clip the dest rect to the screen. */
+    int cx0 = dx < 0 ? 0 : dx;
+    int cy0 = dy < 0 ? 0 : dy;
+    int cx1 = dx + dw > (int)fb->width  ? (int)fb->width  : dx + dw;
+    int cy1 = dy + dh > (int)fb->height ? (int)fb->height : dy + dh;
+    if (cx0 >= cx1 || cy0 >= cy1) return;
+    int stride = fb_get_stride();
+    bool identity = (dw == s->w && dh == s->h);
+
+    if (identity && alpha >= 255) {
+        /* Fast path: memcpy row spans; only corner-box pixels need coverage. */
+        for (int y = cy0; y < cy1; y++) {
+            int ly = y - dy;
+            const uint32_t *srow = (const uint32_t *)((const uint8_t *)s->pixels +
+                                  (size_t)ly * s->pitch);
+            uint32_t *drow = bb + (size_t)y * (size_t)stride;
+            int lx0 = cx0 - dx, lx1 = cx1 - dx;   /* visible src x range */
+            if (lx0 < 0) lx0 = 0;
+            if (lx1 > dw) lx1 = dw;
+            if (lx0 >= lx1) continue;
+            bool corner_row = (ly < radius) || (ly >= dh - radius);
+            if (!corner_row) {
+                memcpy(drow + cx0, srow + lx0, (size_t)(lx1 - lx0) * 4);
+                continue;
+            }
+            /* Corner row: per-pixel in the two r-wide side zones, memcpy
+             * through the middle where coverage is always full. */
+            int mid0 = lx0 > radius ? lx0 : radius;
+            int mid1 = lx1 < dw - radius ? lx1 : dw - radius;
+            if (mid0 < mid1)
+                memcpy(drow + dx + mid0, srow + mid0,
+                       (size_t)(mid1 - mid0) * 4);
+            int lz1 = lx1 < radius ? lx1 : radius;
+            for (int lx = lx0; lx < lz1; lx++) {
+                int cov = rr_coverage(lx, ly, dw, dh, radius);
+                if (cov > 0) drow[dx + lx] = px_blend_over(drow[dx + lx], srow[lx], cov);
+            }
+            int rz0 = lx0 > dw - radius ? lx0 : dw - radius;
+            for (int lx = rz0; lx < lx1; lx++) {
+                int cov = rr_coverage(lx, ly, dw, dh, radius);
+                if (cov > 0) drow[dx + lx] = px_blend_over(drow[dx + lx], srow[lx], cov);
+            }
+        }
+        fb_add_damage(cx0, cy0, cx1 - cx0, cy1 - cy0);
+        return;
+    }
+
+    /* General path: scaled and/or translucent presents. */
+    for (int y = cy0; y < cy1; y++) {
+        int ly = y - dy;
+        int sy = identity ? ly : (int)(((int64_t)ly * s->h) / dh);
+        if (sy < 0) sy = 0;
+        if (sy >= s->h) sy = s->h - 1;
+        const uint32_t *srow = (const uint32_t *)((const uint8_t *)s->pixels +
+                              (size_t)sy * s->pitch);
+        uint32_t *drow = bb + (size_t)y * (size_t)stride;
+        for (int x = cx0; x < cx1; x++) {
+            int lx = x - dx;
+            int cov = rr_coverage(lx, ly, dw, dh, radius);
+            if (cov <= 0) continue;
+            int sx = identity ? lx : (int)(((int64_t)lx * s->w) / dw);
+            if (sx < 0) sx = 0;
+            if (sx >= s->w) sx = s->w - 1;
+            uint32_t a = ((uint32_t)alpha * (uint32_t)cov) / 255;
+            if (a <= 0) continue;
+            drow[x] = px_blend_over(drow[x], srow[sx], a);
+        }
+    }
+    fb_add_damage(cx0, cy0, cx1 - cx0, cy1 - cy0);
 }

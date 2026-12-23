@@ -1,59 +1,69 @@
 #include "power_net.h"
+#include "timer.h"
+#include "acpi.h"
 #include "../lib/string.h"
 #include "../lib/printf.h"
 #include "../drivers/driver.h"
+#include "../drivers/pci.h"
+#include "../net/net.h"
+#include "../net/ip.h"
 
 static power_state_t sys_power = {
     .is_charging = false,
     .is_standby = false,
-    .battery_percent = 85,
-    .voltage_mv = 11800,
-    .status_str = "Discharging on Battery (85% Remaining)"
+    .battery_percent = 0,
+    .voltage_mv = 0,
+    .status_str = "No Battery Detected (No ACPI Battery Driver)"
 };
+
+/* Battery is not present - no ACPI _BST/_BIF implementation */
+
+static void power_update(void) {
+    if (!acpi_has_battery()) {
+        sys_power.battery_percent = 0;
+        sys_power.voltage_mv = 0;
+        sys_power.is_charging = true;
+        strcpy(sys_power.status_str, "AC Power Online (Desktop / VM)");
+    }
+}
 
 static net_state_t sys_net = {
     .eth_connected = true,
     .eth_ip = "10.0.2.15",
     .eth_speed = "1000 Mbps",
 
-    .wifi_enabled = true,
-    .wifi_connected = true,
-    .wifi_ssid = "MyOS-HyperNet-5G",
-    .wifi_signal_pct = 94,
-    .wifi_dbm = -48,
+    .wifi_enabled = false,
+    .wifi_connected = false,
+    .wifi_ssid = "No Wi-Fi Driver",
+    .wifi_signal_pct = 0,
+    .wifi_dbm = -100,
 
-    .bt_enabled = true,
-    .bt_device = "AirPods Pro",
-    .bt_paired_count = 2
+    .bt_enabled = false,
+    .bt_device = "No Bluetooth Driver",
+    .bt_paired_count = 0
 };
 
 void power_net_init(void) {
-    driver_register("battery", "power", "ready", "ACPI Battery & Charging Management System");
-    driver_register("wlan0", "network", "ready", "Intel Dual Band Wireless-AC 8265 (802.11ac)");
-    driver_register("bt0", "bluetooth", "ready", "Intel Wireless Bluetooth 5.3 LE Controller");
-    kprintf("[POWER/NET] Subsystems initialized: Battery Charging, WiFi wlan0, Bluetooth bt0\n");
+    driver_register("battery", "power", "unavailable", "No ACPI Battery Driver Implemented");
+    driver_register("wlan0", "network", "unavailable", "No Wi-Fi Driver Implemented");
+    driver_register("bt0", "bluetooth", "unavailable", "No Bluetooth Driver Implemented");
+    kprintf("[POWER/NET] Subsystems initialized: No Battery (ACPI _BST/_BIF missing), No Wi-Fi, No Bluetooth\n");
 }
 
 void power_get_state(power_state_t *out) {
     if (!out) return;
+    power_update();
     *out = sys_power;
 }
 
 void power_set_charging(bool charging) {
-    sys_power.is_charging = charging;
-    if (charging) {
-        sys_power.battery_percent = 100;
-        sys_power.voltage_mv = 12600;
-        strcpy(sys_power.status_str, "AC Power Online (100% Fully Charged)");
-    } else {
-        sys_power.battery_percent = 92;
-        sys_power.voltage_mv = 11850;
-        strcpy(sys_power.status_str, "Discharging on Battery (92% Remaining, ~5h 12m)");
-    }
+    (void)charging;
+    /* No battery to charge */
+    sys_power.is_charging = false;
 }
 
 void power_toggle_charging(void) {
-    power_set_charging(!sys_power.is_charging);
+    /* No battery to charge */
 }
 
 void power_set_standby(bool standby) {
@@ -64,30 +74,49 @@ void power_toggle_standby(void) {
     power_set_standby(!sys_power.is_standby);
 }
 
+static void net_update(void) {
+    net_stats_t st;
+    net_get_stats(&st);
+    sys_net.eth_connected = st.driver_ready && st.link_enabled;
+    uint32_t ip = ip_get_my_ip();
+    if (ip != 0) {
+        snprintf(sys_net.eth_ip, sizeof(sys_net.eth_ip), "%u.%u.%u.%u",
+                 (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
+                 (ip >> 8) & 0xFF, ip & 0xFF);
+    } else {
+        strcpy(sys_net.eth_ip, "0.0.0.0");
+    }
+    if (st.driver_ready && st.driver_name[0]) {
+        snprintf(sys_net.eth_speed, sizeof(sys_net.eth_speed), "%s (1000 Mbps)", st.driver_name);
+    } else {
+        strcpy(sys_net.eth_speed, "No NIC Driver");
+    }
+
+    /* No Wi-Fi driver - keep disabled */
+    sys_net.wifi_enabled = false;
+    sys_net.wifi_connected = false;
+    sys_net.wifi_signal_pct = 0;
+    sys_net.wifi_dbm = -100;
+}
+
 void net_get_state(net_state_t *out) {
     if (!out) return;
+    net_update();
     *out = sys_net;
 }
 
 void net_toggle_wifi(void) {
-    sys_net.wifi_enabled = !sys_net.wifi_enabled;
-    if (sys_net.wifi_enabled) {
-        sys_net.wifi_connected = true;
-        strcpy(sys_net.wifi_ssid, "MyOS-HyperNet-5G");
-        sys_net.wifi_signal_pct = 94;
-        sys_net.wifi_dbm = -48;
-    } else {
-        sys_net.wifi_connected = false;
-        strcpy(sys_net.wifi_ssid, "Disconnected");
-        sys_net.wifi_signal_pct = 0;
-        sys_net.wifi_dbm = -100;
-    }
+    /* No Wi-Fi driver - toggle does nothing */
+    sys_net.wifi_enabled = false;
+    sys_net.wifi_connected = false;
 }
 
 void net_toggle_bt(void) {
-    sys_net.bt_enabled = !sys_net.bt_enabled;
+    /* No Bluetooth driver - toggle does nothing */
+    sys_net.bt_enabled = false;
 }
 
 void net_toggle_eth(void) {
-    sys_net.eth_connected = !sys_net.eth_connected;
+    net_set_link_enabled(!net_is_link_enabled());
+    net_update();
 }

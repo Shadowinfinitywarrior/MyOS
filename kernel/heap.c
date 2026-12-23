@@ -16,7 +16,7 @@ typedef struct block {
     uint32_t magic;
     uint32_t total_pages;
     uint32_t state;
-    uint32_t _pad;
+    uint32_t tag;        /* allocation tag for leak tracking (C2) */
     struct block *prev;
     struct block *next;
 } PACKED block_t;
@@ -26,10 +26,17 @@ typedef struct block {
  * clobbered the PML4/PDPT (the crash showed "HEAP" magic in the PML4). Start
  * the heap at a fixed high identity-mapped address far above those pages. */
 #define HEAP_BASE 0x4000000UL  /* 64 MB */
-#define HEAP_SIZE  (16UL * 1024 * 1024)  /* 16 MiB heap */
+#define HEAP_SIZE  (16UL * 1024 * 1024)  /* 16 MiB initial heap */
 #define HEAP_END   (HEAP_BASE + HEAP_SIZE)
+/* The heap grows on demand instead of failing at its initial bound: each
+ * growth step reserves another 4 MiB of identity-mapped low RAM in the PMM
+ * and links it into the block list. The cap keeps a runaway allocation from
+ * eating the whole machine; hitting it is what the OOM path handles. */
+#define HEAP_GROW_SIZE (4UL * 1024 * 1024)
+#define HEAP_MAX_SIZE  (256UL * 1024 * 1024)
 
 static uintptr_t next_free_addr = 0;
+static uintptr_t heap_end = HEAP_END;
 static block_t *free_head = NULL;
 #include "../include/spinlock.h"
 
@@ -51,20 +58,60 @@ static void heap_ensure_init(void) {
 
 void heap_init(uint32_t start, uint32_t size) {
     (void)start; (void)size;
-    /* The heap resides at VA==PA 0x4000000..0x5000000 inside the allocatable
-     * E820 region. Claim those frames in the PMM now so the allocator can never
-     * hand them out for page tables/DMA and then have them clobbered by heap
-     * writes through the identity mapping (or vice versa). */
+    /* The heap starts at VA==PA 0x4000000 inside the allocatable E820 region.
+     * Claim those frames in the PMM now so the allocator can never hand them
+     * out for page tables/DMA and then have them clobbered by heap writes
+     * through the identity mapping (or vice versa). */
     int reserved = pmm_reserve_range(HEAP_BASE, HEAP_END);
     if (reserved <= 0) {
         kprintf("[HEAP] WARNING: failed to reserve heap frames in PMM (reserved=%d)\n", reserved);
     }
     next_free_addr = HEAP_BASE;
-    kprintf("[HEAP] init base=0x%lx size=%lu (fixed)\n", (unsigned long)HEAP_BASE, (unsigned long)HEAP_SIZE);
+    heap_end = HEAP_END;
+    kprintf("[HEAP] init base=0x%lx size=%lu (grows to %lu)\n",
+            (unsigned long)HEAP_BASE, (unsigned long)HEAP_SIZE,
+            (unsigned long)HEAP_MAX_SIZE);
     heap_ensure_init();
 }
 
+/* Grow the heap by one step: reserve fresh identity-mapped frames in the PMM
+ * and link them in as a trailing free block. Returns false at the cap or when
+ * the PMM has nothing left (the allocator then fails, and the OOM path runs).
+ * Caller holds the heap lock. */
+static bool heap_grow_locked(void) {
+    if (heap_end - HEAP_BASE >= HEAP_MAX_SIZE) return false;
+    uint64_t grow = HEAP_GROW_SIZE;
+    if (heap_end + grow - HEAP_BASE > HEAP_MAX_SIZE) {
+        grow = HEAP_BASE + HEAP_MAX_SIZE - heap_end;
+    }
+    int reserved = pmm_reserve_range(heap_end, heap_end + grow);
+    if (reserved <= 0) return false;
+    block_t *blk = (block_t *)heap_end;
+    blk->magic = HEAP_MAGIC;
+    blk->total_pages = (uint32_t)(grow / PAGE_SIZE);
+    blk->state = BLOCK_FREE;
+    blk->prev = blk->next = NULL;
+    if (!free_head) {
+        free_head = blk;
+        blk->prev = blk->next = blk;
+    } else {
+        block_t *tail = free_head->prev;
+        blk->next = free_head;
+        blk->prev = tail;
+        tail->next = blk;
+        free_head->prev = blk;
+    }
+    heap_end += grow;
+    kprintf("[HEAP] grew to %lu bytes (base=0x%lx)\n",
+            (unsigned long)(heap_end - HEAP_BASE), (unsigned long)HEAP_BASE);
+    return true;
+}
+
 void *kmalloc(size_t size) {
+    return kmalloc_tagged(size, 0);
+}
+
+void *kmalloc_tagged(size_t size, uint32_t tag) {
     if (size == 0) return NULL;
     heap_ensure_init();
     if (size > (size_t)(-1) - PAGE_SIZE) return NULL;
@@ -74,51 +121,58 @@ void *kmalloc(size_t size) {
     if (need > 0xFFFF) return NULL;
 
     uint64_t if_bit = heap_enter();
-    block_t *blk = free_head;
-    while (blk) {
-        if (blk->magic != HEAP_MAGIC) { heap_exit(if_bit); return NULL; }
-        if (blk->total_pages >= need) break;
-        blk = blk->next;
-    }
-
-    if (blk) {
-        size_t leftover = blk->total_pages - need;
-        if (leftover >= 2) {
-            block_t *rest = (block_t *)((uintptr_t)blk + need * PAGE_SIZE);
-            rest->magic = HEAP_MAGIC;
-            rest->total_pages = (uint32_t)leftover;
-            rest->state = BLOCK_FREE;
-            rest->prev = blk->prev;
-            rest->next = blk->next;
-            if (rest->prev) rest->prev->next = rest;
-            else free_head = rest;
-            if (rest->next) rest->next->prev = rest;
-            blk->total_pages = (uint32_t)need;
-        } else {
-            if (blk->prev) blk->prev->next = blk->next;
-            else free_head = blk->next;
-            if (blk->next) blk->next->prev = blk->prev;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        block_t *blk = free_head;
+        while (blk) {
+            if (blk->magic != HEAP_MAGIC) { heap_exit(if_bit); return NULL; }
+            if (blk->total_pages >= need) break;
+            blk = blk->next;
         }
-        blk->state = BLOCK_USED;
-        blk->prev = blk->next = NULL;
+
+        if (blk) {
+            size_t leftover = blk->total_pages - need;
+            if (leftover >= 2) {
+                block_t *rest = (block_t *)((uintptr_t)blk + need * PAGE_SIZE);
+                rest->magic = HEAP_MAGIC;
+                rest->total_pages = (uint32_t)leftover;
+                rest->state = BLOCK_FREE;
+                rest->prev = blk->prev;
+                rest->next = blk->next;
+                if (rest->prev) rest->prev->next = rest;
+                else free_head = rest;
+                if (rest->next) rest->next->prev = rest;
+                blk->total_pages = (uint32_t)need;
+            } else {
+                if (blk->prev) blk->prev->next = blk->next;
+                else free_head = blk->next;
+                if (blk->next) blk->next->prev = blk->prev;
+            }
+            blk->state = BLOCK_USED;
+            blk->tag = tag;
+            blk->prev = blk->next = NULL;
+            heap_exit(if_bit);
+            memset((void *)((uintptr_t)blk + PAGE_SIZE), 0, data_pages * PAGE_SIZE);
+            return (void *)((uintptr_t)blk + PAGE_SIZE);
+        }
+
+        /* No free block: bump-allocate, growing the heap when needed. */
+        blk = (block_t *)next_free_addr;
+        if ((uintptr_t)next_free_addr + need * PAGE_SIZE > heap_end) {
+            if (!heap_grow_locked()) { heap_exit(if_bit); return NULL; }
+            continue;   /* the grown region is now a free block: retry */
+        }
+        next_free_addr += need * PAGE_SIZE;
         heap_exit(if_bit);
-        memset((void *)((uintptr_t)blk + PAGE_SIZE), 0, data_pages * PAGE_SIZE);
+        memset(blk, 0, need * PAGE_SIZE);
+        blk->magic = HEAP_MAGIC;
+        blk->total_pages = (uint32_t)need;
+        blk->state = BLOCK_USED;
+        blk->tag = tag;
+        blk->prev = blk->next = NULL;
         return (void *)((uintptr_t)blk + PAGE_SIZE);
     }
-
-    blk = (block_t *)next_free_addr;
-    if ((uintptr_t)next_free_addr + need * PAGE_SIZE > HEAP_END) {
-        heap_exit(if_bit);
-        return NULL;
-    }
-    next_free_addr += need * PAGE_SIZE;
     heap_exit(if_bit);
-    memset(blk, 0, need * PAGE_SIZE);
-    blk->magic = HEAP_MAGIC;
-    blk->total_pages = (uint32_t)need;
-    blk->state = BLOCK_USED;
-    blk->prev = blk->next = NULL;
-    return (void *)((uintptr_t)blk + PAGE_SIZE);
+    return NULL;
 }
 
 void *kzalloc(size_t size) {
@@ -149,10 +203,61 @@ void heap_stats(size_t *used_bytes, size_t *free_bytes) {
     heap_exit(if_bit);
 }
 
+/* Leak report (C2): group the live (used) blocks by allocation tag and format
+ * one line per tag. Tags identify the allocating subsystem, so a tag whose
+ * used bytes keep growing across open/close cycles is a leak. Writes into
+ * buf; returns the number of bytes written (truncated at buf_size). */
+size_t heap_leak_report(char *buf, size_t buf_size) {
+    if (!buf || buf_size == 0) return 0;
+    size_t pos = 0;
+    uint64_t if_bit = heap_enter();
+    heap_ensure_init();
+
+    /* Up to 32 distinct tags in one pass; tag 0 is "untagged legacy". */
+    uint32_t tags[32];
+    uint32_t counts[32];
+    size_t bytes[32];
+    int ntags = 0;
+    for (int i = 0; i < 32; i++) { tags[i] = 0; counts[i] = 0; bytes[i] = 0; }
+    size_t total_used = 0, total_blocks = 0;
+
+    block_t *blk = (block_t *)HEAP_BASE;
+    while ((uintptr_t)blk < (uintptr_t)heap_end && blk->magic == HEAP_MAGIC) {
+        if (blk->state == BLOCK_USED) {
+            size_t data = (size_t)(blk->total_pages - 1) * PAGE_SIZE;
+            total_used += data;
+            total_blocks++;
+            int slot = -1;
+            for (int i = 0; i < ntags; i++) if (tags[i] == blk->tag) { slot = i; break; }
+            if (slot < 0 && ntags < 32) {
+                slot = ntags++;
+                tags[slot] = blk->tag;
+            }
+            if (slot >= 0) { counts[slot]++; bytes[slot] += data; }
+        }
+        blk = (block_t *)((uintptr_t)blk + (size_t)blk->total_pages * PAGE_SIZE);
+    }
+    heap_exit(if_bit);
+
+    for (int i = 0; i < ntags && pos < buf_size; i++) {
+        int n = ksprintf(buf + pos, buf_size - pos,
+                         "tag=%u blocks=%u bytes=%u\n",
+                         tags[i], counts[i], (unsigned)bytes[i]);
+        if (n > 0) pos += (size_t)n;
+    }
+    if (pos < buf_size) {
+        int n = ksprintf(buf + pos, buf_size - pos,
+                         "total_blocks=%u total_bytes=%u\n",
+                         (unsigned)total_blocks, (unsigned)total_used);
+        if (n > 0) pos += (size_t)n;
+    }
+    return pos;
+}
+
 void kfree(void *ptr) {
     if (!ptr) return;
     block_t *blk = (block_t *)((uintptr_t)ptr - PAGE_SIZE);
-    if ((uintptr_t)blk < HEAP_BASE || (uintptr_t)blk >= HEAP_END) {
+    if ((uintptr_t)blk < HEAP_BASE || (uintptr_t)blk >= heap_end) {
         return;
     }
     uint64_t if_bit = heap_enter();

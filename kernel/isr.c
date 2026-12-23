@@ -1,5 +1,6 @@
 #include "isr.h"
 #include "pic.h"
+#include "process.h"
 #include "../lib/printf.h"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
@@ -28,6 +29,20 @@ void isr_handler(registers_t *regs) {
     } else if (vector < 32) {
         extern void serial_printf(const char *fmt, ...);
         extern void crash_dump_save(const char *msg, registers_t *regs);
+
+        /* User-mode CPU exceptions (e.g. #GP from a privileged `hlt` or bad
+         * segment access inside a user program) terminate the offending
+         * process; they are never a kernel fault. Kernel-mode exceptions keep
+         * the crash-dump + panic path below. */
+        if ((regs->cs & 3) == 3) {
+            process_t *cur = process_get_current();
+            serial_printf("[ISR] user exception %d in pid=%d rip=0x%lx -> SIGSEGV\n",
+                          vector, cur ? cur->pid : -1,
+                          (unsigned long)regs->rip);
+            if (cur) process_kill(cur->pid, 11);
+            return;
+        }
+
         crash_dump_save("Unhandled Exception", regs);
 
         serial_printf("[ISR] Unhandled Exception %d\n", vector);

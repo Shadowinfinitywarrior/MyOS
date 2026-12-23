@@ -21,6 +21,21 @@ extern const uint8_t _binary_build_user_sh_elf_end[];
 
 static term_window_t *term_of(wm_window_t *w) { return (term_window_t *)w->user; }
 
+/* Grid rows that fit the current client area. */
+static int term_visible_rows(wm_window_t *w) {
+    int rows = (w->client.h - TERM_PAD_Y * 2) / 15;
+    return rows < 1 ? 1 : rows;
+}
+
+/* Highest scroll_top: the live view ends at the cursor row, so scrollback is
+ * whatever history sits above it (the grid has no separate scrollback ring). */
+static int term_scroll_max(wm_window_t *w) {
+    term_window_t *t = term_of(w);
+    if (!t || !t->vty) return 0;
+    int maxs = t->vty->cy - term_visible_rows(w) + 1;
+    return maxs < 0 ? 0 : maxs;
+}
+
 /* ---- text selection ------------------------------------------------------ */
 
 #define TERM_CELL_W 8
@@ -140,6 +155,42 @@ static void sel_paste(term_window_t *t) {
     kprintf("[CLIP] terminal pasted %u bytes\n", (unsigned)strlen(text));
 }
 
+/* Palette index -> theme colour. The vty stores SGR indices 0..15, so the
+ * bright variant is chosen by the index itself (90-97 wrote 8..15); the old
+ * "always bright" flag flattened 30-37 onto their bright twins and painted the
+ * default white as dim grey. Bold promotes a normal colour to its bright twin,
+ * which is what a VGA text mode did. */
+static color_t term_palette(int idx, uint8_t attr) {
+    if (idx == VGA_BRIGHT_BLACK) return TH_TEXT_DIM;
+    if (idx == VGA_BLACK) return TH_TERM_BG;   /* fg 0 == terminal background */
+    bool bright = (idx >= 8) || ((attr & VTTY_ATTR_BOLD) && idx < 8);
+    color_t c = vga_color_rgb(idx, bright);
+    if (attr & VTTY_ATTR_DIM) c = TH_TEXT_DIM;
+    return c;
+}
+
+/* Scrollbar track + thumb sized to the visible fraction of the grid. */
+static void term_paint_scrollbar(wm_window_t *w, surface_t *s, const rect_t *client) {
+    term_window_t *t = term_of(w);
+    if (!t || !t->vty) return;
+    int maxs = term_scroll_max(w);
+    if (maxs <= 0) return;   /* everything fits: no scrollbar at all */
+    int rows = term_visible_rows(w);
+
+    rect_t track = { client->x + client->w - 6, client->y + 4, 3, client->h - 8 };
+    if (track.h < 12) return;
+    surface_rounded_fill(s, &track, 1, TH_BORDER);
+
+    int total = rows + maxs;
+    int thumb_h = (track.h * rows) / total;
+    if (thumb_h < 12) thumb_h = 12;
+    if (thumb_h > track.h) thumb_h = track.h;
+    int span = track.h - thumb_h;
+    int ty = track.y + (span * t->scroll_top) / maxs;
+    rect_t thumb = { track.x, ty, track.w, thumb_h };
+    surface_rounded_fill(s, &thumb, 1, TH_TEXT_DIM);
+}
+
 static void term_paint(wm_window_t *w, surface_t *s, const rect_t *client) {
     term_window_t *t = term_of(w);
     if (!t || !t->vty) {
@@ -150,9 +201,17 @@ static void term_paint(wm_window_t *w, surface_t *s, const rect_t *client) {
     const baked_font_t *f = font_mono();
     int cw = 8, ch = 15;
     int cols = (client->w - TERM_PAD_X * 2) / cw;
-    int rows = (client->h - TERM_PAD_Y * 2) / ch;
+    int rows = term_visible_rows(w);
     if (cols < 1) cols = 1;
-    if (rows < 1) rows = 1;
+    if (cols > VTTY_COLS) cols = VTTY_COLS;
+
+    /* Keep the shell's wrap width in sync with the window: the vty wraps at
+     * v->cols, so a resized window must retell it how wide the grid now is. */
+    if (v->cols != cols) v->cols = cols;
+
+    int maxs = term_scroll_max(w);
+    if (t->scroll_top > maxs) t->scroll_top = maxs;   /* history shrinks: clamp */
+    if (t->scroll_top < 0) t->scroll_top = 0;
 
     surface_fill_rect(s, client, TH_TERM_BG);
 
@@ -171,23 +230,41 @@ static void term_paint(wm_window_t *w, surface_t *s, const rect_t *client) {
             int px = client->x + TERM_PAD_X + c * cw;
             bool cursor_here = (gx == v->cx && gy == v->cy &&
                                 t->cursor_on && v->cursor_visible);
-            color_t fg = cell->fg == VGA_BRIGHT_BLACK ? TH_TEXT_DIM
-                                                      : vga_color_rgb(cell->fg, true);
-            if (cell->attr & VTTY_ATTR_DIM) fg = TH_TEXT_DIM;
-            if (cell->attr & VTTY_ATTR_BOLD) fg = TH_TEXT_PRIMARY;
+
+            int fgi = cell->fg, bgi = cell->bg;
+            if (cell->attr & VTTY_ATTR_REVERSE) {
+                int swap = fgi; fgi = bgi; bgi = swap;
+            }
+            color_t fg = term_palette(fgi, cell->attr);
+            color_t bg = TH_TERM_BG;
+            bool fill_bg = (bgi != VGA_BLACK);
+            if (fill_bg) bg = term_palette(bgi, 0);
+
             bool sel = sel_cell_on(t, gy, c);
             if (sel) {
                 fg = TH_TEXT_PRIMARY;
-                if (!cursor_here) {
-                    rect_t selr = { px, py, cw, ch };
-                    surface_fill_rect(s, &selr, TH_SELECTION);
-                }
+                bg = TH_SELECTION;
+                fill_bg = true;
             }
+            if (fill_bg && !cursor_here) {
+                rect_t cellr = { px, py, cw, ch };
+                surface_fill_rect(s, &cellr, bg);
+            }
+
             if (cursor_here) {
-                rect_t bgc = { px, py, cw, ch };
-                surface_fill_rect(s, &bgc, TH_TERM_CURSOR);
-                text_draw(s, f, px, py, " ", RGB(0x0A, 0x0D, 0x14));
-            } else if (cell->ch != ' ') {
+                if (t->caret_underline) {
+                    if (cell->ch && cell->ch != ' ')
+                        text_draw_cp(s, f, px, py, cell->ch, fg);
+                    rect_t ul = { px, py + ch - 3, cw, 2 };
+                    surface_fill_rect(s, &ul, TH_TERM_CURSOR);
+                } else {
+                    rect_t bgc = { px, py, cw, ch };
+                    surface_fill_rect(s, &bgc, TH_TERM_CURSOR);
+                    /* Block caret: the glyph stays readable in inverse video. */
+                    if (cell->ch && cell->ch != ' ')
+                        text_draw_cp(s, f, px, py, cell->ch, RGB(0xFF, 0xFF, 0xFF));
+                }
+            } else if (cell->ch && cell->ch != ' ') {
                 /* One codepoint per cell, and the cell owns the position, so
                  * draw the glyph directly instead of building a string. That
                  * also lets a block element resolve to the block face while the
@@ -201,21 +278,21 @@ static void term_paint(wm_window_t *w, surface_t *s, const rect_t *client) {
         }
     }
 
-    /* A scroll position indicator when the view is not at the live bottom. */
-    if (t->scroll_top > 0) {
-        rect_t bar = { client->x + client->w - 6, client->y + 4, 3, client->h - 8 };
-        surface_rounded_fill(s, &bar, 2, TH_SURFACE_ALT);
-    }
+    term_paint_scrollbar(w, s, client);
 }
 
-static void term_update_cursor(term_window_t *t) {
-    /* Blink only while the shell is waiting for input, which we approximate by
-     * "the vty has no pending output this frame". */
+/* Blink only while the shell is waiting for input, which we approximate by
+ * "the vty has no pending output this frame". Returns true when the phase
+ * flipped so the caller marks the window dirty and the blink reaches the
+ * screen. */
+static bool term_update_cursor(term_window_t *t) {
     uint32_t now = timer_get_ms();
     if (now - t->blink_tick >= CURSOR_BLINK_MS) {
         t->blink_tick = now;
         t->cursor_on = !t->cursor_on;
+        return true;
     }
+    return false;
 }
 
 static bool term_event(wm_window_t *w, const gui_event_t *e) {
@@ -224,17 +301,19 @@ static bool term_event(wm_window_t *w, const gui_event_t *e) {
 
     if (e->type == EV_MOUSE_SCROLL) {
         /* Page the scrollback. Down scrolls toward the live output. */
-        int rows = (w->client.h - TERM_PAD_Y * 2) / 15;
+        int rows = term_visible_rows(w);
+        int page = rows / 8;
+        if (page < 2) page = 2;
+        if (page > 10) page = 10;
+        int maxs = term_scroll_max(w);
         if (e->scroll > 0) {
-            int maxs = VTTY_ROWS - rows;
-            if (maxs < 0) maxs = 0;
-            t->scroll_top -= 3;
+            t->scroll_top -= page;
             if (t->scroll_top < 0) t->scroll_top = 0;
+            t->follow = (t->scroll_top == 0 && maxs == 0);
         } else {
-            int maxs = VTTY_ROWS - rows;
-            if (maxs < 0) maxs = 0;
-            t->scroll_top += 3;
+            t->scroll_top += page;
             if (t->scroll_top > maxs) t->scroll_top = maxs;
+            t->follow = (t->scroll_top >= maxs);
         }
         w->dirty = true;
         return true;
@@ -271,14 +350,16 @@ static bool term_event(wm_window_t *w, const gui_event_t *e) {
 
     if (e->type == EV_MOUSE_DOWN) {
         /* Any interaction returns the view to the live output. */
-        t->scroll_top = 0;
+        t->scroll_top = term_scroll_max(w);
+        t->follow = true;
         w->dirty = true;
     }
 
     if (e->type != EV_KEY_DOWN) return false;
 
     /* Typing anywhere in the window returns to the live output too. */
-    t->scroll_top = 0;
+    t->scroll_top = term_scroll_max(w);
+    t->follow = true;
     t->cursor_on = true;
     t->blink_tick = timer_get_ms();
 
@@ -395,6 +476,7 @@ void term_attach(wm_window_t *w, vtty_t *v) {
     t->vty = v;
     t->last_revision = 0;
     t->scroll_top = 0;
+    t->follow = true;
     if (v) { v->attached = true; v->cursor_visible = true; }
     wm_invalidate(w);
 }
@@ -406,21 +488,54 @@ vtty_t *term_vty_of(wm_window_t *w) {
 
 void term_notify_dirty(wm_window_t *w) { wm_invalidate(w); }
 
+/* True for a window owned by this file: title-based, so no dependency on a
+ * window flag or the desktop. */
+static bool term_is_term(wm_window_t *w) {
+    return w && w->user &&
+           (strcmp(w->title, "Terminal") == 0 ||
+            strcmp(w->title, "MyOS Terminal") == 0);
+}
+
+void term_set_caret_underline(bool on) {
+    for (int i = 0; i < wm_window_count(); i++) {
+        wm_window_t *w = wm_window_at(i);
+        if (!term_is_term(w)) continue;
+        term_window_t *t = term_of(w);
+        t->caret_underline = on;
+        w->dirty = true;
+    }
+}
+
+bool term_caret_underline(void) {
+    for (int i = 0; i < wm_window_count(); i++) {
+        wm_window_t *w = wm_window_at(i);
+        if (!term_is_term(w)) continue;
+        return term_of(w)->caret_underline;
+    }
+    return false;
+}
+
 /* Called once per desktop frame: repaint a terminal only when its vty changed,
  * so an idle shell costs nothing. */
 static void term_service(void) {
     for (int i = 0; i < wm_window_count(); i++) {
         wm_window_t *w = wm_window_at(i);
-        if (!w || !w->user) continue;
-        if (strcmp(w->title, "Terminal") != 0 && strcmp(w->title, "MyOS Terminal") != 0)
-            continue;
+        if (!term_is_term(w)) continue;
         term_window_t *t = term_of(w);
         if (!t || !t->vty) continue;
         if (t->vty->revision != t->last_revision) {
+            /* New output: a view pinned to the live bottom follows it, a view
+             * the reader scrolled up holds its rows. The caret goes solid while
+             * the shell is writing. */
+            int maxs = term_scroll_max(w);
+            if (t->follow) t->scroll_top = maxs;
+            else if (t->scroll_top > maxs) t->scroll_top = maxs;
             t->last_revision = t->vty->revision;
+            t->cursor_on = true;
+            t->blink_tick = timer_get_ms();
             w->dirty = true;
-        } else {
-            term_update_cursor(t);
+        } else if (term_update_cursor(t)) {
+            w->dirty = true;   /* blink phase flipped: repaint the caret */
         }
     }
 }
@@ -445,10 +560,12 @@ static void term_on_close(wm_window_t *w) {
 wm_window_t *term_open(const char *title) {
     wm_window_t *w = wm_create(title, 112, 55, 490, 460);
     if (!w) return NULL;
-    term_window_t *t = kzalloc(sizeof(term_window_t));
+    term_window_t *t = kmalloc_tagged(sizeof(term_window_t), HEAP_TAG_TERM);
     if (!t) { wm_destroy(w); return NULL; }
     t->cursor_on = true;
     t->blink_tick = timer_get_ms();
+    t->caret_underline = false;   /* block caret by default */
+    t->follow = true;             /* new terminals open on the live output */
     w->user = t;
     w->paint = term_paint;
     w->event = term_event;

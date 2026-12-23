@@ -28,6 +28,7 @@ typedef struct ne2k_dev {
 } ne2k_dev_t;
 
 bool    ne2k_detect(void);
+int     ne2k_probe(void);
 int     ne2k_init(uint16_t io_base, uint8_t irq);
 int     ne2k_send(ne2k_dev_t *dev, uint8_t *buf, uint16_t len);
 int     ne2k_recv(ne2k_dev_t *dev, uint8_t *buf, uint16_t max_len);

@@ -24,6 +24,7 @@ typedef struct wg_widget {
     bool focusable;
     bool focused;
     bool hovered;
+    bool pressed;             /* pointer held down inside the widget  */
     void (*paint)(struct wg_widget *, surface_t *);
     bool (*event)(struct wg_widget *, const gui_event_t *);
     void *state;
@@ -36,6 +37,7 @@ void wg_add(wg_widget_t *parent, wg_widget_t *child);
 void wg_paint(wg_widget_t *w, surface_t *s);
 bool wg_event(wg_widget_t *w, const gui_event_t *e);
 wg_widget_t *wg_widget_at(wg_widget_t *w, int x, int y);
+/* Move focus to the next focusable child of `root` (tab order). */
 void wg_focus_next(wg_widget_t *root);
 
 /* ---- Label ---- */
@@ -93,9 +95,13 @@ void wg_row_init(wg_row_t *row, rect_t r, const char *title, const char *desc,
 /* ---- Menu bar + dropdowns ----------------------------------------------
  *
  * A menu is a transient popup clamped to the screen, owned by a small static
- * stack: opening a submenu pushes, Esc/outside-click pops. Items may carry a
- * shortcut string, a checkmark, or a nested submenu. Menu bars anchor the
- * top-level menus; applications create them in their chrome. */
+ * stack: opening a submenu pushes, Esc/outside-click dismisses. Items may
+ * carry a shortcut string, a checkmark, or a nested submenu. Menu bars anchor
+ * the top-level menus; applications create them in their chrome.
+ *
+ * Open and close are animated: `closing` menus stay on the stack for the
+ * length of the slide-out and are then swept (removed + `open` cleared), so
+ * a menu is inert but still painted while it animates away. */
 
 #define WG_MENU_MAX_ITEMS 12
 #define WG_MENU_MAX_DEPTH 4
@@ -121,6 +127,8 @@ struct wg_menu {
     int               hot;         /* hover/selection index, -1 none    */
     int               x, y;        /* popup origin (screen coords)      */
     wg_menu_t        *parent;
+    bool              closing;     /* slide-out pending; still painted  */
+    uint32_t          anim_ms;     /* timer_get_ms() at open/close      */
 };
 
 /* Menu-bar tab: one title in a window's menu bar. */
@@ -134,6 +142,7 @@ typedef struct {
     wg_menubar_item_t tabs[8];
     int tab_count;
     int active_tab;             /* -1 when the bar is idle             */
+    int hot_tab;                /* hovered tab, -1 none                */
 } wg_menubar_t;
 
 void wg_menubar_init(wg_menubar_t *bar, rect_t r);

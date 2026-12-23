@@ -73,7 +73,7 @@ void ac97_probe(void) {
         uint32_t bar0 = pci_get_bar(info.loc.bus, info.loc.slot, info.loc.func, 0);
         uint32_t bar1 = pci_get_bar(info.loc.bus, info.loc.slot, info.loc.func, 1);
         pci_enable_bus_master(info.loc.bus, info.loc.slot, info.loc.func);
-        ac97_init((uint16_t)bar0, (uint16_t)bar1, info.irq_line);
+        ac97_init((uint16_t)(bar0 & ~3u), (uint16_t)(bar1 & ~3u), info.irq_line);
         return;
     }
 
@@ -82,7 +82,7 @@ void ac97_probe(void) {
         uint32_t bar0 = dev.bars[0];
         uint32_t bar1 = dev.bars[1];
         pci_enable_bus_master(dev.loc.bus, dev.loc.slot, dev.loc.func);
-        ac97_init((uint16_t)bar0, (uint16_t)bar1, dev.irq_line);
+        ac97_init((uint16_t)(bar0 & ~3u), (uint16_t)(bar1 & ~3u), dev.irq_line);
         return;
     }
 
@@ -119,6 +119,14 @@ void sound_set_volume(int v) {
     if (v < 0) v = 0;
     if (v > 100) v = 100;
     g_sound_volume = v;
+    if (ac97_present && ac97_nambar) {
+        /* AC'97 attenuation: 0 = max, 0x1F = -46.5dB, bit 15 = mute */
+        uint16_t atten = (v == 0) ? 0x8000 : (uint16_t)(((100 - v) * 31) / 100);
+        uint16_t reg = (uint16_t)(atten | (atten << 8));
+        if (v == 0) reg = 0x8000;
+        outw(ac97_nambar + AC97_MIXER_MASTER_VOL, reg);
+        outw(ac97_nambar + AC97_MIXER_PCM_VOL, reg);
+    }
 }
 
 int sound_get_volume(void) { return g_sound_volume; }

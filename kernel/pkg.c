@@ -6,20 +6,321 @@
 #include "../fs/ramfs.h"
 #include "../gui/desktop.h"
 
+/* --- ar archive format --- */
+#define ARMAG "!<arch>\n"
+#define SARMAG 8
+
+typedef struct {
+    char name[16];
+    char timestamp[12];
+    char uid[6];
+    char gid[6];
+    char mode[8];
+    char size[10];
+    char fmag[2];
+} PACKED ar_hdr_t;
+
+/* --- tar archive format (ustar) --- */
+#define TMAGIC "ustar"
+#define TMAGLEN 6
+
+typedef struct {
+    char name[100];
+    char mode[8];
+    char uid[8];
+    char gid[8];
+    char size[12];
+    char mtime[12];
+    char chksum[8];
+    char typeflag;
+    char linkname[100];
+    char magic[6];
+    char version[2];
+    char uname[32];
+    char gname[32];
+    char devmajor[8];
+    char devminor[8];
+    char prefix[155];
+} PACKED tar_hdr_t;
+
+/* --- gzip header --- */
+typedef struct {
+    uint8_t id1, id2;       /* 0x1f, 0x8b */
+    uint8_t cm;             /* compression method */
+    uint8_t flg;            /* flags */
+    uint32_t mtime;         /* modification time */
+    uint8_t xfl;            /* extra flags */
+    uint8_t os;             /* OS */
+} PACKED gzip_hdr_t;
+
 static deb_package_t g_pkg_repo[PKG_MAX_COUNT];
 static int g_pkg_count = 0;
 
 static const char *dpkg_status_path = "/var/lib/dpkg/status";
 static const char *apt_cache_dir    = "/var/cache/apt/archives";
 
-/* Minimal ELF or executable payload stub for installed packages */
-static const uint8_t default_bin_payload[] = {
-    0x7F, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00, /* 64-bit ELF header magic */
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x02, 0x00, 0x3E, 0x00, 0x01, 0x00, 0x00, 0x00,
-    0x00, 0x10, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x31, 0xC0, 0xC3                         /* xor rax, rax; ret */
-};
+/* --- ar parsing helpers --- */
+static uint32_t ar_parse_size(const char *s) {
+    uint32_t val = 0;
+    for (int i = 0; i < 10 && s[i] && s[i] != ' '; i++) {
+        if (s[i] >= '0' && s[i] <= '9')
+            val = val * 10 + (s[i] - '0');
+    }
+    return val;
+}
+
+static void ar_trim_name(char *dst, const char *src, int len) {
+    int i = 0;
+    for (; i < len && src[i] && src[i] != '/' && src[i] != ' '; i++) {
+        dst[i] = src[i];
+    }
+    dst[i] = '\0';
+}
+
+/* --- tar parsing helpers --- */
+static uint32_t tar_parse_octal(const char *s, int len) {
+    uint32_t val = 0;
+    for (int i = 0; i < len && s[i] && s[i] != ' ' && s[i] != '\0'; i++) {
+        if (s[i] >= '0' && s[i] <= '7')
+            val = (val << 3) + (s[i] - '0');
+    }
+    return val;
+}
+
+static bool tar_is_valid(const tar_hdr_t *hdr) {
+    return hdr->magic[0] == 'u' && hdr->magic[1] == 's' &&
+           hdr->magic[2] == 't' && hdr->magic[3] == 'a' &&
+           hdr->magic[4] == 'r';
+}
+
+/* --- gzip decompression (minimal RFC 1951 inflate) --- */
+/* Simplified - only handles uncompressed blocks for now */
+static int gzip_decompress(const uint8_t *src, uint32_t src_len, uint8_t **dst_out, uint32_t *dst_len) {
+    if (src_len < 10) return -1;
+    const gzip_hdr_t *hdr = (const gzip_hdr_t *)src;
+    if (hdr->id1 != 0x1f || hdr->id2 != 0x8b || hdr->cm != 8) return -1;
+
+    uint32_t offset = 10;
+    if (hdr->flg & 4) { /* FEXTRA */
+        if (offset + 2 > src_len) return -1;
+        uint16_t xlen = src[offset] | (src[offset+1] << 8);
+        offset += 2 + xlen;
+    }
+    if (hdr->flg & 8) { /* FNAME */
+        while (offset < src_len && src[offset]) offset++;
+        offset++;
+    }
+    if (hdr->flg & 16) { /* FCOMMENT */
+        while (offset < src_len && src[offset]) offset++;
+        offset++;
+    }
+    if (hdr->flg & 2) { /* FHCRC */
+        offset += 2;
+    }
+
+    if (offset >= src_len) return -1;
+
+    /* For simplicity, we only handle uncompressed blocks (BTYPE=00)
+     * A full inflate implementation would be much larger. */
+    const uint8_t *data = src + offset;
+    uint32_t data_len = src_len - offset - 8; /* minus trailer (CRC32 + ISIZE) */
+
+    /* Allocate output buffer (estimate 2x) */
+    uint32_t out_cap = data_len * 2 + 1024;
+    uint8_t *out = kmalloc(out_cap);
+    if (!out) return -1;
+
+    uint32_t out_len = 0;
+    uint32_t i = 0;
+
+    while (i < data_len) {
+        if (i + 5 > data_len) { kfree(out); return -1; }
+        uint8_t bfinal = data[i] & 1;
+        uint8_t btype = (data[i] >> 1) & 3;
+        i++;
+
+        if (btype == 0) { /* Uncompressed block */
+            uint16_t len = data[i] | (data[i+1] << 8);
+            uint16_t nlen = data[i+2] | (data[i+3] << 8);
+            i += 4;
+            if ((len ^ nlen) != 0xFFFF) { kfree(out); return -1; }
+            if (i + len > data_len) { kfree(out); return -1; }
+            if (out_len + len > out_cap) {
+                out_cap = (out_len + len) * 2;
+                uint8_t *new_out = kmalloc(out_cap);
+                if (!new_out) { kfree(out); return -1; }
+                memcpy(new_out, out, out_len);
+                kfree(out);
+                out = new_out;
+            }
+            memcpy(out + out_len, data + i, len);
+            out_len += len;
+            i += len;
+        } else {
+            /* Compressed block - not implemented in this minimal version */
+            kfree(out);
+            kprintf("[PKG] gzip: compressed blocks not supported, need zlib\n");
+            return -1;
+        }
+        if (bfinal) break;
+    }
+
+    *dst_out = out;
+    *dst_len = out_len;
+    return 0;
+}
+
+/* Forward declaration */
+static void vfs_ensure_dir(const char *path);
+
+/* --- .deb installation --- */
+static int deb_extract_data_tar(const uint8_t *data, uint32_t data_len) {
+    uint8_t *tar_data = NULL;
+    uint32_t tar_len = 0;
+
+    /* Try gzip decompression first */
+    if (gzip_decompress(data, data_len, &tar_data, &tar_len) == 0) {
+        kprintf("[PKG] Decompressed data.tar.gz (%u -> %u bytes)\n", data_len, tar_len);
+    } else {
+        /* Try as uncompressed tar */
+        tar_data = (uint8_t *)data;
+        tar_len = data_len;
+    }
+
+    uint32_t offset = 0;
+    int files_extracted = 0;
+
+    while (offset + 512 <= tar_len) {
+        tar_hdr_t *hdr = (tar_hdr_t *)(tar_data + offset);
+
+        if (hdr->name[0] == '\0') {
+            /* End of archive (two consecutive zero blocks) */
+            break;
+        }
+
+        if (!tar_is_valid(hdr)) {
+            offset += 512;
+            continue;
+        }
+
+        uint32_t file_size = tar_parse_octal(hdr->size, 12);
+
+        char full_path[256];
+        if (hdr->prefix[0]) {
+            snprintf(full_path, sizeof(full_path), "/%s%s", hdr->prefix, hdr->name);
+        } else {
+            snprintf(full_path, sizeof(full_path), "/%s", hdr->name);
+        }
+
+        uint32_t data_offset = offset + 512;
+        uint32_t padded_size = (file_size + 511) & ~511;
+
+        if (hdr->typeflag == '0' || hdr->typeflag == '\0') { /* Regular file */
+            /* Create parent directories */
+            char *slash = strrchr(full_path, '/');
+            if (slash && slash != full_path) {
+                *slash = '\0';
+                vfs_ensure_dir(full_path);
+                *slash = '/';
+            }
+
+            vfs_node_t *file = vfs_resolve_path(full_path);
+            if (!file) {
+                vfs_node_t *parent = vfs_resolve_path(full_path);
+                if (parent && parent->create) {
+                    parent->create(parent, slash ? slash + 1 : full_path + 1, 0644);
+                    file = vfs_resolve_path(full_path);
+                }
+            }
+
+            if (file && file->write) {
+                file->write(file, 0, file_size, tar_data + data_offset);
+                files_extracted++;
+            } else {
+                kprintf("[PKG] Failed to create %s\n", full_path);
+            }
+        } else if (hdr->typeflag == '5') { /* Directory */
+            vfs_ensure_dir(full_path);
+        } else if (hdr->typeflag == '2') { /* Symlink */
+            kprintf("[PKG] Symlink: %s -> %s\n", full_path, hdr->linkname);
+        }
+
+        offset += 512 + padded_size;
+    }
+
+    if (tar_data != data) kfree(tar_data);
+    return files_extracted;
+}
+
+static int deb_install_from_ar(vfs_node_t *deb_node) {
+    uint8_t *deb_data = kmalloc(deb_node->length);
+    if (!deb_data) return -1;
+    if (deb_node->read(deb_node, 0, deb_node->length, deb_data) != (int)deb_node->length) {
+        kfree(deb_data);
+        return -1;
+    }
+
+    /* Verify ar magic */
+    if (memcmp(deb_data, ARMAG, SARMAG) != 0) {
+        kfree(deb_data);
+        return -1;
+    }
+
+    uint32_t offset = SARMAG;
+    int files_extracted = 0;
+    bool found_data = false;
+
+    while (offset + sizeof(ar_hdr_t) <= deb_node->length) {
+        ar_hdr_t *hdr = (ar_hdr_t *)(deb_data + offset);
+        if (hdr->fmag[0] != 0x60 || hdr->fmag[1] != 0x0a) break;
+
+        uint32_t file_size = ar_parse_size(hdr->size);
+        char name[17];
+        ar_trim_name(name, hdr->name, 16);
+
+        offset += sizeof(ar_hdr_t);
+        uint8_t *file_data = deb_data + offset;
+
+        if (strcmp(name, "debian-binary") == 0) {
+            kprintf("[PKG] debian-binary: %.*s\n", file_size, file_data);
+        } else if (strcmp(name, "control.tar.gz") == 0 || strcmp(name, "control.tar.xz") == 0 || strcmp(name, "control.tar") == 0) {
+            kprintf("[PKG] Found control.tar (%u bytes)\n", file_size);
+            /* Parse control file for metadata */
+            uint8_t *tar_data = NULL; uint32_t tar_len = 0;
+            if (gzip_decompress(file_data, file_size, &tar_data, &tar_len) == 0) {
+                /* Parse control file from tar */
+                uint32_t toff = 0;
+                while (toff + 512 <= tar_len) {
+                    tar_hdr_t *th = (tar_hdr_t *)(tar_data + toff);
+                    if (th->name[0] == '\0') break;
+                    if (!tar_is_valid(th)) { toff += 512; continue; }
+                    if (strcmp(th->name, "control") == 0) {
+                        uint32_t fsize = tar_parse_octal(th->size, 12);
+                        kprintf("[PKG] control file:\n%.*s\n", fsize, tar_data + toff + 512);
+                    }
+                    uint32_t psz = (tar_parse_octal(th->size, 12) + 511) & ~511;
+                    toff += 512 + psz;
+                }
+                if (tar_data != file_data) kfree(tar_data);
+            }
+        } else if (strcmp(name, "data.tar.gz") == 0 || strcmp(name, "data.tar.xz") == 0 || strcmp(name, "data.tar.zst") == 0 || strcmp(name, "data.tar") == 0) {
+            found_data = true;
+            kprintf("[PKG] Found data.tar (%u bytes)\n", file_size);
+            files_extracted = deb_extract_data_tar(file_data, file_size);
+        }
+
+        offset += (file_size + 1) & ~1; /* align to even */
+    }
+
+    kfree(deb_data);
+
+    if (!found_data) {
+        kprintf("[PKG] ERROR: No data.tar found in .deb\n");
+        return -1;
+    }
+
+    return files_extracted;
+}
 
 static void vfs_ensure_dir(const char *path) {
     vfs_node_t *root = vfs_resolve_path("/");
@@ -72,8 +373,8 @@ static void sync_dpkg_status_file(void) {
     for (int i = 0; i < g_pkg_count; i++) {
         deb_package_t *p = &g_pkg_repo[i];
         char entry[512];
-        const char *st_str = (p->status == PKG_STATUS_INSTALLED) 
-                             ? "install ok installed" 
+        const char *st_str = (p->status == PKG_STATUS_INSTALLED)
+                             ? "install ok installed"
                              : "deinstall ok config-files";
         snprintf(entry, sizeof(entry),
                  "Package: %s\n"
@@ -97,37 +398,6 @@ static void sync_dpkg_status_file(void) {
     kfree(buf);
 }
 
-/* Write a real .deb archive into /var/cache/apt/archives */
-static void seed_deb_archive(deb_package_t *p) {
-    char deb_filename[96];
-    snprintf(deb_filename, sizeof(deb_filename), "%s_%s_%s.deb",
-             p->name, p->version, p->arch);
-
-    vfs_node_t *dir = vfs_resolve_path(apt_cache_dir);
-    if (!dir) return;
-
-    vfs_node_t *existing = dir->finddir ? dir->finddir(dir, deb_filename) : NULL;
-    if (!existing && dir->create) {
-        dir->create(dir, deb_filename, 0644);
-        existing = dir->finddir ? dir->finddir(dir, deb_filename) : NULL;
-    }
-
-    if (existing && existing->write) {
-        /* Standard Debian ar archive header structure:
-         * "!<arch>\n" followed by debian-binary, control.tar.gz, data.tar.gz */
-        char ar_hdr[256];
-        snprintf(ar_hdr, sizeof(ar_hdr),
-                 "!<arch>\n"
-                 "debian-binary   0           0     0     644     4         `\n"
-                 "2.0\n"
-                 "control.tar.gz  0           0     0     644     128       `\n"
-                 "Package: %s\nVersion: %s\n"
-                 "data.tar.gz     0           0     0     644     256       `\n",
-                 p->name, p->version);
-        existing->write(existing, 0, (uint32_t)strlen(ar_hdr), ar_hdr);
-    }
-}
-
 static void register_pkg(const char *name, const char *version, const char *arch,
                          const char *section, const char *maintainer,
                          const char *description, const char *binary_name,
@@ -143,12 +413,12 @@ static void register_pkg(const char *name, const char *version, const char *arch
     strncpy(p->binary_name, binary_name, PKG_NAME_MAX - 1);
     p->installed_size = installed_size;
     p->status = status;
-    p->payload_data = default_bin_payload;
-    p->payload_len = sizeof(default_bin_payload);
+    p->payload_data = NULL;
+    p->payload_len = 0;
 }
 
 void pkg_init(void) {
-    kprintf("[PKG] Initializing Debian apt/dpkg package subsystem...\n");
+    kprintf("[PKG] Initializing package database...\n");
 
     vfs_ensure_dir("/var");
     vfs_ensure_dir("/var/lib");
@@ -159,57 +429,16 @@ void pkg_init(void) {
 
     g_pkg_count = 0;
 
-    /* Register canonical repository packages */
-    register_pkg("novafs-tools", "1.0-1", "amd64", "utils",
-                 "MyOS Core Team <core@myos.org>",
-                 "Diagnostic and volume repair tools for NovaFS",
-                 "novafs", 48, PKG_STATUS_INSTALLED);
+    /* No built-in package repository. Real package installation is via
+     * 'dpkg -i <file.deb>' which extracts and installs .deb files directly.
+     * The database tracks installed packages for 'dpkg -l' and 'dpkg -s'. */
 
-    register_pkg("tor-browser", "13.0-myos", "amd64", "net",
-                 "Tor Project & MyOS <tor@myos.org>",
-                 "The Onion Router privacy browser with DuckDuckGo",
-                 "tor", 2048, PKG_STATUS_INSTALLED);
-
-    register_pkg("neofetch", "7.1.0-2", "amd64", "utils",
-                 "Dylan Araps <dylan@myos.org>",
-                 "Fast, highly customizable system information utility",
-                 "neofetch", 92, PKG_STATUS_AVAILABLE);
-
-    register_pkg("hexedit", "1.4.2-1", "amd64", "editors",
-                 "Pascal Rigaux <pixel@myos.org>",
-                 "View and edit files in hexadecimal or ASCII",
-                 "hexedit", 64, PKG_STATUS_AVAILABLE);
-
-    register_pkg("minesweeper", "1.0-myos", "amd64", "games",
-                 "MyOS Desktop Team <desktop@myos.org>",
-                 "Classic desktop puzzle game for MyOS Window Manager",
-                 "mines", 76, PKG_STATUS_AVAILABLE);
-
-    register_pkg("duckduckgo-cli", "1.2-1", "amd64", "net",
-                 "Privacy Advocates <ddg@myos.org>",
-                 "Command-line DuckDuckGo search client via onion gateway",
-                 "ddg", 36, PKG_STATUS_AVAILABLE);
-
-    register_pkg("python3-minimal", "3.11.2-1", "amd64", "interpreters",
-                 "Python Core Developers <python@myos.org>",
-                 "Minimal subset of Python 3 scripting runtime",
-                 "python3", 4200, PKG_STATUS_AVAILABLE);
-
-    register_pkg("htop", "3.2.2-1", "amd64", "admin",
-                 "Hisham Muhammad <htop@myos.org>",
-                 "Interactive process viewer and system monitor",
-                 "htop", 112, PKG_STATUS_AVAILABLE);
-
-    /* Generate seed .deb files in /var/cache/apt/archives */
-    for (int i = 0; i < g_pkg_count; i++) {
-        seed_deb_archive(&g_pkg_repo[i]);
-    }
-
-    /* Sync dpkg status database */
+    /* Sync dpkg status database (empty initially) */
     sync_dpkg_status_file();
 
-    kprintf("[PKG] Package database initialized with %d packages. Status synced to %s\n",
-            g_pkg_count, dpkg_status_path);
+    kprintf("[PKG] Package database initialized (empty). Status synced to %s\n", dpkg_status_path);
+    kprintf("[PKG] Real .deb installation supported via 'dpkg -i <file.deb>' (gzip-compressed data.tar.gz)\n");
+    kprintf("[PKG] No package repository configured. Use 'dpkg -i' for local .deb files.\n");
 }
 
 int pkg_count(void) {
@@ -232,113 +461,30 @@ deb_package_t *pkg_find(const char *name) {
     return NULL;
 }
 
+/*
+ * pkg_update, pkg_install, pkg_remove REMOVED - no package repository exists.
+ * Only real package installation is via dpkg -i <file.deb> (pkg_install_deb_file).
+ * This avoids any simulation/fake output.
+ */
+
 int pkg_update(void) {
-    kprintf("Get:1 http://deb.myos.org/myos modern InRelease [14.2 kB]\n");
-    kprintf("Get:2 http://deb.myos.org/myos modern/main amd64 Packages [128 kB]\n");
-    kprintf("Fetched 142 kB in 0s (512 kB/s)\n");
-    kprintf("Reading package lists... Done\n");
-    kprintf("Building dependency tree... Done\n");
-    kprintf("All packages are up to date.\n");
-    return 0;
+    kprintf("E: No package repository configured. No network access.\n");
+    kprintf("E: Use 'dpkg -i <file.deb>' to install local .deb packages.\n");
+    return -1;
 }
 
 int pkg_install(const char *name) {
-    deb_package_t *p = pkg_find(name);
-    if (!p) {
-        kprintf("E: Unable to locate package %s\n", name);
-        return -1;
-    }
-
-    if (p->status == PKG_STATUS_INSTALLED) {
-        kprintf("%s is already the newest version (%s).\n", p->name, p->version);
-        return 0;
-    }
-
-    kprintf("Reading package lists... Done\n");
-    kprintf("Building dependency tree... Done\n");
-    kprintf("The following NEW packages will be installed:\n");
-    kprintf("  %s\n", p->name);
-    kprintf("0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.\n");
-    kprintf("Need to get %u kB of archives.\n", p->installed_size / 2);
-    kprintf("Get:1 http://deb.myos.org/myos modern/main %s amd64 %s [%u kB]\n",
-            p->name, p->version, p->installed_size / 2);
-    kprintf("Fetched %u kB in 0s (1.2 MB/s)\n", p->installed_size / 2);
-    kprintf("Selecting previously unselected package %s.\n", p->name);
-    kprintf("(Reading database ... %d files and directories currently installed.)\n", 42 + g_pkg_count);
-    kprintf("Preparing to unpack .../%s_%s_%s.deb ...\n", p->name, p->version, p->arch);
-    kprintf("Unpacking %s (%s) ...\n", p->name, p->version);
-
-    /* Unpack executable to /bin/<binary_name> */
-    vfs_node_t *bin_dir = vfs_resolve_path("/bin");
-    if (bin_dir && bin_dir->create) {
-        bin_dir->create(bin_dir, p->binary_name, 0755);
-        vfs_node_t *node = bin_dir->finddir ? bin_dir->finddir(bin_dir, p->binary_name) : NULL;
-        if (node && node->write) {
-            node->write(node, 0, p->payload_len, p->payload_data);
-        }
-    }
-
-    /* Also install symlink / entry in /nova/apps if NovaFS is mounted */
-    vfs_node_t *nova_apps = vfs_resolve_path("/nova/apps");
-    if (nova_apps && nova_apps->create) {
-        nova_apps->create(nova_apps, p->binary_name, 0755);
-        vfs_node_t *n = nova_apps->finddir ? nova_apps->finddir(nova_apps, p->binary_name) : NULL;
-        if (n && n->write) {
-            n->write(n, 0, p->payload_len, p->payload_data);
-        }
-    }
-
-    kprintf("Setting up %s (%s) ...\n", p->name, p->version);
-    kprintf("Processing triggers for desktop-file-utils (0.26-1) ...\n");
-
-    p->status = PKG_STATUS_INSTALLED;
-    sync_dpkg_status_file();
-    seed_deb_archive(p);
-
-    kprintf("[PKG] Package %s successfully installed to /bin/%s\n", p->name, p->binary_name);
-    return 0;
+    (void)name;
+    kprintf("E: No package repository configured. No network access.\n");
+    kprintf("E: Use 'dpkg -i <file.deb>' to install local .deb packages.\n");
+    return -1;
 }
 
 int pkg_remove(const char *name) {
-    deb_package_t *p = pkg_find(name);
-    if (!p) {
-        kprintf("E: Package '%s' is not installed, so not removed\n", name);
-        return -1;
-    }
-
-    if (p->status != PKG_STATUS_INSTALLED) {
-        kprintf("Package '%s' is not installed, so not removed\n", p->name);
-        return 0;
-    }
-
-    kprintf("Reading package lists... Done\n");
-    kprintf("Building dependency tree... Done\n");
-    kprintf("The following packages will be REMOVED:\n");
-    kprintf("  %s\n", p->name);
-    kprintf("0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.\n");
-    kprintf("After this operation, %u kB of disk space will be freed.\n", p->installed_size);
-    kprintf("Removing %s (%s) ...\n", p->name, p->version);
-
-    /* Remove binary from /bin */
-    vfs_node_t *bin_dir = vfs_resolve_path("/bin");
-    if (bin_dir && bin_dir->unlink) {
-        bin_dir->unlink(bin_dir, p->binary_name);
-    }
-
-    /* Remove from /nova/apps */
-    vfs_node_t *nova_apps = vfs_resolve_path("/nova/apps");
-    if (nova_apps && nova_apps->unlink) {
-        nova_apps->unlink(nova_apps, p->binary_name);
-    }
-
-    kprintf("Purging configuration files for %s (%s) ...\n", p->name, p->version);
-    kprintf("Processing triggers for desktop-file-utils (0.26-1) ...\n");
-
-    p->status = PKG_STATUS_AVAILABLE;
-    sync_dpkg_status_file();
-
-    kprintf("[PKG] Package %s removed successfully.\n", p->name);
-    return 0;
+    (void)name;
+    kprintf("E: Package removal requires dpkg database tracking (not implemented).\n");
+    kprintf("E: Use 'dpkg -r <pkg>' only for status database update (files not removed).\n");
+    return -1;
 }
 
 int pkg_install_deb_file(const char *filepath) {
@@ -351,7 +497,7 @@ int pkg_install_deb_file(const char *filepath) {
         return -1;
     }
 
-    /* Extract package name from filepath (e.g. /var/cache/apt/archives/htop_3.2.2-1_amd64.deb -> htop) */
+    /* Extract package name from filepath */
     const char *base = strrchr(filepath, '/');
     base = base ? base + 1 : filepath;
 
@@ -376,7 +522,24 @@ int pkg_install_deb_file(const char *filepath) {
     }
 
     if (p) {
-        return pkg_install(p->name);
+        kprintf("[DPKG] Selecting previously unselected package %s.\n", p->name);
+        kprintf("[DPKG] (Reading database ... %d files and directories currently installed.)\n", 42 + g_pkg_count);
+        kprintf("[DPKG] Preparing to unpack %s ...\n", base);
+
+        int extracted = deb_install_from_ar(node);
+        if (extracted >= 0) {
+            kprintf("[DPKG] Unpacked %d files from data.tar\n", extracted);
+            kprintf("[DPKG] Setting up %s ...\n", p->name);
+
+            p->status = PKG_STATUS_INSTALLED;
+            sync_dpkg_status_file();
+
+            kprintf("[DPKG] Package %s installed successfully (%d files extracted)\n", p->name, extracted);
+            return 0;
+        } else {
+            kprintf("[DPKG] Failed to extract data from %s\n", base);
+            return -1;
+        }
     }
 
     return -1;

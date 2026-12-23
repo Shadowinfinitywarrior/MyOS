@@ -36,6 +36,7 @@
 #define SYS_SHUTDOWN 30
 #define SYS_MEMINFO  31
 #define SYS_READDIR  32
+#define SYS_LSEEK    33
 #define SYS_GUI_CREATE_SURFACE 40
 #define SYS_GUI_BLIT_SURFACE   41
 #define SYS_GUI_INVALIDATE     42
@@ -135,6 +136,7 @@
 #define SYS_FILE_DELETE     118
 #define SYS_FILE_LIST       119
 #define SYS_FILE_INFO       120
+#define SYS_DMESG           121
 
 /* Professional ABI Versioning & Extended Subsystems */
 #define ABI_VERSION_MAJOR 1
@@ -153,6 +155,38 @@
 #define SYS_DLOPEN         112
 #define SYS_DLSYM          113
 #define SYS_DLCLOSE        114
+
+/* Section D: processes, scheduling, signals, threads, sync, limits (150-177).
+ * SYS_SIGACTION (100), SYS_SIGPROCMASK (102) and SYS_SIGRETURN (101) already
+ * exist and are reused. */
+#define SYS_NICE           150
+#define SYS_GETPRIORITY    151
+#define SYS_SETPRIORITY    152
+#define SYS_SIGSUSPEND     153
+#define SYS_SIGTIMEDWAIT   154
+#define SYS_SETPGID        155
+#define SYS_GETPGRP        156
+#define SYS_SETSID         157
+#define SYS_GETSID         158
+#define SYS_KILLPG         159
+#define SYS_WAITPID        160
+#define SYS_CLONE          161   /* thread creation */
+#define SYS_SET_TLS        162
+#define SYS_SEM_INIT       163
+#define SYS_SEM_WAIT       164
+#define SYS_SEM_POST       165
+#define SYS_SEM_DESTROY    166
+#define SYS_COND_INIT      167
+#define SYS_COND_WAIT      168
+#define SYS_COND_SIGNAL    169
+#define SYS_COND_BROADCAST 170
+#define SYS_FUTEX          171   /* futex(wait/wake) */
+#define SYS_GETRLIMIT      172
+#define SYS_SETRLIMIT      173
+#define SYS_SCHED_SETAFFINITY 174
+#define SYS_SCHED_GETAFFINITY 175
+#define SYS_SET_THREAD_AREA  176  /* set FS base (TLS) */
+#define SYS_CPUTIME        177   /* D10 accounting readout */
 
 #define NUM_SYSCALLS 256
 

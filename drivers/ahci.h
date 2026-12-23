@@ -49,6 +49,7 @@ typedef struct ahci_cmd_table {
 } PACKED ahci_cmd_table_t;
 
 void ahci_init(uint32_t mmio_base);
+int  ahci_probe(void);
 int ahci_read(int port, uint32_t lba, uint32_t count, void *buf);
 int ahci_write(int port, uint32_t lba, uint32_t count, const void *buf);
 int ahci_get_port_count(void);

@@ -23,6 +23,7 @@ typedef struct mmap_region {
     uint32_t             flags;
     int                  fd;
     uint64_t             offset;
+    process_t           *owner;   /* regions are per-address-space */
     struct mmap_region  *next;
 } mmap_region_t;
 
@@ -31,6 +32,9 @@ void  *sys_mmap(process_t *proc, uint64_t addr, uint64_t length,
                 uint32_t prot, uint32_t flags, int fd, uint64_t offset);
 int    sys_munmap(process_t *proc, uint64_t addr, uint64_t length);
 int    sys_mprotect(process_t *proc, uint64_t addr, uint64_t length, uint32_t prot);
+void   mmap_cleanup_process(process_t *proc);
+void   mmap_clone_process(process_t *src, process_t *dst);
+void   mmap_remove_range(process_t *proc, uint64_t start, uint64_t end);
 
 /* Get shmid from file descriptor (used by syscall_mmap) */
 int get_shmid_from_fd(process_t *proc, int fd);

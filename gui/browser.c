@@ -36,11 +36,15 @@
 #define BR_WHEEL_STEP  40
 #define BR_BTN         26
 #define BR_FETCH_CAP   65536
-#define BR_START_URL   "/nova/index.html"
+#define BR_START_URL   "about:home"
 
-/* Fetch layer (Phase 6 M4): resolve a URL into a caller buffer. Returns 0 and
- * fills *out_len on success, negative on failure. */
-extern int nsfetch_load(const char *url, char *buf, int cap, int *out_len);
+/* Fetch layer (gui/nsfetch.c): resolve a URL into a caller buffer. Returns true
+ * and fills *out_len on success, false on failure. */
+extern bool nsfetch_load(const char *url, char *buf, int cap, int *out_len);
+extern const char *nsfetch_last_error(void);
+extern int nsfetch_blocked_count(void);
+extern bool nsfetch_adblock_enabled(void);
+extern void nsfetch_set_adblock(bool enabled);
 
 static void browser_paint(wm_window_t *w, surface_t *s, const rect_t *client);
 
@@ -247,7 +251,8 @@ static void br_load(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
         } else {
             int flen = 0;
             if (!nsfetch_load(t->url, fbuf, BR_FETCH_CAP, &flen)) {
-                br_copy(err, BR_STATUS_LEN, "Cannot open that file");
+                const char *e = nsfetch_last_error();
+                br_copy(err, BR_STATUS_LEN, (e && e[0]) ? e : "Cannot open that file");
             } else if (flen <= 0 || flen > BR_FETCH_CAP) {
                 br_copy(err, BR_STATUS_LEN, "Empty response");
             } else {
@@ -262,9 +267,9 @@ static void br_load(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
             br_copy(err, BR_STATUS_LEN, "Out of memory fetching the page");
         } else {
             int len = 0;
-            int rc = nsfetch_load(t->url, buf, BR_FETCH_CAP, &len);
-            if (rc != 0) {
-                br_copy(err, BR_STATUS_LEN, "Fetch failed");
+            if (!nsfetch_load(t->url, buf, BR_FETCH_CAP, &len)) {
+                const char *e = nsfetch_last_error();
+                br_copy(err, BR_STATUS_LEN, (e && e[0]) ? e : "Fetch failed");
             } else if (len <= 0 || len > BR_FETCH_CAP) {
                 br_copy(err, BR_STATUS_LEN, "Empty response");
             } else {
@@ -305,6 +310,44 @@ static void br_load(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
     wm_invalidate(w);
 }
 
+static void br_resolve_url(const char *base, const char *href, char *out, int cap) {
+    if (!href || !href[0]) { out[0] = '\0'; return; }
+    if (strncmp(href, "http://", 7) == 0 || strncmp(href, "https://", 8) == 0 ||
+        strncmp(href, "about:", 6) == 0 || strncmp(href, "file:", 5) == 0) {
+        br_copy(out, cap, href);
+        return;
+    }
+    if (href[0] == '/') {
+        if (base && strncmp(base, "http://", 7) == 0) {
+            const char *slash = base + 7;
+            while (*slash && *slash != '/') slash++;
+            int hlen = (int)(slash - base);
+            if (hlen < cap - 1) {
+                memcpy(out, base, (size_t)hlen);
+                br_copy(out + hlen, cap - hlen, href);
+                return;
+            }
+        }
+        br_copy(out, cap, href);
+        return;
+    }
+    if (base && (base[0] == '/' || strncmp(base, "http://", 7) == 0)) {
+        const char *last_slash = NULL;
+        for (const char *p = base; *p; p++) {
+            if (*p == '/') last_slash = p;
+        }
+        if (last_slash && last_slash >= base + (strncmp(base, "http://", 7) == 0 ? 7 : 0)) {
+            int dlen = (int)(last_slash - base + 1);
+            if (dlen < cap - 1) {
+                memcpy(out, base, (size_t)dlen);
+                br_copy(out + dlen, cap - dlen, href);
+                return;
+            }
+        }
+    }
+    br_copy(out, cap, href);
+}
+
 static void br_go(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
                   bool push_hist) {
     if (!t) return;
@@ -313,7 +356,9 @@ static void br_go(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
         br_invalidate();
         return;
     }
-    br_load(w, st, t, url, push_hist);
+    char resolved[BR_URL_LEN];
+    br_resolve_url(t->url, url, resolved, sizeof(resolved));
+    br_load(w, st, t, resolved, push_hist);
 }
 
 static void br_go_back(wm_window_t *w, br_win_t *st, br_tab_t *t) {
@@ -743,10 +788,21 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
 
     if (e->type == EV_MOUSE_MOVE) {
         int hit = br_hit(&G, e->x, e->y);
-        if (hit != st->hover) {
-            st->hover = hit;
-            wm_invalidate(w);
+        bool dirty = (hit != st->hover);
+        st->hover = hit;
+        if (hit == BR_HIT_PAGE && t && t->page) {
+            const char *href = ns_page_link_at(t->page, e->x - G.viewport.x,
+                                               e->y - G.viewport.y + t->scroll_y);
+            const char *want = (href && href[0]) ? href : t->url;
+            if (strcmp(t->status, want) != 0) {
+                br_set_status(t, want);
+                dirty = true;
+            }
+        } else if (t && strcmp(t->status, t->url) != 0 && !t->loading && !t->error) {
+            br_set_status(t, t->url);
+            dirty = true;
         }
+        if (dirty) wm_invalidate(w);
         return false;
     }
 
@@ -1063,4 +1119,27 @@ void app_open_browser_url(const char *url) {
     if (!g_br_win || !g_br || !br_alive(g_br_win) || !url || !url[0]) return;
     br_tab_t *t = br_tab(g_br);
     if (t) br_go(g_br_win, g_br, t, url, true);
+}
+
+void app_browser_tick(void) {
+    if (!br_alive(g_br_win) || !g_br) return;
+    br_tab_t *t = br_tab(g_br);
+    if (!t || t->loading || strncmp(t->url, "about:", 6) != 0) return;
+
+    char *buf = (char *)kmalloc(BR_FETCH_CAP);
+    if (!buf) return;
+    int len = 0;
+    if (nsfetch_load(t->url, buf, BR_FETCH_CAP, &len) && len > 0) {
+        ns_page_t *page = ns_page_parse(buf, (size_t)len, g_br->view_w);
+        if (page) {
+            int saved_scroll = t->scroll_y;
+            if (t->page) ns_page_free(t->page);
+            t->page = page;
+            t->content_h = ns_page_height(page);
+            t->scroll_y = saved_scroll;
+            br_tab_clamp(t, g_br->view_h);
+            wm_invalidate(g_br_win);
+        }
+    }
+    kfree(buf);
 }

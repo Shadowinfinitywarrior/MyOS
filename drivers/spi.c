@@ -1,5 +1,5 @@
 #include "spi.h"
-#include <lib/printf.h>
+#include <printf.h>
 
 static spi_bus_t bus;
 
@@ -12,5 +12,8 @@ int spi_init(void) {
 }
 
 int spi_transfer(uint8_t *tx, uint8_t *rx, size_t len) {
+    (void)tx;
+    (void)rx;
+    (void)len;
     return -1;
 }

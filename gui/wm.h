@@ -19,7 +19,8 @@
 #define WM_MAX_WINDOWS  16
 #define WM_TITLEBAR_H    30
 #define WM_BORDER_W       1
-#define WM_SHADOW_PAD    10
+#define WM_SHADOW_PAD    22
+#define WM_RADIUS        12
 #define WM_MIN_W        240
 #define WM_MIN_H        120
 #define WM_TITLE_MAX     64
@@ -46,6 +47,17 @@ typedef enum {
     EDGE_N, EDGE_S, EDGE_E, EDGE_W,
     EDGE_NE, EDGE_NW, EDGE_SE, EDGE_SW
 } wm_edge_t;
+
+/* Window animation kinds. Animations are visual-only: w->frame always holds
+ * the logical (final) geometry; the anim rects interpolate what is drawn. */
+typedef enum {
+    WM_ANIM_NONE = 0,
+    WM_ANIM_OPEN,        /* spawn: grow + fade in                      */
+    WM_ANIM_CLOSE,       /* dismiss: shrink + fade out, then destroy  */
+    WM_ANIM_MINIMIZE,    /* dock: shrink toward the dock icon         */
+    WM_ANIM_RESTORE,     /* undock: grow back from the dock icon      */
+    WM_ANIM_GEOMETRY     /* maximize/snap/tile rect morph             */
+} wm_anim_kind_t;
 
 struct wm_window;
 
@@ -80,6 +92,17 @@ typedef struct wm_window {
     /* Cached painting state so we only repaint when something changed. */
     uint32_t    last_revision;
     bool        dirty;
+    bool        decor_only;    /* redraw chrome only, skip client paint  */
+
+    /* Visual animation state (see wm_anim_kind_t). */
+    int         anim;
+    uint32_t    anim_start;
+    uint32_t    anim_dur;
+    rect_t      anim_from, anim_to;
+    int         anim_alpha_from, anim_alpha_to;
+    bool        anim_pending_destroy;
+    rect_t      last_visual;   /* last presented visual rect, for damage */
+    bool        last_visual_valid;
 
     struct wm_window *next;    /* creation order, for taskbar listing  */
 } wm_window_t;
@@ -93,6 +116,8 @@ void      wm_destroy(wm_window_t *w);
 void      wm_close(wm_window_t *w);
 void      wm_focus(wm_window_t *w);
 void      wm_invalidate(wm_window_t *w);
+void      wm_minimize(wm_window_t *w);   /* animated dock transition   */
+void      wm_restore(wm_window_t *w);    /* animated undock transition */
 void      wm_invalidate_all(void);
 void      wm_raise(wm_window_t *w);
 

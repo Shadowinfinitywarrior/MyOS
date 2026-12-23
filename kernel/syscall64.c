@@ -1,5 +1,7 @@
 #include "../lib/printf.h"
 #include "../include/system.h"
+#include "smp.h"
+#include "apic.h"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
 
@@ -20,14 +22,22 @@ extern void serial_printf(const char *fmt, ...);
 /* SYSCALL entry point (context_switch.asm). */
 extern void syscall_entry64(void);
 
-/* Per-CPU SYSCALL data.  Kept in plain (absolute-address) memory rather than
- * a GS-relative cell: this kernel observed that WRMSR to IA32_GS_BASE does
- * not update the active %gs segment base here, so gs:0 addressing is not
- * reliable.  syscall_cpu[0] = kernel stack top; [1..4] = entry scratch. */
-uint64_t syscall_cpu[8] __attribute__((aligned(16)));
+#include "spinlock.h"
+
+/* Per-CPU SYSCALL data.  syscall_cpu[cpu][0] = kernel stack top (written by
+ * the scheduler on that CPU); [1..4] = entry scratch filled by
+ * syscall_entry64.  The entry prologue is serialized by syscall_entry_lock
+ * because the APIC-id discovery (CPUID) clobbers registers whose user values
+ * must be stashed first; GS-relative addressing is not reliable in this
+ * kernel, so a fixed lock + absolute cells are used instead. */
+uint64_t syscall_cpu[MAX_CPUS][8] __attribute__((aligned(16)));
+spinlock_t syscall_entry_lock = SPINLOCK_INIT;
+uint64_t syscall_entry_stash[8];
 
 void syscall_set_kernel_stack(uintptr_t stack_top) {
-    syscall_cpu[0] = stack_top;
+    uint32_t cpu = apic_get_id();
+    if (cpu >= MAX_CPUS) cpu = 0;
+    syscall_cpu[cpu][0] = stack_top;
 }
 
 static inline void wrmsr(uint32_t msr, uint64_t value) {

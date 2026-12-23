@@ -18,6 +18,7 @@ typedef struct term_window {
     /* Blink phase for the cursor. */
     uint32_t     blink_tick;
     bool         cursor_on;
+    bool         caret_underline;  /* underline caret instead of block */
     int          scroll_top;   /* first visible row (for scrollback) */
 
     /* Text selection. Anchor is where the drag/Shift started, head is the
@@ -25,6 +26,7 @@ typedef struct term_window {
      * scrolling. sel_on is cleared whenever a key is not a selection key. */
     bool         sel_on;
     bool         sel_drag;
+    bool         follow;       /* view sticks to the live bottom of the grid */
     int          sel_ar, sel_ac;
     int          sel_hr, sel_hc;
 } term_window_t;
@@ -33,6 +35,10 @@ wm_window_t *term_open(const char *title);
 void         term_attach(wm_window_t *w, vtty_t *vty);
 vtty_t      *term_vty_of(wm_window_t *w);
 void         term_notify_dirty(wm_window_t *w);
+
+/* Caret shape: block (default) or underline. Applies to every terminal. */
+void         term_set_caret_underline(bool on);
+bool         term_caret_underline(void);
 
 /* Launch the real ring-3 shell into a new terminal window. */
 wm_window_t *term_open_shell(void);

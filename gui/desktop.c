@@ -1,4 +1,5 @@
 #include "desktop.h"
+#include "browser.h"
 #include "theme.h"
 #include "text.h"
 #include "util.h"
@@ -30,7 +31,7 @@
 #include "../drivers/speaker.h"
 #include "../kernel/power_net.h"
 #include "../kernel/acpi.h"
-#include "../include/rust_gui.h"
+#include "../include/c_gui.h"
 #include "icons_baked.h"
 
 
@@ -81,16 +82,82 @@ static bool        meta_held;
 static bool        meta_consumed;
 static int         hit_lock_x0 = 0, hit_lock_x1 = 0;
 
-/* Notification toast state */
+/* Pointer position, tracked for hover-paused toasts. -1 = not on screen. */
+static int ptr_x = -1, ptr_y = -1;
+
+/* Top-bar control ids for hover/pressed feedback (draw order == hit order). */
+#define TB_LAUNCHER 0
+#define TB_CLOCK    1
+#define TB_USER     2
+#define TB_VOL      3
+#define TB_BELL     4
+#define TB_BATT     5
+#define TB_NET      6
+#define TB_LOCK     7
+static int topbar_hot = -1;
+static int topbar_pressed = -1;
+static int dock_pressed = -1;
+
+/* Notification toasts: a short stack, newest on top, each auto-dismissing
+ * after TOAST_MS. A toast under the pointer pauses its timer until the
+ * pointer leaves, so long messages can be read without racing the dismiss. */
+#define TOAST_MAX  3
+#define TOAST_W    290
+#define TOAST_H    62
+#define TOAST_GAP  8
+#define TOAST_MS   4000
+
 typedef struct {
     char     title[32];
     char     msg[64];
     color_t  accent;
-    uint32_t expire_s;
+    uint32_t expire_ms;
+    int      remain_ms;    /* time left while hover-paused */
+    bool     paused;
     bool     active;
 } desktop_toast_t;
 
-static desktop_toast_t current_toast = { "", "", 0, 0, false };
+static desktop_toast_t toasts[TOAST_MAX];
+static int toast_count;
+
+static rect_t toast_rect(int i) {
+    rect_t r = { scr_w - TOAST_W - 16, topbar_h + 12 + i * (TOAST_H + TOAST_GAP),
+                 TOAST_W, TOAST_H };
+    return r;
+}
+
+static void toast_drop(int i) {
+    if (i < 0 || i >= toast_count) return;
+    rect_t r = toast_rect(i);
+    fb_add_damage(r.x - 2, r.y - 2, r.w + 6, r.h + 6);
+    for (int k = i; k < toast_count - 1; k++) toasts[k] = toasts[k + 1];
+    toast_count--;
+}
+
+/* Advance toast timers; hover pauses the timer of the toast under the
+ * pointer. Compact the stack when one expires or is dismissed. */
+static void toast_update(void) {
+    uint32_t now = timer_get_ms();
+    int i = 0;
+    while (i < toast_count) {
+        desktop_toast_t *t = &toasts[i];
+        rect_t r = toast_rect(i);
+        bool hov = (ptr_x >= 0 && rect_contains_point(&r, ptr_x, ptr_y));
+        if (hov && !t->paused) {
+            t->paused = true;
+            t->remain_ms = (int)(t->expire_ms - now);
+            if (t->remain_ms < 0) t->remain_ms = 0;
+        } else if (!hov && t->paused) {
+            t->paused = false;
+            t->expire_ms = now + (uint32_t)t->remain_ms;
+        }
+        if (!t->paused && now >= t->expire_ms) {
+            toast_drop(i);
+            continue;
+        }
+        i++;
+    }
+}
 
 /* ---- Notification center history (ring buffer) -------------------------- */
 
@@ -380,7 +447,9 @@ int desktop_workarea_bottom(void) { return workarea_bottom; }
 /* ---- app registry -------------------------------------------------------- */
 
 static void launch_terminal(void)   { term_open_shell(); }
-static void launch_browser(void)    { app_open_browser(); }
+static void launch_browser(void) {
+    app_open_browser();
+}
 static void launch_files(void)      { app_open_files(); }
 static void launch_editor(void)     { app_open_editor(); }
 static void launch_calculator(void) { app_open_calculator(); }
@@ -481,6 +550,9 @@ static app_entry_t apps[] = {
     { "Disk",       "Storage usage per folder",  app_open_diskusage, icon_files,     NULL },
     { "Packages",   "Package manager",           app_open_packagemanager, icon_settings, NULL },
     { "Images",     "Picture viewer",            app_open_imageviewer, icon_editor,  NULL },
+    { "Calendar",   "Dates & events",            app_open_calendar,    icon_editor,  NULL },
+    { "Network",    "Connections & status",      app_open_network,     icon_browser, NULL },
+    { "Power",      "Battery & charging",        app_open_power,       icon_settings, NULL },
     /* Phase 5 games (Games category in the Start menu) */
     { "Snake",       "Game - arcade snake",         launch_game_snake,      icon_about,    NULL },
     { "Tetris",      "Game - falling blocks",       launch_game_tetris,     icon_about,    NULL },
@@ -512,11 +584,37 @@ static void desktop_after_launch(void) {
     fb_add_damage(dock_x - 6, dock_y - 6, dock_w + 12, dock_h + 12);
 }
 
+/* Case-insensitive substring test so launch names don't have to match the
+ * table's capitalisation ("MyOS Terminal" vs "Terminal"). */
+static bool app_name_matches(const char *app_name, const char *want) {
+    if (!app_name || !want) return false;
+    for (const char *a = app_name; *a; a++) {
+        const char *p = a, *q = want;
+        while (*p && *q) {
+            char pc = (*p >= 'A' && *p <= 'Z') ? (char)(*p + 32) : *p;
+            char qc = (*q >= 'A' && *q <= 'Z') ? (char)(*q + 32) : *q;
+            if (pc != qc) break;
+            p++; q++;
+        }
+        if (!*q) return true;
+    }
+    return false;
+}
+
 bool desktop_launch(const char *name) {
     if (!name) return false;
     kprintf("[DBG] launch %s\n", name);
     for (int i = 0; i < APP_COUNT; i++) {
         if (strcmp(apps[i].name, name) == 0) {
+            apps[i].launch();
+            desktop_after_launch();
+            return true;
+        }
+    }
+    /* Substring pass: dock labels, the debug console and user typing all
+     * reach this with names that only approximate the table. */
+    for (int i = 0; i < APP_COUNT; i++) {
+        if (app_name_matches(apps[i].name, name)) {
             apps[i].launch();
             desktop_after_launch();
             return true;
@@ -586,6 +684,7 @@ bool desktop_launch(const char *name) {
 /* ---- wallpaper ----------------------------------------------------------- */
 
 static surface_t *wallpaper_surf;
+uint32_t desktop_wallpaper_epoch;   /* bumped on every wallpaper repaint */
 
 /* The full-screen wallpaper surface costs 5.8 MB of ARGB at 1600x900 — far
  * too much to take from the 16 MB kernel heap (the browser's page parser
@@ -686,6 +785,14 @@ static void apply_orb(uint32_t *p, int stride, int w, int water_y,
 }
 
 static void draw_wallpaper(void) {
+    if (scr_w <= 0 || scr_h <= 0) {
+        static bool warned_zero;
+        if (!warned_zero) {
+            warned_zero = true;
+            kprintf("[WALLPAPER] screen size is %dx%d; skipping paint\n", scr_w, scr_h);
+        }
+        return;
+    }
     if (!wallpaper_surf) {
         if (wallpaper_storage_alloc(scr_w, scr_h)) {
             wallpaper_storage.pixels = (uint32_t *)(uintptr_t)WALLPAPER_VA;
@@ -725,7 +832,9 @@ static void draw_wallpaper(void) {
         for (int x = 0; x < scr_w; x++) row[x] = c;
     }
 
-    /* 2. Ambient nebula orbs (bounded to their circles) */
+    /* 2. Ambient nebula orbs, tinted per wallpaper theme so the sky reads as
+     * one designed palette instead of one fixed violet (still bounded to
+     * their circles, so the sky gradient cost is unchanged). */
     int orb1_cx = (scr_w * 76) / 100;
     int orb1_cy = (scr_h * 24) / 100;
     int orb1_rad = 145;
@@ -734,8 +843,15 @@ static void draw_wallpaper(void) {
     int orb2_cy = (scr_h * 48) / 100;
     int orb2_rad = 135;
 
-    apply_orb(p, stride, scr_w, water_y, orb1_cx, orb1_cy, orb1_rad, 135, 35, 160);
-    apply_orb(p, stride, scr_w, water_y, orb2_cx, orb2_cy, orb2_rad, 25, 125, 170);
+    int o1r, o1g, o1b, o2r, o2g, o2b;
+    switch (current_theme_id) {
+        case 1:  o1r = 30;  o1g = 120; o1b = 90;  o2r = 20;  o2g = 140; o2b = 130; break; /* emerald   */
+        case 2:  o1r = 200; o1g = 110; o1b = 30;  o2r = 170; o2g = 80;  o2b = 40;  break; /* amber     */
+        case 3:  o1r = 190; o1g = 30;  o1b = 140; o2r = 30;  o2g = 120; o2b = 200; break; /* cyberpunk */
+        default: o1r = 135; o1g = 35;  o1b = 160; o2r = 25;  o2g = 125; o2b = 170; break; /* midnight  */
+    }
+    apply_orb(p, stride, scr_w, water_y, orb1_cx, orb1_cy, orb1_rad, o1r, o1g, o1b);
+    apply_orb(p, stride, scr_w, water_y, orb2_cx, orb2_cy, orb2_rad, o2r, o2g, o2b);
 
     /* 2. Moon & Celestial Aura */
     int aura_rad = 85;
@@ -835,6 +951,28 @@ static void draw_wallpaper(void) {
         }
     }
 
+    /* Horizon glow: a short vertical gradient where the ridge meets the lake so
+     * the waterline reads as light on water instead of a hard cut. One bounded
+     * pass over ~26 rows - the wallpaper is still drawn only when it changes. */
+    {
+        int gr = 200, gg = 220, gb = 255;
+        if (current_theme_id == 2) { gr = 255; gg = 214; gb = 160; }  /* amber: warm */
+        int glow_h = 26;
+        int gy0 = water_y - glow_h;
+        if (gy0 < 0) gy0 = 0;
+        for (int y = gy0; y < water_y; y++) {
+            uint32_t a = (uint32_t)((y - gy0) * 90 / glow_h);   /* 0 → horizon */
+            uint32_t *row = p + (size_t)y * (size_t)stride;
+            for (int x = 0; x < scr_w; x++) {
+                uint32_t cur = row[x];
+                uint32_t rr = ((cur >> 16) & 0xFF) * (255 - a) + (uint32_t)gr * a;
+                uint32_t rg = ((cur >> 8) & 0xFF) * (255 - a) + (uint32_t)gg * a;
+                uint32_t rb = (cur & 0xFF) * (255 - a) + (uint32_t)gb * a;
+                row[x] = ((rr / 255) << 16) | ((rg / 255) << 8) | (rb / 255);
+            }
+        }
+    }
+
     /* 5. Alpine Lake with Moon & Mountain Reflection */
     for (int y = water_y; y < scr_h; y++) {
         int dy = y - water_y;
@@ -882,6 +1020,7 @@ static void draw_wallpaper(void) {
     }
 
     wallpaper_done = true;
+    desktop_wallpaper_epoch++;
 }
 
 static void blit_wallpaper(uint32_t *bb, int stride) {
@@ -889,6 +1028,12 @@ static void blit_wallpaper(uint32_t *bb, int stride) {
     blit_copy_offset(bb, stride * 4, 0, 0,
                      wallpaper_surf->pixels, wallpaper_surf->pitch, 0, 0,
                      scr_w, scr_h);
+}
+
+/* Repaint the wallpaper into an arbitrary back buffer (used by the login
+ * screen when its full-screen cache is unavailable). */
+void desktop_paint_wallpaper(uint32_t *bb, int stride) {
+    blit_wallpaper(bb, stride);
 }
 
 /* ---- drawing helpers on the back buffer ---------------------------------- */
@@ -1143,32 +1288,61 @@ static void draw_app_tile(uint32_t *bb, int stride, int x, int y, int size, int 
 
 void desktop_show_notification(const char *title, const char *msg, color_t accent) {
     if (!title || !msg) return;
-    ui_strcpy(current_toast.title, sizeof(current_toast.title), title);
-    ui_strcpy(current_toast.msg, sizeof(current_toast.msg), msg);
-    current_toast.accent = accent;
-    current_toast.expire_s = timer_get_seconds() + 4; /* Display for 4 seconds */
-    current_toast.active = true;
+    desktop_toast_t t;
+    ui_strcpy(t.title, sizeof(t.title), title);
+    ui_strcpy(t.msg, sizeof(t.msg), msg);
+    t.accent = accent;
+    t.expire_ms = timer_get_ms() + TOAST_MS;
+    t.remain_ms = TOAST_MS;
+    t.paused = false;
+    t.active = true;
+    if (toast_count >= TOAST_MAX) toast_drop(0);   /* stack full: oldest goes */
+    toasts[toast_count++] = t;
     speaker_play_chime();
     notif_append(title, msg, accent);
-    fb_add_damage(scr_w - 320, 40, 310, 80);
+    rect_t r = toast_rect(toast_count - 1);
+    fb_add_damage(r.x - 2, r.y - 2, r.w + 6, r.h + 6);
 }
 
 static void draw_notifications(uint32_t *bb, int stride) {
-    /* The notification center lists the same entries, so the live toast steps
+    /* The notification center lists the same entries, so the live toasts step
      * aside while it is open. */
     if (notif_center_open) return;
-    if (!current_toast.active) return;
-    uint32_t now = timer_get_seconds();
-    if (now >= current_toast.expire_s) {
-        current_toast.active = false;
-        fb_add_damage(scr_w - 320, 40, 310, 80);
-        return;
+    for (int i = 0; i < toast_count; i++) {
+        rect_t r = toast_rect(i);
+        ui_render_notification(bb, stride, r.x, r.y, r.w, r.h,
+                               toasts[i].title, toasts[i].msg, toasts[i].accent);
+        bool hov = (ptr_x >= 0 && rect_contains_point(&r, ptr_x, ptr_y));
+        if (hov)
+            draw_round_outline(bb, stride, &r, RADIUS_CARD, TH_ACCENT_PRIMARY, 1, 255);
+        /* toasts shift as older ones expire, so repaint the whole stack. */
+        fb_add_damage(r.x - 2, r.y - 2, r.w + 6, r.h + 6);
     }
-    int nw = 290, nh = 62;
-    int nx = scr_w - nw - 16;
-    int ny = topbar_h + 12;
-    ui_render_notification(bb, stride, nx, ny, nw, nh,
-                              current_toast.title, current_toast.msg, current_toast.accent);
+}
+
+/* Hit-test the floating top panel: which control is under the pointer. */
+static int topbar_hit(int x, int y) {
+    if (y < 0 || y >= topbar_h + 10) return -1;
+    if (x >= hit_launcher_x0 && x < hit_launcher_x1) return TB_LAUNCHER;
+    if (x >= hit_clock_x0 && x < hit_clock_x1) return TB_CLOCK;
+    if (x >= hit_lock_x0 && x < hit_lock_x1) return TB_LOCK;
+    if (x >= hit_bell_x0 && x < hit_bell_x1) return TB_BELL;
+    if (x >= scr_w - 110 && x < hit_lock_x0) return TB_USER;
+    if (x >= hit_vol_x0 && x < hit_vol_x1) return TB_VOL;
+    if (x >= hit_batt_x0 && x < hit_batt_x1) return TB_BATT;
+    if (x >= hit_net_x0 && x < hit_net_x1) return TB_NET;
+    return -1;
+}
+
+/* Hover/pressed feedback plate for one top-bar control: flat opaque fill and
+ * a 1px accent outline, matching the dock pill and the flat design system. */
+static void topbar_chip(uint32_t *bb, int stride, const rect_t *r, int id) {
+    bool hot = (topbar_hot == id);
+    bool press = (topbar_pressed == id);
+    if (!hot && !press) return;
+    draw_round_rect(bb, stride, r, RADIUS_BUTTON,
+                    press ? TH_SELECTION : TH_BTN_HOVER, 255);
+    draw_round_outline(bb, stride, r, RADIUS_BUTTON, TH_ACCENT_PRIMARY, 1, 255);
 }
 
 /* Floating Top System Panel (18px radius) */
@@ -1191,12 +1365,19 @@ static void draw_top_bar(uint32_t *bb, int stride) {
     rect_t btn_launch = { bar_x + 8, bar_y + 3, 76, bar_h - 6 };
     hit_launcher_x0 = btn_launch.x;
     hit_launcher_x1 = btn_launch.x + btn_launch.w;
-    ui_render_button(bb, stride, &btn_launch, " MyOS", font_bold(), menu_open, false, RGB(255, 255, 255));
+    ui_render_button(bb, stride, &btn_launch, " MyOS", font_bold(),
+                     topbar_hot == TB_LAUNCHER,
+                     menu_open || topbar_pressed == TB_LAUNCHER, RGB(255, 255, 255));
     logo_draw_buffer(bb, stride, scr_w, scr_h, btn_launch.x + 12, bar_y + bar_h / 2, 14);
 
-    /* Active Window Title Breadcrumb */
+    /* Active Window Title Breadcrumb: an accent dot marks a real focus target
+     * (the indicator readers use to know which window is active). */
     wm_window_t *fw = wm_focused();
     const char *status_str = (fw && fw->title[0]) ? fw->title : "Desktop";
+    if (fw && fw->title[0]) {
+        rect_t adot = { bar_x + 86, bar_y + 13, 4, 4 };
+        draw_round_rect(bb, stride, &adot, 2, TH_ACCENT_PRIMARY, 255);
+    }
     draw_text_bb(bb, stride, font_ui(), bar_x + 94, bar_y + 8, "/", RGB(90, 115, 155));
     draw_text_bb(bb, stride, font_ui(), bar_x + 104, bar_y + 8, status_str, RGB(190, 215, 248));
 
@@ -1208,11 +1389,18 @@ static void draw_top_bar(uint32_t *bb, int stride) {
     hit_clock_x0 = clock_pill.x;
     hit_clock_x1 = clock_pill.x + clock_pill.w;
 
-    draw_round_rect(bb, stride, &clock_pill, 11, RGB(22, 30, 48), 185);
-    draw_round_outline(bb, stride, &clock_pill, 11, RGB(90, 140, 220), 1, 150);
-    rect_t c_shine = { center_x + 8, bar_y + 4, cw + 8, 1 };
-    draw_rect_aa(bb, stride, &c_shine, RGB(255, 255, 255), 110);
-    draw_text_bb(bb, stride, font_mono(), center_x + 12, bar_y + 8, clock_buf, RGB(244, 246, 255));
+    {
+        bool clk_hot = (topbar_hot == TB_CLOCK);
+        bool clk_press = (topbar_pressed == TB_CLOCK);
+        draw_round_rect(bb, stride, &clock_pill, RADIUS_PILL,
+                        clk_press ? TH_SELECTION
+                                  : (clk_hot ? TH_BTN_HOVER : TH_SURFACE_ALT), 255);
+        draw_round_outline(bb, stride, &clock_pill, RADIUS_PILL,
+                           (clk_hot || clk_press) ? TH_ACCENT_PRIMARY : TH_BORDER,
+                           1, 255);
+        draw_text_bb(bb, stride, font_mono(), center_x + 12, bar_y + 8,
+                     clock_buf, TH_TEXT_PRIMARY);
+    }
 
     /* --- Right Section: Status Tray Controls --- */
     int cur_rx = bar_x + bar_w - 12;
@@ -1221,8 +1409,9 @@ static void draw_top_bar(uint32_t *bb, int stride) {
     rect_t lock_btn = { cur_rx - 26, bar_y + 3, 26, bar_h - 6 };
     hit_lock_x0 = lock_btn.x;
     hit_lock_x1 = lock_btn.x + lock_btn.w;
-    draw_round_rect(bb, stride, &lock_btn, 6, RGB(38, 52, 82), 190);
-    draw_round_outline(bb, stride, &lock_btn, 6, RGB(100, 150, 230), 1, 160);
+    draw_round_rect(bb, stride, &lock_btn, RADIUS_BUTTON, TH_SURFACE_ALT, 255);
+    draw_round_outline(bb, stride, &lock_btn, RADIUS_BUTTON, TH_BORDER, 1, 255);
+    topbar_chip(bb, stride, &lock_btn, TB_LOCK);
     /* Power icon symbol */
     px(bb, stride, lock_btn.x + 13, lock_btn.y + 6, RGB(255, 100, 100));
     px(bb, stride, lock_btn.x + 13, lock_btn.y + 7, RGB(255, 100, 100));
@@ -1242,16 +1431,20 @@ static void draw_top_bar(uint32_t *bb, int stride) {
     int ubw = text_width(font_bold(), ubadge);
     cur_rx -= (ubw + 14);
     rect_t ucard = { cur_rx, bar_y + 3, ubw + 12, bar_h - 6 };
-    draw_round_rect(bb, stride, &ucard, 6, RGB(26, 38, 62), 190);
-    draw_round_outline(bb, stride, &ucard, 6, RGB(90, 145, 225), 1, 170);
-    rect_t u_shine = { cur_rx + 4, bar_y + 4, ubw + 4, 1 };
-    draw_rect_aa(bb, stride, &u_shine, RGB(255, 255, 255), 110);
-    draw_text_bb(bb, stride, font_bold(), cur_rx + 6, bar_y + 8, ubadge, RGB(140, 195, 255));
+    draw_round_rect(bb, stride, &ucard, RADIUS_BUTTON, TH_SURFACE_ALT, 255);
+    draw_round_outline(bb, stride, &ucard, RADIUS_BUTTON, TH_BORDER, 1, 255);
+    topbar_chip(bb, stride, &ucard, TB_USER);
+    draw_text_bb(bb, stride, font_bold(), cur_rx + 6, bar_y + 8, ubadge,
+                 TH_ACCENT_PRIMARY);
 
     /* Volume icon (speaker) */
     cur_rx -= 26;
     hit_vol_x0 = cur_rx;
     hit_vol_x1 = cur_rx + 22;
+    {
+        rect_t vol_chip = { cur_rx - 2, bar_y + 3, 26, bar_h - 6 };
+        topbar_chip(bb, stride, &vol_chip, TB_VOL);
+    }
     {
         int vx = cur_rx + 6, vy = bar_y + 10;
         color_t vc = RGB(180, 200, 230);
@@ -1282,8 +1475,12 @@ static void draw_top_bar(uint32_t *bb, int stride) {
     cur_rx -= 22;
     hit_bell_x0 = cur_rx;
     hit_bell_x1 = cur_rx + 20;
+    {
+        rect_t bell_chip = { cur_rx - 2, bar_y + 3, 24, bar_h - 6 };
+        topbar_chip(bb, stride, &bell_chip, TB_BELL);
+    }
     int bell_cx = cur_rx + 8, bell_cy = bar_y + 11;
-    bool bell_badge = current_toast.active || notif_count > 0;
+    bool bell_badge = toast_count > 0 || notif_count > 0;
     color_t bell_col = bell_badge ? RGB(255, 200, 60) : RGB(180, 200, 230);
     px(bb, stride, bell_cx, bell_cy - 4, bell_col);
     for (int dx = -2; dx <= 2; dx++) px(bb, stride, bell_cx + dx, bell_cy - 2, bell_col);
@@ -1301,35 +1498,21 @@ static void draw_top_bar(uint32_t *bb, int stride) {
     net_state_t net;
     net_get_state(&net);
 
-    /* 4. Battery Icon & Percentage */
+    /* 4. Battery Icon & Percentage (No ACPI Battery Driver) */
     char btext[16];
-    snprintf(btext, sizeof(btext), "%u%%", pwr.battery_percent);
+    snprintf(btext, sizeof(btext), "No Batt");
     int btw = text_width(font_ui(), btext);
-    cur_rx -= (btw + 28);
-    hit_batt_x1 = cur_rx + btw + 26;
+    cur_rx -= (btw + 8);
+    hit_batt_x1 = cur_rx + btw + 8;
     hit_batt_x0 = cur_rx - 4;
-
-    draw_text_bb(bb, stride, font_ui(), cur_rx, bar_y + 8, btext, pwr.is_charging ? RGB(70, 225, 130) : RGB(200, 215, 235));
-    int bg_x = cur_rx + btw + 4;
-    rect_t batt_body = { bg_x, bar_y + 9, 18, 10 };
-    draw_round_outline(bb, stride, &batt_body, 3, RGB(130, 150, 180), 1, 255);
-    int fill_w = (14 * (int)pwr.battery_percent) / 100;
-    if (fill_w < 2) fill_w = 2;
-    rect_t batt_fill = { bg_x + 2, bar_y + 11, fill_w, 6 };
-    color_t bcolor = pwr.is_charging ? RGB(46, 220, 110)
-                   : (pwr.battery_percent > 35 ? RGB(46, 200, 105) : (pwr.battery_percent > 15 ? RGB(235, 175, 40) : RGB(235, 60, 60)));
-    draw_round_rect(bb, stride, &batt_fill, 1, bcolor, 255);
-    rect_t batt_nub = { bg_x + 18, bar_y + 12, 2, 4 };
-    draw_round_rect(bb, stride, &batt_nub, 1, RGB(130, 150, 180), 255);
-    if (pwr.is_charging) {
-        color_t bolt_col = RGB(255, 220, 50);
-        px(bb, stride, bg_x + 8, bar_y + 9, bolt_col);
-        px(bb, stride, bg_x + 7, bar_y + 10, bolt_col);
-        px(bb, stride, bg_x + 8, bar_y + 11, bolt_col);
-        px(bb, stride, bg_x + 9, bar_y + 11, bolt_col);
-        px(bb, stride, bg_x + 8, bar_y + 12, bolt_col);
-        px(bb, stride, bg_x + 7, bar_y + 13, bolt_col);
+    {
+        rect_t batt_chip = { hit_batt_x0 - 2, bar_y + 3,
+                            (hit_batt_x1 - hit_batt_x0) + 4, bar_h - 6 };
+        topbar_chip(bb, stride, &batt_chip, TB_BATT);
     }
+
+    draw_text_bb(bb, stride, font_ui(), cur_rx, bar_y + 8, btext, RGB(235, 100, 100));  /* Red = no battery */
+    /* No battery icon drawn - driver not implemented */
 
     /* 5. Volume Speaker Icon */
     cur_rx -= 20;
@@ -1345,10 +1528,10 @@ static void draw_top_bar(uint32_t *bb, int stride) {
     px(bb, stride, spk_x + 11, spk_y + 5, RGB(210, 225, 245));
     px(bb, stride, spk_x + 10, spk_y + 6, RGB(210, 225, 245));
 
-    /* 6. Bluetooth Icon */
+    /* 6. Bluetooth Icon (disabled - no driver) */
     cur_rx -= 18;
     int bt_x = cur_rx + 4, bt_y = bar_y + 9;
-    color_t bt_col = net.bt_enabled ? RGB(75, 165, 255) : RGB(85, 100, 125);
+    color_t bt_col = RGB(85, 100, 125);  /* Always disabled color */
     for (int y = 0; y < 10; y++) px(bb, stride, bt_x + 4, bt_y + y, bt_col);
     px(bb, stride, bt_x + 5, bt_y + 1, bt_col);
     px(bb, stride, bt_x + 6, bt_y + 2, bt_col);
@@ -1356,11 +1539,16 @@ static void draw_top_bar(uint32_t *bb, int stride) {
     px(bb, stride, bt_x + 5, bt_y + 6, bt_col);
     px(bb, stride, bt_x + 6, bt_y + 7, bt_col);
     px(bb, stride, bt_x + 5, bt_y + 8, bt_col);
+    /* Draw small X over Bluetooth icon to indicate no driver */
+    px(bb, stride, bt_x + 3, bt_y + 1, RGB(200, 60, 60));
+    px(bb, stride, bt_x + 7, bt_y + 9, RGB(200, 60, 60));
+    px(bb, stride, bt_x + 3, bt_y + 9, RGB(200, 60, 60));
+    px(bb, stride, bt_x + 7, bt_y + 1, RGB(200, 60, 60));
 
-    /* 7. Wi-Fi Signal Arcs */
+    /* 7. Wi-Fi Signal Arcs (disabled - no driver) */
     cur_rx -= 20;
     int w_cx = cur_rx + 8, w_cy = bar_y + 18;
-    color_t wifi_col = (net.wifi_enabled && net.wifi_connected) ? RGB(55, 215, 150) : RGB(85, 100, 125);
+    color_t wifi_col = RGB(85, 100, 125);  /* Always disabled color */
     px(bb, stride, w_cx, w_cy, wifi_col);
     for (int dx = -3; dx <= 3; dx++) {
         if (dx == -3 || dx == 3) px(bb, stride, w_cx + dx, w_cy - 3, wifi_col);
@@ -1370,11 +1558,21 @@ static void draw_top_bar(uint32_t *bb, int stride) {
         if (dx == -6 || dx == 6) px(bb, stride, w_cx + dx, w_cy - 6, wifi_col);
         else if (dx >= -4 && dx <= 4) px(bb, stride, w_cx + dx, w_cy - 8, wifi_col);
     }
+    /* Draw small X over Wi-Fi icon to indicate no driver */
+    px(bb, stride, w_cx - 2, w_cy - 2, RGB(200, 60, 60));
+    px(bb, stride, w_cx + 2, w_cy + 2, RGB(200, 60, 60));
+    px(bb, stride, w_cx - 2, w_cy + 2, RGB(200, 60, 60));
+    px(bb, stride, w_cx + 2, w_cy - 2, RGB(200, 60, 60));
 
     /* 8. Ethernet LAN Icon */
     cur_rx -= 20;
     hit_net_x1 = bt_x + 12;
     hit_net_x0 = cur_rx - 4;
+    {
+        rect_t net_chip = { hit_net_x0 - 2, bar_y + 3,
+                           (hit_net_x1 - hit_net_x0) + 4, bar_h - 6 };
+        topbar_chip(bb, stride, &net_chip, TB_NET);
+    }
     int eth_x = cur_rx + 2, eth_y = bar_y + 9;
     color_t eth_col = net.eth_connected ? RGB(50, 215, 130) : RGB(85, 100, 125);
     rect_t eth_box = { eth_x, eth_y, 11, 8 };
@@ -1414,11 +1612,13 @@ static void draw_dock(uint32_t *bb, int stride) {
         int cx = dock_x + slot_w / 2 + i * slot_w;
         int cy = dock_y + dock_h / 2;
 
-        /* Hover highlight */
-        if (dock_hot == i) {
+        /* Hover highlight; pressed is one step stronger so a click feels owned. */
+        if (dock_hot == i || dock_pressed == i) {
+            bool press = (dock_pressed == i);
             rect_t pill = { cx - 22, dock_y + 5, 44, dock_h - 10 };
-            draw_round_rect(bb, stride, &pill, 12, RGB(55, 95, 160), 170);
-            draw_round_outline(bb, stride, &pill, 12, RGB(140, 205, 255), 1, 210);
+            draw_round_rect(bb, stride, &pill, 12,
+                            press ? TH_SELECTION : TH_BTN_HOVER, 255);
+            draw_round_outline(bb, stride, &pill, 12, TH_ACCENT_PRIMARY, 1, 255);
             /* Highlight on pill */
             rect_t p_shine = { cx - 14, dock_y + 7, 28, 1 };
             draw_rect_aa(bb, stride, &p_shine, RGB(255, 255, 255), 130);
@@ -1460,20 +1660,30 @@ static void draw_dock(uint32_t *bb, int stride) {
             }
         }
 
-        /* Running-app indicator dot */
+        /* Running-app indicator dot. The focused window's entry takes the accent
+         * color and a wider bar, so the taskbar state reads at a glance. */
         bool is_running = false;
-        if (i == 0) is_running = menu_open;
-        else {
+        bool is_focused = false;
+        if (i == 0) {
+            is_running = menu_open;
+            is_focused = menu_open;
+        } else {
             wm_window_t *rw = dock_window_for(i);
             is_running = (rw != NULL);   /* running, even when minimized */
+            is_focused = (rw != NULL && rw == wm_focused());
         }
 
         if (is_running) {
-            rect_t dot = { cx - 3, dock_y + dock_h - 6, 6, 3 };
-            draw_round_rect(bb, stride, &dot, 1, RGB(101, 217, 255), 240);
-            /* Subtle neon glow */
-            px(bb, stride, cx - 4, dock_y + dock_h - 5, RGB(139, 157, 255));
-            px(bb, stride, cx + 3, dock_y + dock_h - 5, RGB(139, 157, 255));
+            if (is_focused) {
+                rect_t dot = { cx - 6, dock_y + dock_h - 6, 12, 3 };
+                draw_round_rect(bb, stride, &dot, 1, TH_ACCENT_PRIMARY, 255);
+            } else {
+                rect_t dot = { cx - 3, dock_y + dock_h - 6, 6, 3 };
+                draw_round_rect(bb, stride, &dot, 1, RGB(101, 217, 255), 240);
+                /* Subtle neon glow */
+                px(bb, stride, cx - 4, dock_y + dock_h - 5, RGB(139, 157, 255));
+                px(bb, stride, cx + 3, dock_y + dock_h - 5, RGB(139, 157, 255));
+            }
         }
     }
 }
@@ -1499,6 +1709,25 @@ static int           menu_visible[APP_COUNT];
 static int           menu_visible_count;
 static int           menu_scroll;        /* first visible row index */
 static bool          menu_widgets_ready;
+
+/* Open/close animation: the card slides MENU_SLIDE px with a smoothstep
+ * ease, driven by timer_get_ms() like the rest of the shell's motion. The
+ * frame gate keeps building while the animation runs. */
+#define MENU_ANIM_MS 140
+#define MENU_SLIDE   22
+static uint32_t      menu_anim_ms;
+static bool          menu_anim_closing;
+
+/* Keyboard selection (menu_hot) is an index into menu_visible. Mirror it
+ * into the row hover state so arrow keys show the same highlight as the
+ * pointer - the keyboard navigation cue for the Start menu. */
+static void menu_sync_row_hot(void) {
+    for (int i = 0; i < menu_visible_count; i++) {
+        int app = menu_visible[i];
+        if (app >= 0 && app < APP_COUNT)
+            menu_rows[app].w.hovered = (i == menu_hot);
+    }
+}
 
 static void menu_card_rect(rect_t *out) {
     out->x = (scr_w - MENU_W) / 2;
@@ -1564,11 +1793,31 @@ static void menu_filter_rebuild(void) {
     }
     if (menu_hot >= menu_visible_count) menu_hot = menu_visible_count - 1;
     if (menu_hot < 0 && menu_visible_count > 0) menu_hot = 0;
+    menu_sync_row_hot();
 }
 
 static void menu_search_changed(wg_widget_t *w, void *user) {
     (void)w; (void)user;
     menu_filter_rebuild();
+}
+
+/* Opening the Start menu must always hand the keyboard to the search field:
+ * the widget tree is built once, so a re-open that only clears the text
+ * leaves the field unfocused and every keystroke is dropped (the menu opens
+ * but typing does nothing). */
+static void menu_focus_search(void) {
+    if (menu_widgets_ready) {
+        wg_textfield_set(&menu_search, "");
+        menu_filter_rebuild();
+        menu_search.w.focused = true;
+    }
+    menu_scroll = 0;
+    menu_hot = 0;
+}
+
+static void menu_toggle(void) {
+    menu_open = !menu_open;
+    if (menu_open) menu_focus_search();
 }
 
 static void menu_launch_app(wg_widget_t *w, void *user) {
@@ -1631,11 +1880,41 @@ static void menu_build_widgets(void) {
     menu_filter_rebuild();
 }
 
-static void draw_menu(uint32_t *bb, int stride) {
-    if (!menu_open) return;
+static void menu_damage_area(const rect_t *card) {
+    int dmx = card->x - 6; if (dmx < 0) dmx = 0;
+    int dmy = card->y - 6 - MENU_SLIDE; if (dmy < 0) dmy = 0;
+    fb_add_damage(dmx, dmy, MENU_W + 12, MENU_H + 12 + MENU_SLIDE * 2);
+}
 
+static void draw_menu(uint32_t *bb, int stride) {
     rect_t card;
     menu_card_rect(&card);
+
+    if (!menu_open) {
+        if (!menu_anim_closing) return;
+        /* Close animation: slide down out of place. The frame gate keeps
+         * building while menu_anim_closing is set, and the frame that ends
+         * the animation simply skips drawing - the wallpaper blit that frame
+         * leaves no ghost card behind. */
+        uint32_t el = timer_get_ms() - menu_anim_ms;
+        if (el >= MENU_ANIM_MS) {
+            menu_anim_closing = false;
+            menu_damage_area(&card);
+            return;
+        }
+        int t = (int)((el * 256) / MENU_ANIM_MS);
+        int e = (t * t * (768 - 2 * t)) / (256 * 256);   /* smoothstep 0..256 */
+        card.y += (MENU_SLIDE * e) / 256;
+        menu_damage_area(&card);
+    } else {
+        uint32_t el = timer_get_ms() - menu_anim_ms;
+        if (el < MENU_ANIM_MS) {
+            int t = (int)((el * 256) / MENU_ANIM_MS);
+            int e = (t * t * (768 - 2 * t)) / (256 * 256);
+            card.y += (MENU_SLIDE * (256 - e)) / 256;     /* settles upward */
+            menu_damage_area(&card);
+        }
+    }
 
     if (!menu_widgets_ready || !menu_surf) menu_build_widgets();
     if (!menu_surf) return;
@@ -1677,7 +1956,19 @@ static void draw_menu(uint32_t *bb, int stride) {
     draw_text_bb(bb, stride, font_bold(), card.x + MENU_PAD + 4,
                  card.y + MENU_H - MENU_PAD - 22, ubadge, TH_ACCENT_PRIMARY);
 
-    fb_add_damage(card.x - 4, card.y - 4, MENU_W + 8, MENU_H + 8);
+    /* Keyboard navigation cue in the free band between the list and the
+     * footer buttons (skipped if the footer buttons leave no room). */
+    {
+        const char *hint = "Arrows + Enter, Esc";
+        int hw = text_width(font_ui(), hint);
+        int hx = card.x + MENU_PAD + 4;
+        int btn_left = card.x + MENU_W - MENU_PAD - 144 - 64;
+        if (hx + hw < btn_left - 6)
+            draw_text_bb(bb, stride, font_ui(), hx,
+                         card.y + MENU_LIST_BOTTOM - 11, hint, TH_TEXT_MUTED);
+    }
+
+    fb_add_damage(card.x - 4, card.y - 4, MENU_W + 8, MENU_H + 8 + MENU_SLIDE);
 }
 
 /* ---- Desktop shortcuts ---------------------------------------------- */
@@ -1718,8 +2009,8 @@ static void dnd_draw(uint32_t *bb, int stride) {
     }
 
     rect_t plate = { dnd_x, dnd_y, ICON_W, ICON_H };
-    draw_round_rect(bb, stride, &plate, 12, TH_SURFACE, 215);
-    draw_round_outline(bb, stride, &plate, 12, TH_ACCENT_PRIMARY, 2, 235);
+    draw_round_rect(bb, stride, &plate, RADIUS_CARD, TH_SURFACE, 255);
+    draw_round_outline(bb, stride, &plate, RADIUS_CARD, TH_ACCENT_PRIMARY, 2, 255);
     draw_app_tile(bb, stride, dnd_x + 24, dnd_y + 4, 40, dnd_icon);
     const char *nm = app->name;
     int tw = text_width(font_bold(), nm);
@@ -1743,31 +2034,43 @@ static void dnd_cancel(void) {
     dnd_icon = -1;
 }
 
+/* Desktop icon label with a 1px dark shadow: labels sit directly on the
+ * wallpaper, and the shadow keeps them legible over bright pixels. */
+static void draw_label_bb(uint32_t *bb, int stride, const baked_font_t *f,
+                          int x, int y, const char *str, color_t c) {
+    draw_text_bb(bb, stride, f, x + 1, y + 1, str, TH_SHADOW);
+    draw_text_bb(bb, stride, f, x, y, str, c);
+}
+
 static void draw_desktop_icons(uint32_t *bb, int stride) {
     for (int i = 0; i < icon_count; i++) {
         icon_slot_t *s = &icons[i];
         if (dnd_dragging && i == dnd_icon) continue;   /* the ghost shows it */
-        rect_t plate = { s->x, s->y, 88, 86 };
-        if (s->hot) {
-            draw_round_rect(bb, stride, &plate, 12, RGB(40, 65, 110), 170);
-            draw_round_outline(bb, stride, &plate, 12, RGB(120, 185, 255), 1, 200);
-            rect_t p_shine = { s->x + 10, s->y + 2, 68, 1 };
-            draw_rect_aa(bb, stride, &p_shine, RGB(255, 255, 255), 120);
+        rect_t plate = { s->x, s->y, ICON_W, ICON_H };
+        /* Hover: a raised plate with a muted outline — deliberately quiet, so
+         * it never reads as a selection rectangle while the pointer sweeps
+         * across the desktop (selection below is the loud state). */
+        if (s->hot && (int)i != icon_selected) {
+            draw_round_rect(bb, stride, &plate, RADIUS_CARD, TH_SURFACE_ALT, 255);
+            draw_round_outline(bb, stride, &plate, RADIUS_CARD,
+                               TH_TEXT_MUTED, 1, 255);
         }
-        /* Selected (single tap): stronger fill + accent outline, clearly
+        /* Selected (single tap): selection fill + accent outline, clearly
          * distinct from hover and from the opened state. */
         if ((int)i == icon_selected) {
-            draw_round_rect(bb, stride, &plate, 12, RGB(28, 70, 140), 215);
-            draw_round_outline(bb, stride, &plate, 12, RGB(90, 200, 255), 2, 255);
+            draw_round_rect(bb, stride, &plate, RADIUS_CARD, TH_SELECTION, 255);
+            draw_round_outline(bb, stride, &plate, RADIUS_CARD,
+                               TH_ACCENT_PRIMARY, 2, 255);
         }
         draw_app_tile(bb, stride, s->x + 24, s->y + 6, 40, i);
         const char *nm = s->app->name;
         int tw = text_width(font_bold(), nm);
-        draw_text_bb(bb, stride, font_bold(), s->x + (88 - tw) / 2, s->y + 50, nm, TH_TEXT_PRIMARY);
+        draw_label_bb(bb, stride, font_bold(), s->x + (ICON_W - tw) / 2,
+                      s->y + 50, nm, TH_TEXT_PRIMARY);
         int dw = text_width(font_ui(), s->app->desc);
-        if (dw < 88)
-            draw_text_bb(bb, stride, font_ui(), s->x + (88 - dw) / 2, s->y + 66,
-                         s->app->desc, TH_TEXT_DIM);
+        if (dw < ICON_W)
+            draw_label_bb(bb, stride, font_ui(), s->x + (ICON_W - dw) / 2,
+                          s->y + 66, s->app->desc, TH_TEXT_DIM);
     }
 }
 
@@ -1810,6 +2113,8 @@ static void draw_menu_bar_bb(uint32_t *bb, int stride, surface_t *s) {
 static wg_popup_t tray_vol, tray_net, tray_batt, tray_cal;
 static bool tray_popups_built;
 
+static void tray_telemetry_tick(void);
+
 static void popup_done(wg_popup_t *p, void *user) { (void)user; wg_popup_close(p); }
 
 static void vol_changed(wg_popup_t *p, void *user) {
@@ -1822,9 +2127,9 @@ static void vol_open_settings(wg_popup_t *p, void *user) {
     launch_settings();
 }
 
-static void net_wifi_toggle(wg_popup_t *p, void *user) {
+static void net_eth_toggle(wg_popup_t *p, void *user) {
     (void)p; (void)user;
-    net_toggle_wifi();
+    net_toggle_eth();
     wg_popup_close(&tray_net);
 }
 static void net_open_settings(wg_popup_t *p, void *user) {
@@ -1927,14 +2232,16 @@ static void tray_build_popups(void) {
     wg_popup_add_row(&tray_vol, "Close", popup_done, NULL);
 
     wg_popup_init(&tray_net, "Network");
-    wg_popup_set_line(&tray_net, 0, "Wi-Fi: toggle below");
-    wg_popup_set_line(&tray_net, 1, "Ethernet: virtio-net");
-    wg_popup_add_row(&tray_net, "Toggle Wi-Fi", net_wifi_toggle, NULL);
+    wg_popup_set_line(&tray_net, 0, "Wi-Fi: no driver installed");
+    wg_popup_set_line(&tray_net, 1, "Bluetooth: no driver installed");
+    wg_popup_set_line(&tray_net, 2, "Ethernet: virtio-net / e1000");
+    wg_popup_add_row(&tray_net, "Toggle Ethernet", net_eth_toggle, NULL);
     wg_popup_add_row(&tray_net, "Network settings", net_open_settings, NULL);
     wg_popup_add_row(&tray_net, "Close", popup_done, NULL);
 
-    wg_popup_init(&tray_batt, "Power");
-    wg_popup_set_line(&tray_batt, 0, "Battery: AC power");
+    wg_popup_init(&tray_batt, "Power (simulated)");
+    wg_popup_set_line(&tray_batt, 0, "Battery: simulated (no ACPI driver)");
+    wg_popup_set_line(&tray_batt, 1, "AC status: simulated");
     wg_popup_add_row(&tray_batt, "Lock", batt_lock, NULL);
     wg_popup_add_row(&tray_batt, "Log out", batt_logout, NULL);
     wg_popup_add_row(&tray_batt, "Restart", batt_restart, NULL);
@@ -2082,10 +2389,10 @@ static bool in_dock(int x, int y, int *slot) {
 static const char *dock_apps[7] = {
     NULL,                    /* 0: Start */
     "Files",                 /* 1 */
-    "MyOS Terminal",         /* 2 */
+    "Terminal",              /* 2: must match an apps[] name exactly */
     "Browser",               /* 3 */
     "Settings",              /* 4 */
-    "Sound Studio",          /* 5 */
+    "Music",                 /* 5: must match an apps[] name exactly */
     NULL                     /* 6: Trash */
 };
 
@@ -2098,11 +2405,29 @@ static wm_window_t *dock_window_for(int slot) {
     return wm_find_prefix(app);
 }
 
+/* Dock icon center a window's minimize/restore animation should target.
+ * Called by the WM (gui/wm.c); falls back to dock center for windows that
+ * don't belong to a slotted app. */
+void desktop_dock_target(const wm_window_t *w, int *x, int *y) {
+    int slot_w = dock_w / 7;
+    for (int i = 1; i < 7; i++) {
+        if (dock_window_for(i) == w) {
+            *x = dock_x + slot_w / 2 + i * slot_w;
+            *y = dock_y + dock_h / 2;
+            return;
+        }
+    }
+    *x = dock_x + dock_w / 2;
+    *y = dock_y + dock_h / 2;
+}
+
 static void dock_close_action(wg_widget_t *w, void *user) {
     (void)w;
     int slot = (int)(intptr_t)user;
     wm_window_t *win = dock_window_for(slot);
-    if (win) wm_destroy(win);
+    /* Route through wm_close so the window's on_close hook runs (terminal
+     * windows release their VTTY slot there); wm_destroy alone leaked them. */
+    if (win) wm_close(win);
     wg_menu_close_all();
 }
 
@@ -2135,13 +2460,7 @@ static void dock_open_ctx(int slot, int x, int y) {
 static void dock_activate(int slot) {
     if (slot < 0 || slot >= 7) return;
     if (slot == 0) {
-        menu_open = !menu_open;
-        if (menu_open) { menu_scroll = 0; menu_hot = 0; }
-        if (menu_open && menu_widgets_ready) {
-            wg_textfield_set(&menu_search, "");
-            menu_filter_rebuild();
-            menu_hot = 0;
-        }
+        menu_toggle();
         return;
     }
     if (slot == 6) return;   /* Trash: opens Files in a later pass */
@@ -2151,52 +2470,67 @@ static void dock_activate(int slot) {
         return;
     }
     if (win->flags & WF_MINIMIZED) {
-        win->flags &= ~WF_MINIMIZED;
+        wm_restore(win);
         wm_focus(win);
         wm_invalidate_all();
         return;
     }
     wm_window_t *foc = wm_focused();
     if (foc == win) {
-        win->flags |= WF_MINIMIZED;
+        wm_minimize(win);
         wm_invalidate_all();
         return;
     }
     wm_focus(win);
 }
 
+/* Visible-index hit test against the real card geometry (the old 310x380
+ * grid here no longer matched draw_menu and could launch the wrong app). */
 static int menu_index_at(int x, int y) {
     if (!menu_open) return -1;
-    int mw = 310, mh = 380;
-    int mx = (scr_w - mw) / 2;
-    int my = dock_y - mh - 12;
-    for (int i = 0; i < APP_COUNT; i++) {
-        rect_t row = { mx + 10, my + 58 + i * 46, mw - 20, 42 };
+    rect_t card;
+    menu_card_rect(&card);
+    if (!rect_contains_point(&card, x, y)) return -1;
+    for (int i = 0; i < menu_visible_count; i++) {
+        if (i < menu_scroll || i >= menu_scroll + MENU_VIS_ROWS) continue;
+        rect_t row = { card.x + MENU_PAD,
+                       card.y + MENU_LIST_Y + (i - menu_scroll) * MENU_ROW_H,
+                       MENU_W - 2 * MENU_PAD, MENU_ROW_H };
         if (rect_contains_point(&row, x, y)) return i;
     }
     return -1;
 }
 
 static bool desktop_click(int x, int y) {
-    if (menu_open) {
-        int mi = menu_index_at(x, y);
-        if (mi >= 0) {
-            menu_open = false;
-            desktop_launch(apps[mi].name);
+    /* A click on a toast dismisses it (hover already pauses its timer). */
+    for (int i = 0; i < toast_count; i++) {
+        rect_t r = toast_rect(i);
+        if (rect_contains_point(&r, x, y)) {
+            toast_drop(i);
             return true;
         }
-        /* Check lock button in start menu */
-        int mw = 310, mh = 380;
-        int mx = (scr_w - mw) / 2;
-        int my = dock_y - mh - 12;
-        rect_t lock_btn = { mx + mw - 76, my + mh - 40, 58, 28 };
+    }
+
+    if (menu_open) {
+        rect_t card;
+        menu_card_rect(&card);
+        int mi = menu_index_at(x, y);
+        if (mi >= 0 && mi < menu_visible_count) {
+            int idx = menu_visible[mi];
+            menu_open = false;
+            desktop_launch(apps[idx].name);
+            return true;
+        }
+        /* Lock button in the start-menu footer (widgets handle their own
+         * clicks first; this is the geometry fallback path). */
+        rect_t lock_btn = { card.x + MENU_W - MENU_PAD - 64,
+                            card.y + MENU_H - MENU_PAD - 32, 64, 28 };
         if (rect_contains_point(&lock_btn, x, y)) {
             menu_open = false;
             login_lock();
             return true;
         }
         /* Clicking outside the menu dismisses it */
-        rect_t card = { mx, my, mw, mh };
         if (!rect_contains_point(&card, x, y)) {
             menu_open = false;
             return true;
@@ -2208,12 +2542,7 @@ static bool desktop_click(int x, int y) {
     if (y < topbar_h + 10) {
         /* Launcher button click toggles start menu flyout */
         if (x >= hit_launcher_x0 && x < hit_launcher_x1) {
-            menu_open = !menu_open;
-            if (menu_open && menu_widgets_ready) {
-                wg_textfield_set(&menu_search, "");
-                menu_filter_rebuild();
-                menu_hot = 0;
-            }
+            menu_toggle();
             return true;
         }
         /* Lock / Power button click locks screen */
@@ -2283,8 +2612,14 @@ static bool desktop_hover(int x, int y) {
     int ds;
     int ndock = in_dock(x, y, &ds) ? ds : -1;
     if (ndock != dock_hot) { dock_hot = ndock; changed = true; }
+    int ntb = topbar_hit(x, y);
+    if (ntb != topbar_hot) { topbar_hot = ntb; changed = true; }
     int nmenu = menu_index_at(x, y);
-    if (nmenu != menu_hot) { menu_hot = nmenu; changed = true; }
+    if (nmenu != menu_hot) {
+        menu_hot = nmenu;
+        menu_sync_row_hot();
+        changed = true;
+    }
     for (int i = 0; i < icon_count; i++) {
         rect_t r = { icons[i].x, icons[i].y, ICON_W, ICON_H };
         bool hot = rect_contains_point(&r, x, y);
@@ -2294,6 +2629,45 @@ static bool desktop_hover(int x, int y) {
 }
 
 /* ---- frame rendering ---------------------------------------------------- */
+
+/* ---- Live tray telemetry --------------------------------------------------
+ * The battery %, power source, Wi-Fi signal/state, Bluetooth and the LAN
+ * link change without any input event, so compare the kernel state every
+ * tick and repaint the top-bar tray the moment a value moves. Without this
+ * the indicators only refreshed when something else happened to damage the
+ * bar, so they looked static. */
+static void tray_telemetry_tick(void) {
+    power_state_t pwr;
+    net_state_t net;
+    power_get_state(&pwr);
+    net_get_state(&net);
+
+    static bool     have_prev;
+    static uint32_t prev_batt;
+    static bool     prev_chg, prev_wifi, prev_wconn, prev_bt, prev_eth;
+    static int      prev_sig;
+
+    bool changed = !have_prev;
+    if (pwr.battery_percent   != prev_batt) changed = true;
+    if (pwr.is_charging       != prev_chg)  changed = true;
+    if (net.wifi_enabled      != prev_wifi) changed = true;
+    if (net.wifi_connected    != prev_wconn) changed = true;
+    if (net.wifi_signal_pct   != prev_sig)  changed = true;
+    if (net.bt_enabled        != prev_bt)   changed = true;
+    if (net.eth_connected     != prev_eth)  changed = true;
+
+    if (changed) {
+        prev_batt  = pwr.battery_percent;
+        prev_chg   = pwr.is_charging;
+        prev_wifi  = net.wifi_enabled;
+        prev_wconn = net.wifi_connected;
+        prev_sig   = net.wifi_signal_pct;
+        prev_bt    = net.bt_enabled;
+        prev_eth   = net.eth_connected;
+        have_prev  = true;
+        fb_add_damage(0, 0, scr_w, topbar_h + 20);
+    }
+}
 
 void desktop_tick(void) {
     input_pump();
@@ -2311,6 +2685,9 @@ void desktop_tick(void) {
         /* If event unlocked the screen, force a full refresh on next tick */
         if (!login_is_locked()) {
             kprintf("[DBG] unlocked\n");
+            /* The lock screen's 5.76 MB background cache has no purpose once
+             * the desktop is live; release it and rebuild it on next lock. */
+            login_release_cache();
             wallpaper_done = false;
             lock_force_full = true;
             fb_flush_all();
@@ -2328,8 +2705,24 @@ void desktop_tick(void) {
         if (!bb) return;
         int stride = fb_get_stride();
 
-        if (!wallpaper_done) draw_wallpaper();
-        blit_wallpaper(bb, stride);
+        /* Restore the pixels under the old cursor spot before repainting:
+         * without this the cursor bitmap baked into the back buffer was
+         * captured by the login cache and ghosted wherever the pointer
+         * moved. The wallpaper itself only needs repainting when it was
+         * regenerated — login_render's cache blit restores every pixel. */
+        cursor_erase();
+        if (!wallpaper_done) {
+            draw_wallpaper();
+            blit_wallpaper(bb, stride);
+            fb_add_damage(0, 0, scr_w, scr_h);
+            if (!wallpaper_surf) {
+                static bool warned_no_wp;
+                if (!warned_no_wp) {
+                    warned_no_wp = true;
+                    kprintf("[LOGIN] wallpaper surface unavailable; drawing on blank buffer\n");
+                }
+            }
+        }
         login_render(bb, stride, scr_w, scr_h);
         cursor_draw();
 
@@ -2342,7 +2735,11 @@ void desktop_tick(void) {
             fb_flush_all();
             lock_force_full = false;
         } else {
-            fb_flush();
+            /* Present the whole frame while locked: the login screen is a
+             * small, self-contained surface, and the damage-only flush left
+             * the wallpaper stale on some boots (the cached back buffer was
+             * correct but the LFB never received it). */
+            fb_flush_all();
         }
         return;
     }
@@ -2376,6 +2773,8 @@ void desktop_tick(void) {
                 app_files_drop_path(app->path);
             }
             dnd_cancel();
+            dock_pressed = -1;
+            topbar_pressed = -1;
         }
         if (ev.type == EV_MOUSE_DOWN && ev.button == 0) {
             dnd_px = ev.x;
@@ -2386,8 +2785,14 @@ void desktop_tick(void) {
             dnd_dragging = false;
             if (dnd_icon >= 0 && icons[dnd_icon].app->path)
                 clipboard_set_text(icons[dnd_icon].app->path);
+            /* Pressed feedback on dock / top-bar controls (hover already set). */
+            int dslot;
+            if (in_dock(ev.x, ev.y, &dslot)) dock_pressed = dslot;
+            if (topbar_hit(ev.x, ev.y) >= 0) topbar_pressed = topbar_hit(ev.x, ev.y);
         }
         if (ev.type == EV_MOUSE_MOVE) {
+            ptr_x = ev.x;
+            ptr_y = ev.y;
             if (dnd_icon >= 0 && icons[dnd_icon].app->path) {
                 int dx = ev.x - dnd_px;
                 int dy = ev.y - dnd_py;
@@ -2468,8 +2873,7 @@ void desktop_tick(void) {
             if (meta_held) meta_consumed = true;
             if (((ev.modifiers & KMOD_META) && ev.keycode == KEY_SPACE) ||
                 ev.keycode == KEY_F1) {
-                menu_open = !menu_open;
-                if (menu_open) { menu_scroll = 0; menu_hot = 0; }
+                menu_toggle();
                 continue;
             }
             if (menu_open) {
@@ -2526,18 +2930,20 @@ void desktop_tick(void) {
             }
             if ((ev.modifiers & KMOD_CTRL) && ev.keycode == KEY_W) {
                 wm_window_t *fw = wm_focused();
+                /* Offer the key to the window first: the browser closes its
+                 * active tab on Ctrl+W, and only windows that don't consume
+                 * the event should be closed outright. wm_handle_event is
+                 * skipped by `continue`, so this is the single delivery. */
+                if (fw && fw->event && fw->event(fw, &ev)) continue;
                 if (fw) wm_close(fw);
                 continue;
             }
             if ((ev.modifiers & KMOD_CTRL) && ev.keycode == KEY_M) {
                 wm_window_t *fw = wm_focused();
                 if (fw) {
-                    if (fw->flags & WF_MINIMIZED) {
-                        fw->flags &= ~WF_MINIMIZED;
-                        wm_raise(fw);
-                    } else {
-                        fw->flags |= WF_MINIMIZED;
-                    }
+                    if (fw->flags & WF_MINIMIZED) wm_restore(fw);
+                    else wm_minimize(fw);
+                    wm_raise(fw);
                     wm_invalidate_all();
                 }
                 continue;
@@ -2561,7 +2967,7 @@ void desktop_tick(void) {
                 if (ev.keycode == KEY_UP) { wm_toggle_maximize(fw); continue; }
                 if (ev.keycode == KEY_DOWN) {
                     if (fw->flags & WF_MAXIMIZED) { wm_toggle_maximize(fw); }
-                    else fw->flags |= WF_MINIMIZED;
+                    else wm_minimize(fw);
                     wm_invalidate_all();
                     continue;
                 }
@@ -2579,6 +2985,10 @@ void desktop_tick(void) {
                 int which = ev.keycode == KEY_V ? 0 :
                             ev.keycode == KEY_N ? 1 :
                             ev.keycode == KEY_B ? 2 : 3;
+                /* One tray popup at a time: opening another closes the rest,
+                 * otherwise the popups stack and later toggles land on the
+                 * wrong panel. */
+                tray_close_all();
                 tray_open(which, fb_get_info()->width - WG_POPUP_W - 10,
                           topbar_h + 8);
                 continue;
@@ -2609,12 +3019,7 @@ void desktop_tick(void) {
         if (ev.type == EV_KEY_UP) {
             if (ev.keycode == KEY_LEFT_META || ev.keycode == KEY_RIGHT_META) {
                 if (!meta_consumed) {
-                    menu_open = !menu_open;
-                    if (menu_open && menu_widgets_ready) {
-                        wg_textfield_set(&menu_search, "");
-                        menu_filter_rebuild();
-                        menu_hot = 0;
-                    }
+                    menu_toggle();
                 }
                 meta_held = false;
                 meta_consumed = false;
@@ -2632,6 +3037,17 @@ void desktop_tick(void) {
         wm_handle_event(&ev);
     }
 
+    /* Start-menu open/close transitions drive the slide animation. */
+    static bool menu_open_prev;
+    if (menu_open != menu_open_prev) {
+        menu_open_prev = menu_open;
+        menu_anim_ms = timer_get_ms();
+        menu_anim_closing = !menu_open;
+    }
+
+    toast_update();
+    tray_telemetry_tick();
+
     speaker_poll();
 
     if (term_service_ptr) term_service_ptr();
@@ -2645,6 +3061,53 @@ void desktop_tick(void) {
         desktop_format_clock(clock_buf, sizeof(clock_buf), true);
         fb_add_damage(0, 0, scr_w, topbar_h + 20);
         clock_tick = true;
+
+        /* Live real-time refresh for Power & Battery Manager, Network & Connectivity, and Browser about: pages */
+        wm_window_t *pw = wm_find("Power & Battery Manager");
+        if (pw) wm_invalidate(pw);
+        wm_window_t *nw = wm_find("Network & Connectivity");
+        if (nw) wm_invalidate(nw);
+        app_browser_tick();
+
+        /* Live real-time refresh for Power tray popup when open */
+        if (tray_popups_built && wg_popup_is_open(&tray_batt)) {
+            power_state_t ps;
+            power_get_state(&ps);
+            char b1[48], b2[48];
+            bool has_battery = (ps.battery_percent > 0 || ps.voltage_mv > 0);
+            if (has_battery) {
+                snprintf(b1, sizeof(b1), "Battery: %u%%", ps.battery_percent);
+                if (ps.is_charging) {
+                    snprintf(b2, sizeof(b2), (ps.battery_percent >= 100) ? "AC power (Full)" : "AC power (Charging)");
+                } else {
+                    uint32_t mins = (ps.battery_percent * 40) / 60;
+                    snprintf(b2, sizeof(b2), "On battery (~%uh %02um)", mins / 60, mins % 60);
+                }
+            } else {
+                snprintf(b1, sizeof(b1), "AC Power: Online");
+                snprintf(b2, sizeof(b2), "No ACPI battery (VM / Desktop)");
+            }
+            wg_popup_set_line(&tray_batt, 0, b1);
+            wg_popup_set_line(&tray_batt, 1, b2);
+        }
+
+        /* Live real-time refresh for the Network tray popup when open:
+         * SSID + signal strength follow the kernel's Wi-Fi state, and the
+         * Bluetooth/ethernet lines follow their toggles. */
+        if (tray_popups_built && wg_popup_is_open(&tray_net)) {
+            net_state_t ns;
+            net_get_state(&ns);
+            char n0[48], n1[48];
+            if (ns.wifi_enabled && ns.wifi_connected) {
+                snprintf(n0, sizeof(n0), "Wi-Fi: %s", ns.wifi_ssid);
+                snprintf(n1, sizeof(n1), "Signal %d%% (%d dBm)", ns.wifi_signal_pct, ns.wifi_dbm);
+            } else {
+                snprintf(n0, sizeof(n0), "Wi-Fi: off");
+                snprintf(n1, sizeof(n1), "Bluetooth: %s", ns.bt_enabled ? "on" : "off");
+            }
+            wg_popup_set_line(&tray_net, 0, n0);
+            wg_popup_set_line(&tray_net, 1, n1);
+        }
     }
 
     /* ---- Frame gate: composite only when the scene changed ----------------
@@ -2658,8 +3121,12 @@ void desktop_tick(void) {
     bool build = scene_event || hover_changed || clock_tick ||
                  (uint32_t)(now_ms - last_build_ms) >= 250;
     if (wm_any_dirty()) build = true;
-    if (menu_open || notif_center_open) build = true;
-    if (current_toast.active) build = true;
+    /* Window drags/resizes are pure mouse moves: without this they'd only
+     * repaint on the 250 ms heartbeat and drag at ~4 fps. */
+    if (wm_capture_active()) build = true;
+    if (menu_open || menu_anim_closing) build = true;
+    if (notif_center_open) build = true;
+    if (toast_count > 0) build = true;
     if (dnd_dragging) build = true;
     if (tray_popups_built &&
         (wg_popup_is_open(&tray_vol) || wg_popup_is_open(&tray_net) ||
@@ -2696,9 +3163,6 @@ void desktop_tick(void) {
     dbgcmd_frame_tick();
     wm_compose();
 
-    /* Render Rust GUI windows on top of C windows */
-    rust_gui_render_frame();
-
     draw_desktop_icons(bb, stride);
     if (dnd_dragging) dnd_draw(bb, stride);
     draw_top_bar(bb, stride);
@@ -2710,10 +3174,13 @@ void desktop_tick(void) {
     /* Screen-space overlays (tray popups, menu bar) draw through one surface
      * that wraps the back buffer so menu-bar/popup internals never clip. */
     surface_t full_surf;
+    memset(&full_surf, 0, sizeof(full_surf));
     full_surf.pixels = bb;
     full_surf.w = scr_w;
     full_surf.h = scr_h;
     full_surf.pitch = fb_get_stride() * 4;
+    /* damage/damage_count/full_damage must start zeroed: popup painting
+     * calls surface_damage() which reads and writes those fields. */
 
     draw_menu_bar_bb(bb, stride, &full_surf);
     if (tray_popups_built) {
@@ -2729,14 +3196,23 @@ void desktop_tick(void) {
 
     /* Track component hover damages */
     static int prev_dock_hot = -1;
+    static int prev_dock_pressed = -1;
     static int prev_menu_hot = -1;
     static bool prev_menu_open = false;
+    static int prev_topbar_hot = -1;
+    static int prev_topbar_pressed = -1;
 
-    if (dock_hot != prev_dock_hot) {
+    if (dock_hot != prev_dock_hot || dock_pressed != prev_dock_pressed) {
         int dx = dock_x - 10; if (dx < 0) dx = 0;
         int dy = dock_y - 10; if (dy < 0) dy = 0;
         fb_add_damage(dx, dy, dock_w + 20, dock_h + 20);
         prev_dock_hot = dock_hot;
+        prev_dock_pressed = dock_pressed;
+    }
+    if (topbar_hot != prev_topbar_hot || topbar_pressed != prev_topbar_pressed) {
+        fb_add_damage(0, 0, scr_w, topbar_h + 20);
+        prev_topbar_hot = topbar_hot;
+        prev_topbar_pressed = topbar_pressed;
     }
 
     /* Track the dock running-app dots (launch/exit/minimize of any slotted
@@ -2758,12 +3234,11 @@ void desktop_tick(void) {
     }
 
     if (menu_hot != prev_menu_hot || menu_open != prev_menu_open) {
-        int mmw = 310, mmh = 380;
-        int mmx = (scr_w - mmw) / 2;
-        int mmy = dock_y - mmh - 12;
-        int dmx = mmx - 6; if (dmx < 0) dmx = 0;
-        int dmy = mmy - 6; if (dmy < 0) dmy = 0;
-        fb_add_damage(dmx, dmy, mmw + 16, mmh + 20);
+        rect_t mcard;
+        menu_card_rect(&mcard);
+        int dmx = mcard.x - 6; if (dmx < 0) dmx = 0;
+        int dmy = mcard.y - 6 - MENU_SLIDE; if (dmy < 0) dmy = 0;
+        fb_add_damage(dmx, dmy, MENU_W + 12, MENU_H + 12 + MENU_SLIDE);
         fb_add_damage(0, 0, scr_w, topbar_h + 20);
         prev_menu_hot = menu_hot;
         prev_menu_open = menu_open;
@@ -2793,12 +3268,22 @@ void desktop_tick(void) {
 
     cursor_draw();
 
+    /* Present exactly once per frame: a mid-frame flush (after wm_compose)
+     * pushed a half-painted frame — missing icons, chrome and cursor — then
+     * pushed the rest, so the scanout caught partial frames and the desktop
+     * flickered. c_gui_render_frame() pushes only the accumulated damage. */
     static int frame_no = 0;
     if (frame_no++ < 5) {
         fb_flush_all();
     } else {
-        fb_flush();
+        c_gui_render_frame();
     }
+
+    /* Heartbeat breadcrumb: a stall or a dead desktop process is otherwise
+     * invisible on the serial log during the black-screen investigations. */
+    static uint32_t build_count;
+    if ((++build_count & 1023) == 0)
+        kprintf("[DESKTOP] build #%u\n", build_count);
 }
 
 void desktop_run(void) {
@@ -2807,14 +3292,14 @@ void desktop_run(void) {
         input_pump();
         uint32_t now = timer_get_ticks();
         uint32_t elapsed = now - last_frame_ticks;
-        if (elapsed >= 16) {
+        uint32_t target_ms = input_pending() ? 4 : 8;
+        if (elapsed >= target_ms) {
             last_frame_ticks = now;
             desktop_tick();
         } else {
-            /* Block until the next frame boundary instead of busy-yielding.
-             * Busy-yielding re-entered the scheduler thousands of times a
-             * second, flushing the TLB (CR3 reload) and starving other work. */
-            process_sleep(16 - elapsed);
+            /* Sleep in short slices until the next frame boundary so cursor
+             * moves render at ~125-250 Hz without starving other tasks. */
+            process_sleep(target_ms - elapsed);
         }
     }
 }

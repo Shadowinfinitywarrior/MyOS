@@ -2,11 +2,12 @@
 #include "theme.h"
 #include "logo.h"
 #include "util.h"
-#include "theme.h"
 #include "text.h"
 #include "cursor.h"
 #include "wm.h"
+#include "desktop.h"
 #include "../lib/string.h"
+#include "../lib/printf.h"
 #include "../kernel/heap.h"
 #include "../kernel/timer.h"
 #include "../kernel/storage.h"
@@ -14,7 +15,7 @@
 
 static auth_user_t users[AUTH_MAX_USERS];
 static int user_count = 0;
-static char current_user[AUTH_NAME_MAX] = "myos";
+static char current_user[AUTH_NAME_MAX] = "";
 static bool system_locked = true;
 static bool in_storage_load = false;
 
@@ -25,12 +26,26 @@ static int focused_field = 0; /* 0 = user list, 1 = password, 2 = sign in button
 static char error_message[64] = "";
 static uint32_t error_time = 0;
 static bool button_hover = false;
+static int  list_hot = -1;        /* hovered account row, -1 = none     */
+static bool pass_hover = false;   /* pointer over the password field    */
+static char  pass_mask = '*';     /* mask glyph drawn per password char */
+static uint32_t shake_start = 0;  /* ms timestamp of the last failure    */
+static uint32_t fade_start = 0;   /* ms timestamp of the fade-in         */
 
 /* ---- Lock screen user list (rows come from the auth users table) -------- */
 
 #define LOGIN_CARD_W   400
 #define LOGIN_ROW_H    30
 #define LOGIN_ROWS_VIS 4
+
+/* Failed-login feedback: a short horizontal shake of the whole card, driven
+ * by the wall clock so the amplitude is framerate-independent. */
+#define LOGIN_SHAKE_MS 340
+#define LOGIN_SHAKE_PX 7
+
+/* (Re)entering the lock screen fades the card in over the wallpaper. */
+#define LOGIN_FADE_MS  220
+#define LOGIN_TINT     RGB(0x06, 0x09, 0x12)
 
 static char login_users[AUTH_MAX_USERS][AUTH_NAME_MAX];
 static int  login_user_count;
@@ -51,6 +66,7 @@ static int login_max_scroll(void) {
 
 typedef struct {
     rect_t card;
+    rect_t list;      /* block enclosing the visible account rows */
     rect_t rows[LOGIN_ROWS_VIS];
     int   row_count;
     rect_t pass;
@@ -79,6 +95,10 @@ static void login_layout(login_layout_t *L, int scr_w, int scr_h) {
         L->rows[i].w = rows_w;
         L->rows[i].h = LOGIN_ROW_H - 4;
     }
+    L->list.x = rows_x - 6;
+    L->list.y = rows_y - 6;
+    L->list.w = rows_w + 12;
+    L->list.h = vis * LOGIN_ROW_H + 6;
 
     int inp_w = 300;
     int inp_x = card_x + (LOGIN_CARD_W - inp_w) / 2;
@@ -132,7 +152,9 @@ void auth_init(void) {
     users[0].active = true;
     user_count = 1;
 
-    strncpy(current_user, "myos", AUTH_NAME_MAX - 1);
+    /* No implicit session: gated os_control commands stay denied until a
+     * real AUTH_LOGIN sets current_user via auth_set_current_user(). */
+    current_user[0] = '\0';
     system_locked = true;
     focused_field = 1;   /* password field: the user row is preselected */
     input_user[0] = '\0';
@@ -140,6 +162,12 @@ void auth_init(void) {
     error_message[0] = '\0';
     login_user_sel = 0;
     login_list_scroll = 0;
+    button_hover = false;
+    list_hot = -1;
+    pass_hover = false;
+    error_time = 0;
+    shake_start = 0;
+    fade_start = timer_get_ms();   /* the lock screen fades in over the desktop */
 
     /* Restore accounts from persistent storage */
     in_storage_load = true;
@@ -235,14 +263,60 @@ void auth_set_current_user(const char *username) {
     current_user[AUTH_NAME_MAX - 1] = '\0';
 }
 
+void login_set_mask_char(char c) {
+    pass_mask = (c >= 32 && c <= 126) ? c : '*';
+}
+
+char login_mask_char(void) {
+    return pass_mask;
+}
+
+/* ---- motion helpers ------------------------------------------------------ */
+
+/* Horizontal shake offset while a failed login is still fresh (0 afterwards).
+ * A decaying oscillation: the amplitude shrinks to zero over LOGIN_SHAKE_MS. */
+static int login_shake_offset(void) {
+    if (!shake_start) return 0;
+    uint32_t now = timer_get_ms();
+    if (now - shake_start >= LOGIN_SHAKE_MS) {
+        shake_start = 0;
+        return 0;
+    }
+    uint32_t t = now - shake_start;
+    /* one direction step per fifth of the duration, amplitude decays linearly */
+    int seg = LOGIN_SHAKE_MS / 5;
+    int sign = ((t / (unsigned)seg) & 1) ? -1 : 1;
+    int amp = LOGIN_SHAKE_PX * (int)(LOGIN_SHAKE_MS - t) / (int)LOGIN_SHAKE_MS;
+    return amp * sign;
+}
+
+/* 0..255 fade-in progress of the lock screen, 255 = fully opaque. */
+static int login_fade_alpha(void) {
+    if (!fade_start) return 255;
+    uint32_t now = timer_get_ms();
+    if (now - fade_start >= LOGIN_FADE_MS) {
+        fade_start = 0;
+        return 255;
+    }
+    int a = (int)(255u * (now - fade_start) / LOGIN_FADE_MS);
+    return a < 0 ? 0 : (a > 255 ? 255 : a);
+}
+
 bool login_is_locked(void) {
     return system_locked;
 }
 
 void login_lock(void) {
     system_locked = true;
+    current_user[0] = '\0';   /* locked screen = no authenticated session */
     input_pass[0] = '\0';
     error_message[0] = '\0';
+    button_hover = false;
+    list_hot = -1;
+    pass_hover = false;
+    error_time = 0;
+    shake_start = 0;
+    fade_start = timer_get_ms();   /* fade in over whatever was on screen */
     /* Preselect the account that is currently signed in (or the first one). */
     login_user_count = auth_get_users(login_users, AUTH_MAX_USERS);
     login_user_sel = 0;
@@ -264,6 +338,9 @@ void login_unlock(void) {
     system_locked = false;
     input_pass[0] = '\0';
     error_message[0] = '\0';
+    shake_start = 0;
+    fade_start = 0;
+    cursor_set_context(CUR_CTX_NORMAL);
     wm_window_t *term = wm_find("MyOS Terminal");
     if (!term) term = wm_find("Terminal");
     if (term) wm_focus(term);
@@ -422,26 +499,24 @@ static bool      login_bg_valid;
 
 /* Sample a spread of wallpaper pixels so a theme/wallpaper change invalidates
  * the cache without the desktop having to tell us explicitly. */
-static uint32_t login_wallpaper_sig(uint32_t *bb, int stride, int w, int h) {
-    uint32_t s = 0x811C9DC5u;
-    int mw = w > 1 ? w - 1 : 1;
-    int mh = h > 1 ? h - 1 : 1;
-    for (int i = 0; i < 64; i++) {
-        int x = (int)((uint64_t)i * (uint64_t)mw / 63);
-        int y = (int)((((uint32_t)i * 2654435761u) >> 26) * (uint32_t)mh / 63);
-        s = (s ^ bb[(size_t)y * (size_t)stride + x]) * 16777619u;
-    }
-    return s ? s : 1u;
-}
 
 /* Draw the wallpaper-independent static layers (tint, card, shadow, glint,
  * logo, titles) onto dst. */
+/* Drop the full-screen cache: it exists only to make the lock screen cheap,
+ * and holding 5.76 MB of heap while the desktop runs is waste. Called on
+ * unlock (and on lock re-entry the cache simply rebuilds from the wallpaper). */
+void login_release_cache(void) {
+    if (login_bg) {
+        kfree(login_bg);
+        login_bg = NULL;
+        login_bg_valid = false;
+    }
+}
+
 static void login_draw_static(uint32_t *dst, int dstride, int w, int h) {
     login_users_refresh();
     login_layout_t L;
     login_layout(&L, w, h);
-    rect_t screen = { 0, 0, w, h };
-    draw_bb_round_rect(dst, dstride, w, h, &screen, 0, RGB(0x06, 0x09, 0x12), 170);
 
     rect_t card = L.card;
     ui_render_panel(dst, dstride, &card);
@@ -468,6 +543,59 @@ static void login_draw_static(uint32_t *dst, int dstride, int w, int h) {
                  w, h, sub2, RGB(0x76, 0x8E, 0xB0));
 }
 
+/* Composite the cached static screen onto the back buffer: straight per-row
+ * copies normally, a horizontal shift of the card band while the error shake
+ * runs, and a whole-screen blend while the fade-in runs. The vacated strip a
+ * shift leaves behind gets the same desktop tint the static layer painted, so
+ * the edge of the moving card never shows raw wallpaper. */
+static void login_blit_bg(uint32_t *bb, int stride, int scr_w, int scr_h,
+                          int shake_dx, int fade_alpha,
+                          const login_layout_t *L) {
+    int y0 = L->card.y - 20;
+    int y1 = L->card.y + L->card.h + 20;
+    if (y0 < 0) y0 = 0;
+    if (y1 > scr_h) y1 = scr_h;
+
+    for (int y = 0; y < scr_h; y++) {
+        uint32_t *dst = bb + (size_t)y * (size_t)stride;
+        const uint32_t *src = login_bg + (size_t)y * (size_t)scr_w;
+        int dx = (y >= y0 && y < y1) ? shake_dx : 0;
+
+        if (dx != 0) {
+            int w = scr_w - (dx < 0 ? -dx : dx);
+            if (w > 0) {
+                if (dx > 0) memcpy(dst + dx, src, (size_t)w * 4u);
+                else        memcpy(dst, src - dx, (size_t)w * 4u);
+            }
+            int vx0 = dx > 0 ? 0 : scr_w + dx;
+            int vx1 = dx > 0 ? dx : scr_w;
+            for (int x = vx0; x < vx1; x++) {
+                uint32_t d = dst[x];
+                uint32_t dr = (d >> 16) & 0xFF, dg = (d >> 8) & 0xFF, db = d & 0xFF;
+                uint32_t sr = (LOGIN_TINT >> 16) & 0xFF;
+                uint32_t sg = (LOGIN_TINT >> 8) & 0xFF;
+                uint32_t sb = LOGIN_TINT & 0xFF;
+                uint32_t a = 170;
+                dst[x] = ((sr * a + dr * (255 - a)) / 255u) << 16 |
+                         ((sg * a + dg * (255 - a)) / 255u) << 8 |
+                         ((sb * a + db * (255 - a)) / 255u);
+            }
+        } else if (fade_alpha >= 255) {
+            memcpy(dst, src, (size_t)scr_w * 4u);
+        } else {
+            uint32_t a = (uint32_t)fade_alpha;
+            for (int x = 0; x < scr_w; x++) {
+                uint32_t d = dst[x], s = src[x];
+                uint32_t dr = (d >> 16) & 0xFF, dg = (d >> 8) & 0xFF, db = d & 0xFF;
+                uint32_t sr = (s >> 16) & 0xFF, sg = (s >> 8) & 0xFF, sb = s & 0xFF;
+                dst[x] = ((sr * a + dr * (255 - a)) / 255u) << 16 |
+                         ((sg * a + dg * (255 - a)) / 255u) << 8 |
+                         ((sb * a + db * (255 - a)) / 255u);
+            }
+        }
+    }
+}
+
 /* Render login screen */
 void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
     if (!system_locked) return;
@@ -485,36 +613,63 @@ void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
     if (!login_bg) {
         login_bg = (uint32_t *)kmalloc((size_t)scr_w * (size_t)scr_h * 4u);
         if (login_bg) { login_bg_w = scr_w; login_bg_h = scr_h; login_bg_valid = false; }
+        else {
+            static bool warned_alloc;
+            if (!warned_alloc) {
+                warned_alloc = true;
+                kprintf("[LOGIN] %ux%u cache allocation failed; rendering inline\n",
+                        (unsigned)scr_w, (unsigned)scr_h);
+            }
+        }
     }
+
+    int shake_dx = login_shake_offset();
+    int fade_alpha = login_fade_alpha();
+    login_layout_t L;
+    login_layout(&L, scr_w, scr_h);
 
     bool full = false;
     if (login_bg) {
-        uint32_t sig = login_wallpaper_sig(bb, stride, scr_w, scr_h) ^
+        /* Cache key: the wallpaper is only repainted when the shell asks for
+         * it (theme/mode change), so a generation counter is a stable key.
+         * Pixel sampling was both slow and wrong here: every caret blink and
+         * cursor move changed the hash, the cache then rebuilt from an
+         * already-composited frame, and the login scrim compounded until the
+         * wallpaper went pure black on some boots. */
+        uint32_t sig = desktop_wallpaper_epoch ^
                        ((uint32_t)login_user_count * 2654435761u);
         if (!login_bg_valid || sig != login_bg_sig) {
-            for (int y = 0; y < scr_h; y++)
-                memcpy(login_bg + (size_t)y * (size_t)scr_w,
-                       (uint8_t *)bb + (size_t)y * (size_t)stride * 4u,
-                       (size_t)scr_w * 4u);
+            /* Start the cache from the pristine wallpaper, not from the back
+             * buffer (which already carries last frame's composite, tint
+             * included). This is what keeps the wallpaper bright. */
+            desktop_paint_wallpaper(login_bg, scr_w);
             login_draw_static(login_bg, scr_w, scr_w, scr_h);
             login_bg_sig = sig;
             login_bg_valid = true;
             full = true;
         }
-        for (int y = 0; y < scr_h; y++)
-            memcpy((uint8_t *)bb + (size_t)y * (size_t)stride * 4u,
-                   login_bg + (size_t)y * (size_t)scr_w,
-                   (size_t)scr_w * 4u);
+        login_blit_bg(bb, stride, scr_w, scr_h, shake_dx, fade_alpha, &L);
     } else {
-        /* No cache available (allocation failed): render static layers inline. */
+        /* No cache available (allocation failed): render static layers inline.
+         * The wallpaper has to be repainted each frame here because there is
+         * no cached copy to restore it from. */
+        desktop_paint_wallpaper(bb, stride);
         login_draw_static(bb, stride, scr_w, scr_h);
         full = true;
     }
 
     /* ---- dynamic layers: small, redrawn every frame ---- */
-    login_layout_t L;
-    login_layout(&L, scr_w, scr_h);
+    /* The shake is a rigid shift of the card, so every dynamic element moves
+     * with it. */
+    if (shake_dx != 0) {
+        L.card.x += shake_dx;
+        L.list.x += shake_dx;
+        L.pass.x += shake_dx;
+        L.button.x += shake_dx;
+        for (int i = 0; i < L.row_count; i++) L.rows[i].x += shake_dx;
+    }
     int card_w = L.card.w, card_x = L.card.x, card_y = L.card.y;
+    bool p_error = (error_message[0] != '\0');
 
     /* User list rows: selectable accounts from the auth users table */
     for (int i = 0; i < L.row_count; i++) {
@@ -522,11 +677,13 @@ void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
         if (idx < 0 || idx >= login_user_count) continue;
         rect_t *r = &L.rows[i];
         bool sel = (idx == login_user_sel);
+        bool hov = (list_hot == idx) && !sel;
         const char *name = login_users[idx];
         draw_bb_round_rect(bb, stride, scr_w, scr_h, r, 6,
                            sel ? TH_SELECTION : TH_SURFACE_ALT, 255);
         draw_bb_round_outline(bb, stride, scr_w, scr_h, r, 6,
-                              sel ? TH_ACCENT_PRIMARY : TH_BORDER, 255);
+                              sel ? TH_ACCENT_PRIMARY
+                                  : hov ? TH_TEXT_MUTED : TH_BORDER, 255);
         rect_t av = { r->x + 8, r->y + 3, 20, 20 };
         draw_bb_round_rect(bb, stride, scr_w, scr_h, &av, 10,
                            sel ? TH_ACCENT_PRIMARY : TH_BORDER, 255);
@@ -545,38 +702,52 @@ void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
         }
     }
 
-    /* Password Input Box: flat field */
+    /* Focus ring on the account list while it owns the keyboard. */
+    if (focused_field == 0 && login_user_count > 0) {
+        draw_bb_round_outline(bb, stride, scr_w, scr_h, &L.list, 8,
+                              TH_ACCENT_PRIMARY, 210);
+    }
+
+    /* Password Input Box: flat field with a focus ring, or a red error ring
+     * while a failed login is still on screen. */
     rect_t p_box = L.pass;
     bool p_focus = (focused_field == 1);
     ui_render_field(bb, stride, &p_box);
-    if (p_focus) {
+    if (p_error) {
+        draw_bb_round_outline(bb, stride, scr_w, scr_h, &p_box, 8, TH_TERM_ERR, 235);
+    } else if (p_focus) {
         draw_bb_round_outline(bb, stride, scr_w, scr_h, &p_box, 8,
                               TH_ACCENT_PRIMARY, 220);
+    } else if (pass_hover) {
+        draw_bb_round_outline(bb, stride, scr_w, scr_h, &p_box, 8, TH_TEXT_MUTED, 200);
     }
-    if (input_pass[0] == '\0') {
+
+    char mask[2] = { pass_mask, '\0' };
+    int mask_w = text_width(font_ui(), mask);
+    int visible = (int)strlen(input_pass);
+    while (visible > 0 && 14 + visible * mask_w > p_box.w - 8) visible--;
+    if (visible < 0) visible = 0;
+
+    if (visible == 0) {
         draw_bb_text(bb, stride, font_ui(), p_box.x + 14, p_box.y + 10, scr_w, scr_h,
-                     "Password", RGB(0x60, 0x74, 0x94));
+                     "Password", TH_TEXT_MUTED);
     } else {
-        /* Draw bullet dots */
-        int pass_len = (int)strlen(input_pass);
-        int dot_x = p_box.x + 14;
-        for (int d = 0; d < pass_len && d < 24; d++) {
-            rect_t dot = { dot_x, p_box.y + 15, 6, 6 };
-            draw_bb_round_rect(bb, stride, scr_w, scr_h, &dot, 3, RGB(0xFF, 0xFF, 0xFF), 255);
-            dot_x += 10;
+        for (int d = 0; d < visible; d++) {
+            draw_bb_text(bb, stride, font_ui(), p_box.x + 14 + d * mask_w,
+                         p_box.y + 10, scr_w, scr_h, mask, TH_TEXT_PRIMARY);
         }
     }
     if (p_focus && ((timer_get_ms() / 500) % 2 == 0)) {
-        int cx = p_box.x + 14 + ((int)strlen(input_pass) * 10);
+        int cx = p_box.x + 14 + (visible * mask_w);
         rect_t cur = { cx, p_box.y + 8, 2, 20 };
-        draw_bb_round_rect(bb, stride, scr_w, scr_h, &cur, 0, RGB(0x58, 0xB5, 0xFF), 255);
+        draw_bb_round_rect(bb, stride, scr_w, scr_h, &cur, 0, TH_ACCENT_PRIMARY, 255);
     }
 
     /* Error Message display (if any) */
     if (error_message[0]) {
         int ew = text_width(font_ui(), error_message);
         draw_bb_text(bb, stride, font_ui(), card_x + (card_w - ew) / 2, L.err_y,
-                     scr_w, scr_h, error_message, RGB(0xFF, 0x5F, 0x56));
+                     scr_w, scr_h, error_message, TH_TERM_ERR);
     }
 
     /* Sign In Button: flat accent button */
@@ -585,9 +756,10 @@ void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
                      focused_field == 2, RGB(0xFF, 0xFF, 0xFF));
 
     /* Damage only what can change frame to frame: the full screen when the
-     * cached background was just rebuilt, otherwise just the card interior that
-     * holds the user rows, password box, error text, button and caret. */
-    if (full) {
+     * cached background was just rebuilt, or while the fade-in / error shake
+     * runs (they touch the whole screen), otherwise just the card interior
+     * that holds the user rows, password box, error text, button and caret. */
+    if (full || fade_alpha < 255 || shake_dx != 0) {
         fb_add_damage(0, 0, scr_w, scr_h);
     } else {
         int dy = L.rows[0].y - 10;
@@ -613,6 +785,7 @@ static void try_login(void) {
         input_pass[0] = '\0';
         focused_field = 1;
         error_time = timer_get_seconds();
+        shake_start = timer_get_ms();   /* the card shakes on the failed attempt */
     }
 }
 
@@ -630,6 +803,21 @@ bool login_handle_event(const gui_event_t *ev) {
 
     if (ev->type == EV_MOUSE_MOVE) {
         button_hover = rect_contains_point(&L.button, ev->x, ev->y);
+        pass_hover = rect_contains_point(&L.pass, ev->x, ev->y);
+        int hot = -1;
+        for (int i = 0; i < L.row_count; i++) {
+            int idx = login_list_scroll + i;
+            if (idx < login_user_count &&
+                rect_contains_point(&L.rows[i], ev->x, ev->y)) {
+                hot = idx;
+                break;
+            }
+        }
+        list_hot = hot;
+        /* Cursor context follows whatever the pointer is over. */
+        if (button_hover || list_hot >= 0) cursor_set_context(CUR_CTX_HAND);
+        else if (pass_hover)               cursor_set_context(CUR_CTX_TEXT);
+        else                               cursor_set_context(CUR_CTX_NORMAL);
         return true;
     }
 

@@ -33,6 +33,9 @@ int ramfs_write(vfs_node_t *node, uint64_t offset, uint32_t size, const void *bu
     }
     memcpy(rn->data + offset, buf, size);
     if (offset + size > rn->size) rn->size = offset + size;
+    /* Keep the VFS-level length in sync: execve sizes a file from
+     * node->length, so a stale zero there makes every exec fail. */
+    rn->vfs.length = rn->size;
     return size;
 }
 

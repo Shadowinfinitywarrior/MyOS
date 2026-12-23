@@ -43,6 +43,14 @@ pid_t exec(const char *path) {
     return _syscall(SYS_EXECVE, (long)path, 0, 0, 0, 0, 0);
 }
 
+pid_t execv(const char *path, char *const argv[]) {
+    return _syscall(SYS_EXECVE, (long)path, (long)argv, 0, 0, 0, 0);
+}
+
+pid_t execve(const char *path, char *const argv[], char *const envp[]) {
+    return _syscall(SYS_EXECVE, (long)path, (long)argv, (long)envp, 0, 0, 0);
+}
+
 pid_t getpid(void) {
     return _syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0);
 }
@@ -74,6 +82,11 @@ pid_t wait(pid_t pid, int *status) {
 
 int kill(pid_t pid, int sig) {
     long ret = _syscall(SYS_KILL, pid, sig, 0, 0, 0, 0);
+    return (int)ret;
+}
+
+int dmesg(char *buf, size_t len) {
+    long ret = _syscall(SYS_DMESG, (long)buf, (long)len, 0, 0, 0, 0);
     return (int)ret;
 }
 
@@ -240,9 +253,11 @@ int snprintf(char *str, size_t size, const char *format, ...) {
                 int n = __builtin_va_arg(args, int);
                 char buf[12];
                 int i = 0, neg = 0;
-                if (n < 0) { neg = 1; n = -n; }
-                if (n == 0) { buf[i++] = '0'; }
-                while (n > 0 && i < 11) { buf[i++] = '0' + (n % 10); n /= 10; }
+                unsigned int un;
+                if (n < 0) { neg = 1; un = (unsigned int)(-(long)n); }
+                else un = (unsigned int)n;
+                if (un == 0) { buf[i++] = '0'; }
+                while (un > 0 && i < 11) { buf[i++] = '0' + (un % 10); un /= 10; }
                 if (neg) buf[i++] = '-';
                 while (i > 0 && written < (int)size - 1) str[written++] = buf[--i];
                 break;
@@ -281,12 +296,12 @@ int snprintf(char *str, size_t size, const char *format, ...) {
                 break;
             }
             default:
-                if (written < (int)size - 1) { str[written++] = '%'; str[written++] = *format; }
+                if (written + 1 < (int)size) { str[written++] = '%'; str[written++] = *format; }
                 break;
         }
         format++;
     }
-    str[written] = '\0';
+    if (size > 0) str[written < (int)size ? written : (int)size - 1] = '\0';
     __builtin_va_end(args);
     return written;
 }
@@ -382,12 +397,29 @@ int printf(const char *fmt, ...) {
         }
         fmt++;
         switch (*fmt) {
-            case 'd':
-                print_int(__builtin_va_arg(args, int));
+            case 'd': {
+                int n = __builtin_va_arg(args, int);
+                char nb[12];
+                int ni = 0, nneg = 0;
+                unsigned int un;
+                if (n < 0) { nneg = 1; un = (unsigned int)(-(long)n); }
+                else un = (unsigned int)n;
+                if (un == 0) nb[ni++] = '0';
+                while (un > 0 && ni < 11) { nb[ni++] = '0' + (un % 10); un /= 10; }
+                if (nneg) nb[ni++] = '-';
+                int ndigits = ni;
+                while (ni > 0) putchar(nb[--ni]);
+                written += ndigits;
                 break;
-            case 'x':
-                print_hex(__builtin_va_arg(args, unsigned int));
+            }
+            case 'x': {
+                unsigned int n = __builtin_va_arg(args, unsigned int);
+                const char *hx = "0123456789abcdef";
+                putchar('0'); putchar('x');
+                for (int i = 28; i >= 0; i -= 4) putchar(hx[(n >> i) & 0xF]);
+                written += 10;
                 break;
+            }
             case 's': {
                 const char *s = __builtin_va_arg(args, const char *);
                 if (!s) s = "(null)";
@@ -455,5 +487,132 @@ int sigprocmask(int how, const uint32_t *set, uint32_t *oldset) {
 
 int sigreturn(void *saved_regs) {
     return (int)_syscall(SYS_SIGRETURN, (long)saved_regs, 0, 0, 0, 0, 0);
+}
+
+/* ==========================================
+ * Memory allocation (simple bump allocator via mmap)
+ * ========================================== */
+static void *heap_base = NULL;
+static void *heap_end = NULL;
+static void *heap_top = NULL;
+
+static void heap_init(void) {
+    if (heap_base) return;
+    /* Allocate 1MB initial heap */
+    heap_base = mmap(NULL, 1024 * 1024, 3, 0x22, -1, 0); /* PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS */
+    heap_end = (char *)heap_base + 1024 * 1024;
+    heap_top = heap_base;
+}
+
+void *malloc(size_t size) {
+    if (size == 0) return NULL;
+    heap_init();
+    size = (size + 7) & ~7; /* 8-byte align */
+    if ((char *)heap_top + size > (char *)heap_end) {
+        /* Expand heap */
+        size_t new_size = 1024 * 1024;
+        void *new_heap = mmap(NULL, new_size, 3, 0x22, -1, 0);
+        if (new_heap == (void *)-1) return NULL;
+        /* For simplicity, just use new allocation */
+        heap_top = new_heap;
+        heap_end = (char *)new_heap + new_size;
+    }
+    void *ptr = heap_top;
+    heap_top = (char *)heap_top + size;
+    return ptr;
+}
+
+void free(void *ptr) {
+    (void)ptr; /* Simple allocator - no free implementation */
+}
+
+void *calloc(size_t nmemb, size_t size) {
+    size_t total = nmemb * size;
+    void *ptr = malloc(total);
+    if (ptr) memset(ptr, 0, total);
+    return ptr;
+}
+
+void *realloc(void *ptr, size_t size) {
+    void *new_ptr = malloc(size);
+    if (new_ptr && ptr) {
+        /* We don't track allocation sizes, so just copy a reasonable amount */
+        memcpy(new_ptr, ptr, size);
+    }
+    return new_ptr;
+}
+
+/* ==========================================
+ * Simple sscanf implementation
+ * ========================================== */
+int sscanf(const char *str, const char *format, ...) {
+    __builtin_va_list args;
+    __builtin_va_start(args, format);
+
+    int matched = 0;
+    const char *s = str;
+    const char *f = format;
+
+    while (*f && *s) {
+        if (*f != '%') {
+            if (*f == *s) { f++; s++; continue; }
+            break;
+        }
+        f++;
+        if (*f == '0' && *(f+1) == '2' && *(f+2) == 'x') {
+            f += 3;
+            /* %02x - parse two hex digits */
+            uint8_t *out = __builtin_va_arg(args, uint8_t *);
+            int val = 0;
+            for (int i = 0; i < 2; i++) {
+                char c = *s++;
+                if (c >= '0' && c <= '9') val = (val << 4) | (c - '0');
+                else if (c >= 'a' && c <= 'f') val = (val << 4) | (c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') val = (val << 4) | (c - 'A' + 10);
+                else break;
+            }
+            *out = (uint8_t)val;
+            matched++;
+        } else if (*f == 'x') {
+            f++;
+            /* %x - parse hex */
+            unsigned int *out = __builtin_va_arg(args, unsigned int *);
+            unsigned int val = 0;
+            while (*s) {
+                char c = *s;
+                if (c >= '0' && c <= '9') val = (val << 4) | (c - '0');
+                else if (c >= 'a' && c <= 'f') val = (val << 4) | (c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') val = (val << 4) | (c - 'A' + 10);
+                else break;
+                s++;
+            }
+            *out = val;
+            matched++;
+        } else if (*f == 'd') {
+            f++;
+            int *out = __builtin_va_arg(args, int *);
+            int val = 0;
+            int neg = 0;
+            if (*s == '-') { neg = 1; s++; }
+            while (*s >= '0' && *s <= '9') {
+                val = val * 10 + (*s - '0');
+                s++;
+            }
+            *out = neg ? -val : val;
+            matched++;
+        } else {
+            break;
+        }
+    }
+
+    __builtin_va_end(args);
+    return matched;
+}
+
+/* ==========================================
+ * lseek
+ * ========================================== */
+off_t lseek(int fd, off_t offset, int whence) {
+    return (off_t)_syscall(SYS_LSEEK, (long)fd, offset, whence, 0, 0, 0);
 }
 

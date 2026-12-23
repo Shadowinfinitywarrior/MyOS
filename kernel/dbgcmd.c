@@ -11,6 +11,7 @@
  *            NetSurf render core and report title/height/link count
  */
 #include "timer.h"
+#include "../fs/vfs.h"
 #include "../include/dbgcmd.h"
 #include "../lib/string.h"
 #include "../drivers/serial.h"
@@ -27,10 +28,15 @@
 #include "../kernel/vtty.h"
 #include "../lib/printf.h"
 
-/* gui/nsfetch.c - fetch layer for the render core (Phase 6, M2). */
+/* gui/nsfetch.c - fetch layer for the render core (Phase 6, M2). - DISABLED */
+#if 0
 bool        nsfetch_load(const char *target, char *out, int out_size, int *out_len);
 const char *nsfetch_last_error(void);
 int         nsfetch_bytes_fetched(void);
+#else
+static bool nsfetch_load(const char *target, char *out, int out_size, int *out_len) { (void)target; (void)out; (void)out_size; (void)out_len; return false; }
+static const char *nsfetch_last_error(void) { return "NetSurf not built"; }
+#endif
 
 #define DBG_LINE_MAX 64
 #define DBG_SAMPLES  32
@@ -48,9 +54,29 @@ static uint32_t last_periodic_ms;
 static void cmd_help(void) {
     kprintf("[DBG] commands: dbfb framebuffer | dbwin windows | dbtime frame time |"
             " dbgon/dbgoff periodic frame log | fbmode WxH switch display mode |"
-            " dbmem heap/pmm/proc stats | dbgunlock | launch <App> | closeterm |"
+            " dbmem heap/pmm/proc stats | heaptest <MiB> heap growth check | procdump [/proc/file] | dbgunlock | launch <App> | closeterm |"
             " type <text> | menutype <text> | altf4 | hb on/off | browse /path-or-url |"
             " netstat | fetch http://host/path\n");
+}
+
+/* procdump - read a /proc file through the VFS and print it. Verifies the
+ * procfs -> ramfs -> VFS read path end to end (C2/C11). */
+static void cmd_procdump(const char *arg) {
+    while (*arg == ' ') arg++;
+    const char *path = *arg ? arg : "/proc/meminfo";
+    vfs_node_t *n = vfs_resolve_path(path);
+    if (!n) {
+        kprintf("[PROC] %s: not found\n", path);
+        return;
+    }
+    char buf[1024];
+    int got = vfs_read(n, 0, sizeof(buf) - 1, buf);
+    if (got < 0) {
+        kprintf("[PROC] %s: read failed\n", path);
+        return;
+    }
+    buf[got] = '\0';
+    kprintf("[PROC] %s (%d bytes):\n%s", path, got, buf);
 }
 
 static void cmd_dbmem(void) {
@@ -61,6 +87,47 @@ static void cmd_dbmem(void) {
             (unsigned long long)pmm_get_free_pages(),
             (unsigned long long)pmm_get_total_pages(),
             (unsigned)process_count(), vtty_count());
+}
+
+/* heaptest <MiB>: kernel-allocate N MiB in 64 KiB chunks. The heap starts at
+ * 16 MiB and must grow past it (each growth prints a "[HEAP] grew" line)
+ * instead of returning NULL. Everything is freed afterwards. Used as the C3
+ * (dynamic heap growth) regression check. */
+static void cmd_heaptest(const char *arg) {
+    uint32_t mib = 40;
+    if (arg && *arg) {
+        uint32_t v = 0;
+        bool any = false;
+        for (const char *p = arg; *p; p++) {
+            if (*p < '0' || *p > '9') continue;
+            v = v * 10 + (uint32_t)(*p - '0');
+            any = true;
+        }
+        if (any) mib = v;
+    }
+    if (mib < 1 || mib > 120) {
+        kprintf("[HEAPTEST] range 1..120 MiB\n");
+        return;
+    }
+    enum { CHUNK = 64 * 1024, MAX_CHUNKS = 2048 };
+    static void *chunks[MAX_CHUNKS];
+    size_t want = (size_t)mib * 1024 * 1024;
+    size_t got = 0;
+    int n = 0;
+    while (got + CHUNK <= want && n < MAX_CHUNKS) {
+        void *p = kmalloc(CHUNK);
+        if (!p) break;
+        chunks[n++] = p;
+        got += CHUNK;
+    }
+    kprintf("[HEAPTEST] allocated %u MiB in %d chunks%s\n",
+            (unsigned)(got / (1024 * 1024)), n,
+            (got < want) ? " (stopped short!)" : "");
+    for (int i = 0; i < n; i++) kfree(chunks[i]);
+    size_t used = 0, free = 0;
+    heap_stats(&used, &free);
+    kprintf("[HEAPTEST] freed; heap_used=%uK heap_free=%uK\n",
+            (unsigned)(used / 1024), (unsigned)(free / 1024));
 }
 
 /* Minimal "600x480" parser (no libc stdio in the freestanding kernel). */
@@ -339,6 +406,8 @@ static void cmd_dbtime(void) {
 static void dbg_exec(const char *cmd) {
     if (strcmp(cmd, "dbfb") == 0)        cmd_dbfb();
     else if (strcmp(cmd, "dbmem") == 0)  cmd_dbmem();
+    else if (strncmp(cmd, "procdump", 8) == 0) cmd_procdump(cmd + 8);
+    else if (strncmp(cmd, "heaptest", 8) == 0) cmd_heaptest(cmd + 8);
     else if (strcmp(cmd, "dbwin") == 0)  cmd_dbwin();
     else if (strcmp(cmd, "dbtime") == 0) cmd_dbtime();
     else if (strncmp(cmd, "fbmode ", 7) == 0) cmd_fbmode(cmd + 7);

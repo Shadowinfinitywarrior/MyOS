@@ -129,15 +129,12 @@ static void show_help(void) {
     puts("  drivers                    - List active kernel hardware drivers");
     puts("  lspci                      - Scan and list all PCI hardware devices");
     puts("");
-    puts("[ Debian Package Management (APT / DPKG) ]");
-    puts("  apt update                 - Synchronize package repository index");
-    puts("  apt install <pkg>          - Install package (.deb unpacking into /bin)");
-    puts("  apt remove <pkg>           - Remove package from system");
-    puts("  apt list [--installed]     - List all or installed packages");
-    puts("  apt show <pkg>             - Display RFC822 Debian package metadata");
-    puts("  dpkg -i <file.deb>         - Unpack and install .deb archive directly");
+    puts("[ Debian Package Management (DPKG only) ]");
+    puts("  dpkg -i <file.deb>         - Unpack and install .deb archive directly (real)");
     puts("  dpkg -l                    - List packages in dpkg status database");
     puts("  dpkg -s <pkg>              - Report status of package");
+    puts("  dpkg -r <pkg>              - Remove package from status database (files not removed)");
+    puts("  apt update/install/remove  - NOT IMPLEMENTED (no package repository)");
     puts("");
     puts("[ Inbuilt Applications ]");
     puts("  calc / calculator          - Launch modern arithmetic calculator");
@@ -442,34 +439,9 @@ int main(void) {
 
         /* ---- Debian APT Package Manager Commands ---- */
         } else if (strcmp(argv[0], "apt") == 0 || strcmp(argv[0], "apt-get") == 0) {
-            if (argc < 2) {
-                puts("Usage: apt [update | install <pkg> | remove <pkg> | list | show <pkg>]");
-            } else if (strcmp(argv[1], "update") == 0) {
-                os_control(OS_CMD_PKG_UPDATE, 0, 0, 0);
-            } else if (strcmp(argv[1], "install") == 0) {
-                if (argc < 3) {
-                    puts("Usage: apt install <package-name>");
-                } else {
-                    os_control(OS_CMD_PKG_INSTALL, (long)argv[2], 0, 0);
-                }
-            } else if (strcmp(argv[1], "remove") == 0 || strcmp(argv[1], "purge") == 0) {
-                if (argc < 3) {
-                    puts("Usage: apt remove <package-name>");
-                } else {
-                    os_control(OS_CMD_PKG_REMOVE, (long)argv[2], 0, 0);
-                }
-            } else if (strcmp(argv[1], "list") == 0) {
-                bool installed = (argc > 2 && (strcmp(argv[2], "--installed") == 0 || strcmp(argv[2], "-i") == 0));
-                os_control(OS_CMD_PKG_LIST, (long)installed, 0, 0);
-            } else if (strcmp(argv[1], "show") == 0 || strcmp(argv[1], "info") == 0) {
-                if (argc < 3) {
-                    puts("Usage: apt show <package-name>");
-                } else {
-                    os_control(OS_CMD_PKG_SHOW, (long)argv[2], 0, 0);
-                }
-            } else {
-                printf("Unknown apt command '%s'. Available: update, install, remove, list, show\n", argv[1]);
-            }
+            puts("E: apt is not implemented - no package repository configured.");
+            puts("   Use 'dpkg -i <file.deb>' to install local .deb packages directly.");
+            puts("   Use 'dpkg -l' to list packages, 'dpkg -s <pkg>' for status.");
 
         /* ---- Debian DPKG Low-Level Package Manager ---- */
         } else if (strcmp(argv[0], "dpkg") == 0) {
@@ -603,11 +575,7 @@ int main(void) {
             puts("\x1b[1;35mSystem entered low-power Standby Mode. Press any key or move mouse to resume.\x1b[0m");
         } else if (strcmp(argv[0], "wifi") == 0) {
             if (argc > 1 && strcmp(argv[1], "scan") == 0) {
-                puts("Scanning Wi-Fi channels (2.4 GHz & 5.0 GHz)...");
-                puts("Detected Networks:");
-                puts("  \x1b[1;32m*\x1b[0m [94% Signal] MyOS-HyperNet-5G   (WPA3-Personal, Ch 36, 5.0 GHz) \x1b[1;32m[Connected]\x1b[0m");
-                puts("  * [76% Signal] FiberLink-Access4   (WPA2-PSK, Ch 1, 2.4 GHz)");
-                puts("  * [45% Signal] Guest-Airport       (Open, Ch 6, 2.4 GHz)");
+                puts("Wi-Fi scan not available: no Wi-Fi driver installed.");
             } else if (argc > 1 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0 || strcmp(argv[1], "toggle") == 0)) {
                 long st = os_control(OS_CMD_NET_WIFI, 0, 0, 0);
                 printf("Wi-Fi interface (wlan0) is now %s.\n", st ? "\x1b[1;32mENABLED\x1b[0m" : "\x1b[1;31mDISABLED\x1b[0m");
