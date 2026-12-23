@@ -336,26 +336,26 @@ $(BUILD)/kernel_stub.o: kernel/kernel_stub.asm | $(BUILD)
 	$(AS) $(ASFLAGS) $< -o $@
 
 $(BUILD)/%.o: net/%.c | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: kernel/%.c | $(BUILD)
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: drivers/%.c | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: fs/%.c | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: user/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: lib/%.c | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD)/gui/%.o: gui/%.c | $(BUILD)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
 NSUTILS_O = $(NSUTILS:netsurf-all-3.11/%.c=$(BUILD)/netsurf/%.o)
 NSWAPC_O  = $(NSWAPC:netsurf-all-3.11/%.c=$(BUILD)/netsurf/%.o)
