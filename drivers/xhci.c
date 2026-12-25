@@ -792,10 +792,46 @@ static int xhci_enum_device(uint32_t port) {
     if (total == 0 || total > 512) total = 512;
     kprintf("[XHCI] slot %u: GET_DESCRIPTOR(config) OK (%u bytes)\n", sid, total);
 
-    /* Locate the boot HID interface + interrupt IN endpoint */
+    /* Locate the boot HID interface or USB Mass Storage interface */
     usb_hid_dev_t dev;
     if (!usb_hid_parse_cfgdesc(xhci_ctlbuf[sid], total, &dev)) {
-        kprintf("[XHCI] slot %u: no boot HID interface found\n", sid);
+        /* Scan configuration descriptor for Mass Storage (Class 0x08) */
+        uint16_t off = 0;
+        int msc_found = 0;
+        uint8_t ep_in = 0, ep_out = 0, msc_proto = 0;
+        uint16_t msc_maxp = 512;
+        while (off + 2 <= total) {
+            uint8_t dlen = xhci_ctlbuf[sid][off];
+            uint8_t dtype = xhci_ctlbuf[sid][off + 1];
+            if (dlen < 2 || off + dlen > total) break;
+            if (dtype == 4 && dlen >= 9 && xhci_ctlbuf[sid][off + 5] == 0x08) {
+                msc_found = 1;
+                msc_proto = xhci_ctlbuf[sid][off + 7];
+            } else if (msc_found && dtype == 5 && dlen >= 7 &&
+                       (xhci_ctlbuf[sid][off + 3] & 0x03) == 2) {
+                uint8_t ep = xhci_ctlbuf[sid][off + 2];
+                uint16_t mp = (uint16_t)xhci_ctlbuf[sid][off + 4] |
+                              ((uint16_t)xhci_ctlbuf[sid][off + 5] << 8);
+                if (ep & 0x80) ep_in = ep;
+                else ep_out = ep;
+                if (mp) msc_maxp = mp;
+            }
+            off += dlen;
+        }
+        if (msc_found && ep_in && ep_out) {
+            extern int usb_msc_attach(uint8_t slot_id, uint8_t ep_in,
+                                      uint8_t ep_out, uint8_t uas_supported);
+            if (xhci_ctl_xfer(sid, 0x00, 9, 1, 0, 0, NULL) != 0) {
+                kprintf("[XHCI] slot %u: MSC SET_CONFIGURATION FAILED\n", sid);
+                xhci_disable_slot(sid);
+                return -1;
+            }
+            int idx = usb_msc_attach((uint8_t)sid, ep_in, ep_out, msc_proto == 0x62 ? 1 : 0);
+            kprintf("[XHCI] slot %u: USB Mass Storage (%s) EP_IN=0x%X EP_OUT=0x%X maxp=%u dev=%d\n",
+                    sid, msc_proto == 0x62 ? "UAS" : "BOT", ep_in, ep_out, msc_maxp, idx);
+            return 0;
+        }
+        kprintf("[XHCI] slot %u: no boot HID or MSC interface found\n", sid);
         xhci_disable_slot(sid);
         return -1;
     }
