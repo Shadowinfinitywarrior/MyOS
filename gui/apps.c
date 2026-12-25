@@ -98,7 +98,7 @@ static bool files_copy_into(vfs_node_t *dir, const char *name, vfs_node_t *src) 
 
     vfs_node_t *dst = NULL;
     if (dir->create) {
-        if (dir->create(dir, name, 0) != 0) return false;
+        if (dir->create(dir, name, 0644) != 0) return false;
         if (dir->finddir) dst = dir->finddir(dir, name);
     } else {
         /* ramfs directories expose no create hook; use its helper directly. */
@@ -247,7 +247,7 @@ static bool files_commit_new(wm_window_t *w, files_state_t *st, const char *name
     }
     bool ok = false;
     if (st->node->create) {
-        ok = (st->node->create(st->node, name, 0) == 0);
+        ok = (st->node->create(st->node, name, 0644) == 0);
     } else {
         ok = (ramfs_create_file(st->node, name) != NULL);
     }
@@ -2565,7 +2565,7 @@ static void editor_save(editor_state_t *st) {
             return;
         }
         if (dir->create) {
-            if (dir->create(dir, name, 0) == 0 && dir->finddir) {
+            if (dir->create(dir, name, 0644) == 0 && dir->finddir) {
                 f = dir->finddir(dir, name);
             }
         } else {
