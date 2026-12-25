@@ -2582,6 +2582,10 @@ static void editor_save(editor_state_t *st) {
         sound_play_click();
         return;
     }
+    {
+        extern int bcache_sync(void *dev);
+        bcache_sync(NULL);
+    }
     st->dirty = false;
     snprintf(st->status, sizeof(st->status), "Saved to %s", st->path);
     sound_play_chime();
@@ -3173,7 +3177,9 @@ void app_open_editor(void) {
     editor_state_t *st = (editor_state_t *)kmalloc(sizeof(editor_state_t));
     if (!st) return;
     memset(st, 0, sizeof(editor_state_t));
-    if (vfs_resolve_path("/nova"))
+    if (vfs_resolve_path("/home"))
+        ui_strcpy(st->path, sizeof(st->path), "/home/notes.txt");
+    else if (vfs_resolve_path("/nova"))
         ui_strcpy(st->path, sizeof(st->path), "/nova/notes.txt");
     else
         ui_strcpy(st->path, sizeof(st->path), "/notes.txt");

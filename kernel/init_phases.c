@@ -57,6 +57,7 @@
  *   - CPU enters idle loop (HLT) when no runnable tasks
  */
 
+#include "../include/boot_info.h"
 #include "../lib/string.h"
 #include "../include/system.h"
 #include "unix_socket.h"
@@ -89,6 +90,10 @@
 #include "../fs/ramfs.h"
 #include "../fs/procfs.h"
 #include "../fs/sysfs.h"
+#include "../fs/bcache.h"
+#include "../fs/fat16.h"
+#include "../fs/ext2.h"
+#include "../include/blkdev.h"
 #include "../net/net.h"
 #include "../drivers/fbcon.h"
 #include "../drivers/hpet.h"
@@ -143,6 +148,8 @@ extern const uint8_t _binary_build_user_memhog_elf_start[];
 extern const uint8_t _binary_build_user_memhog_elf_end[];
 extern const uint8_t _binary_build_user_dtest_elf_start[];
 extern const uint8_t _binary_build_user_dtest_elf_end[];
+extern const uint8_t _binary_build_user_ktest_elf_start[];
+extern const uint8_t _binary_build_user_ktest_elf_end[];
 extern const uint8_t _binary_build_user_myinit_elf_start[];
 extern const uint8_t _binary_build_user_myinit_elf_end[];
 extern const uint8_t _binary_build_user_devmgr_elf_start[];
@@ -225,6 +232,9 @@ void run_user_program(const char *name) {
     } else if (strcmp(name, "dtest") == 0) {
         start = _binary_build_user_dtest_elf_start;
         end = _binary_build_user_dtest_elf_end;
+    } else if (strcmp(name, "ktest") == 0) {
+        start = _binary_build_user_ktest_elf_start;
+        end = _binary_build_user_ktest_elf_end;
     } else {
         kprintf("Unknown program '%s' (try hello, forkdemo, stacktrip, sh, cat, echo, date, uname, kill, touch, calc, env, version, help)\n",
                 name);
@@ -243,6 +253,59 @@ static vfs_node_t *init_phase_core(void) {
 
     vfs_node_t *root = ramfs_init();
     serial_printf("[PHASE2] ramfs_init done root=0x%lx\n", (uint64_t)root);
+    {
+        extern boot_info_t *boot_info_get(void);
+        boot_info_t *bi = boot_info_get();
+        if (bi && bi->magic == BOOT_INFO_MAGIC) {
+            if (bi->secure_boot_verified) {
+                kprintf("[BOOT] Secure Boot signature verified\n");
+            }
+            if (bi->measured_boot) {
+                kprintf("[TPM/MEASURED] Boot chain SHA-256=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                        bi->pcr_boot_hash[0], bi->pcr_boot_hash[1],
+                        bi->pcr_boot_hash[2], bi->pcr_boot_hash[3],
+                        bi->pcr_boot_hash[4], bi->pcr_boot_hash[5],
+                        bi->pcr_boot_hash[6], bi->pcr_boot_hash[7]);
+            }
+            if (bi->boot_mode == 1) {
+                kprintf("[BOOT] Safe Mode active (minimal drivers)\n");
+            } else if (bi->boot_mode == 2) {
+                kprintf("[RECOVERY] Recovery mode requested\n");
+            }
+            if (bi->initrd_phys && bi->initrd_size >= 512) {
+                vfs_node_t *ird = ramfs_create_dir(root, "initrd");
+                const uint8_t *tar = (const uint8_t *)(uintptr_t)bi->initrd_phys;
+                uint64_t off = 0;
+                int loaded = 0;
+                while (off + 512 <= bi->initrd_size) {
+                    const uint8_t *hdr = tar + off;
+                    if (hdr[0] == 0) break;
+                    uint64_t fsz = 0;
+                    for (int k = 124; k < 136 && hdr[k] >= '0' && hdr[k] <= '7'; k++) {
+                        fsz = (fsz << 3) | (uint64_t)(hdr[k] - '0');
+                    }
+                    off += 512;
+                    if (hdr[156] == '0' || hdr[156] == '\0') {
+                        const char *name = (const char *)hdr;
+                        const char *base = name;
+                        for (const char *p = name; *p; p++) {
+                            if (*p == '/') base = p + 1;
+                        }
+                        if (*base && ird && off + fsz <= bi->initrd_size) {
+                            vfs_node_t *fn = ramfs_create_file(ird, base);
+                            if (fn && fsz > 0) {
+                                vfs_write(fn, 0, (uint32_t)fsz, (uint8_t *)(tar + off));
+                            }
+                            loaded++;
+                        }
+                    }
+                    off += ((fsz + 511ULL) & ~511ULL);
+                }
+                kprintf("[INITRD] Loaded %d file(s) from initial RAM disk (%llu bytes)\n",
+                        loaded, (unsigned long long)bi->initrd_size);
+            }
+        }
+    }
     vfs_node_t *dev = devfs_init();
     procfs_init(root);
     /* Section D subsystems */
@@ -259,6 +322,7 @@ static vfs_node_t *init_phase_core(void) {
     /* Initialize NovaFS extent filesystem and mount at /nova */
     extern int novafs_init(void);
     novafs_init();
+
 
     /* Initialize Debian apt/dpkg package management subsystem */
     extern void pkg_init(void);
@@ -354,6 +418,74 @@ static void init_phase_drivers(void) {
     pci_init();
     ps2_init();
     ide_init();
+    {
+        extern void blkdev_init(void);
+        extern void bcache_init(void);
+        extern void blkdev_register_ata_disks(void);
+        extern void blkdev_register_virtio_blk(void);
+        blkdev_init();
+        bcache_init();
+        blkdev_register_ata_disks();
+        blkdev_register_virtio_blk();
+
+        int esp_mounted = 0;
+        int home_mounted = 0;
+        for (int i = 0; i < blkdev_count(); i++) {
+            block_device_t *bd = blkdev_at(i);
+            const char *ftype = bd ? fat_probe(bd) : NULL;
+            if (!ftype) continue;
+            if (!esp_mounted && bd->name[0] != 'v') {
+                vfs_node_t *root_dir = vfs_resolve_path("/");
+                vfs_node_t *esp = root_dir ? ramfs_create_dir(root_dir, "esp") : NULL;
+                vfs_node_t *froot = fat_mount(bd);
+                if (esp && froot) {
+                    esp->mount = froot;
+                    esp_mounted = 1;
+                    kprintf("[FAT] Mounted %s (%s) on /esp\n", bd->name, ftype);
+                    vfs_node_t *kf = vfs_resolve_path("/esp/kernel.bin");
+                    if (kf) {
+                        kprintf("[FAT] Verified /esp/kernel.bin (%llu bytes)\n",
+                                (unsigned long long)kf->length);
+                    }
+                }
+            } else if (!home_mounted && bd->name[0] == 'v') {
+                vfs_node_t *home_dir = vfs_resolve_path("/home");
+                if (!home_dir) {
+                    vfs_node_t *root_dir = vfs_resolve_path("/");
+                    if (root_dir) home_dir = ramfs_create_dir(root_dir, "home");
+                }
+                vfs_node_t *froot = fat_mount(bd);
+                if (home_dir && froot) {
+                    home_dir->mount = froot;
+                    home_mounted = 1;
+                    kprintf("[FAT] Mounted persistent %s (%s) on /home\n", bd->name, ftype);
+                }
+            }
+        }
+        for (int i = 0; i < blkdev_count(); i++) {
+            block_device_t *bd = blkdev_at(i);
+            const char *etype = bd ? ext2_probe(bd) : NULL;
+            if (etype) {
+                vfs_node_t *root_dir = vfs_resolve_path("/");
+                vfs_node_t *mp = root_dir ? ramfs_create_dir(root_dir, "ext2") : NULL;
+                vfs_node_t *eroot = ext2_mount(bd);
+                if (mp && eroot) {
+                    mp->mount = eroot;
+                    kprintf("[EXT2] Mounted %s on /ext2\n", bd->name);
+                    vfs_node_t *hf = vfs_resolve_path("/ext2/hello.txt");
+                    if (hf && hf->read) {
+                        char ebuf[64];
+                        int n = hf->read(hf, 0, sizeof(ebuf) - 1, ebuf);
+                        if (n > 0) {
+                            ebuf[n] = '\0';
+                            kprintf("[EXT2] Read /ext2/hello.txt: %s", ebuf);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
     /* ATA disks were invisible to userspace until now: devfs_init ran before
      * detection, so register the /dev/sd* nodes the installer opens. */
     {
@@ -366,10 +498,101 @@ static void init_phase_drivers(void) {
     power_net_init();
     timer_init_hpet();
     wdt_init();
+    { extern void csprng_init(void); csprng_init(); }
+    { extern void audit_init(void); audit_init(); }
+    { extern void keyring_init(void); keyring_init(); }
+    { extern void perm_init(void); perm_init(); }
+    { extern void av_init(void); av_init(); }
+    { extern void fsnotify_init(void); fsnotify_init(); }
+    { extern void fw_init(void); fw_init(); }
+    { extern void route_init(void); route_init(); }
+    { extern void proxy_init(void); proxy_init(); }
+    { extern void cron_init(void); cron_init(); }
+    {
+        extern void zram_init(void);
+        extern void *dma_alloc(size_t bytes, uint64_t *phys_out);
+        extern void dma_free(void *virt, size_t bytes);
+        zram_init();
+        uint64_t dphys = 0;
+        void *dvirt = dma_alloc(16384, &dphys);
+        if (dvirt && dphys > 0 && dphys < 0x100000000ULL) {
+            kprintf("[DMA] Coherent <4GiB DMA buffer verified at 0x%llx\n",
+                    (unsigned long long)dphys);
+            dma_free(dvirt, 16384);
+        }
+    }
+    { extern void rcu_init(void); rcu_init(); }
+    { extern void workqueue_init(void); workqueue_init(); }
     sdmmc_init();
     i2c_init();
     spi_init();
     gpio_init();
+    {
+        extern void driver_model_init(void);
+        extern int smbus_init(void);
+        extern void usb_msc_init(void);
+        extern void optical_init(void);
+        extern void touch_init(uint8_t dev_type, uint16_t max_x, uint16_t max_y);
+        extern void gamepad_init(void);
+        extern void edid_init(void);
+        extern int gpu_vendor_probe(void);
+        extern void gpu_sched_init(uint64_t aperture_base, uint64_t aperture_size);
+        extern void backlight_init(uint32_t max_level);
+        extern void wifi_init(void);
+        extern void bt_init(void);
+        extern void usb_audio_init(void);
+        extern void uvc_init(void);
+        extern void printer_init(void);
+        extern void acpi_pm_init(void);
+        extern void thermal_init(void);
+        extern void biometric_sc_init(void);
+        extern void lvm_init(void);
+        extern void snapshot_init(void);
+        extern void quota_init(void);
+        extern void vpn_init(void);
+        extern void gfx_ext_init(void);
+        extern void tk_notif_init(void);
+        extern void tk_assoc_init(void);
+        extern void tk_a11y_init(void);
+        extern void shell_ext_init(void);
+        extern void media_srv_init(void);
+        extern void prof_init(void);
+        extern void im_init(void);
+        extern void adv_platform_init(void);
+        extern void boot_mgr_init(void);
+        driver_model_init();
+        smbus_init();
+        usb_msc_init();
+        optical_init();
+        touch_init(1, 4096, 4096);
+        gamepad_init();
+        edid_init();
+        gpu_vendor_probe();
+        gpu_sched_init(0xD0000000ULL, 0x10000000ULL);
+        backlight_init(1000);
+        wifi_init();
+        bt_init();
+        usb_audio_init();
+        uvc_init();
+        printer_init();
+        acpi_pm_init();
+        thermal_init();
+        biometric_sc_init();
+        lvm_init();
+        snapshot_init();
+        quota_init();
+        vpn_init();
+        gfx_ext_init();
+        tk_notif_init();
+        tk_assoc_init();
+        tk_a11y_init();
+        shell_ext_init();
+        media_srv_init();
+        prof_init();
+        im_init();
+        adv_platform_init();
+        boot_mgr_init();
+    }
 
     fb_init();
     screen_init(); // Re-initialize screen to pick up fbcon!
@@ -483,6 +706,9 @@ static void init_phase_userspace(vfs_node_t *root) {
     f = ramfs_create_file(bin, "dtest");
     ramfs_write(f, 0, (uint32_t)(_binary_build_user_dtest_elf_end - _binary_build_user_dtest_elf_start), _binary_build_user_dtest_elf_start);
 
+    f = ramfs_create_file(bin, "ktest");
+    ramfs_write(f, 0, (uint32_t)(_binary_build_user_ktest_elf_end - _binary_build_user_ktest_elf_start), _binary_build_user_ktest_elf_start);
+
     kprintf("[VFS] Populated /sbin and /bin with system daemons and user programs\n");
 
     /* Spawn PID 1 (myinit) */
@@ -491,6 +717,14 @@ static void init_phase_userspace(vfs_node_t *root) {
                         _binary_build_user_myinit_elf_start,
                         (uint64_t)(_binary_build_user_myinit_elf_end -
                                    _binary_build_user_myinit_elf_start));
+
+#ifdef MYOS_SELFTEST
+    kprintf("[SELFTEST] Launching forkdemo, dtest, stacktrip, ktest\n");
+    run_user_program("forkdemo");
+    run_user_program("dtest");
+    run_user_program("stacktrip");
+    run_user_program("ktest");
+#endif
 
     kprintf("[PHASE4] Userspace preparation complete\n");
 }

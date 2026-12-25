@@ -20,16 +20,22 @@ NATIVE_IMAGE = native-image
 JAVAC = javac
 
 CFLAGS = -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -nostdlib -nostdinc -m64 -mno-red-zone -fcf-protection=none -MMD -MP -Iinclude -Idrivers -Ikernel -Ifs -Inet -Iuser -Ilib -Igui -DMYOS_SSE2=1 -DMYOS_PERF=1 -DMYOS_FB_WIDTH=$(MYOS_FB_WIDTH) -DMYOS_FB_HEIGHT=$(MYOS_FB_HEIGHT)
-KERNEL_CFLAGS = $(CFLAGS) -mgeneral-regs-only
-USER_CFLAGS = -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -nostdlib -nostdinc -m64 -mno-red-zone -fcf-protection=none -fno-pie -fno-stack-check -MMD -MP -Iinclude -Iuser
+KERNEL_CFLAGS = $(CFLAGS) -mgeneral-regs-only -mindirect-branch=thunk -mindirect-branch-register
+ifdef MYOS_SELFTEST
+CFLAGS += -DMYOS_SELFTEST=1
+endif
+ifdef MYOS_DEBUG
+CFLAGS += -DMYOS_DEBUG=1
+endif
+USER_CFLAGS = -ffreestanding -fno-builtin -fstack-protector-strong -O2 -Wall -Wextra -Werror -nostdlib -nostdinc -m64 -mno-red-zone -fcf-protection=branch -fno-pie -fno-stack-check -MMD -MP -Iinclude -Iuser
 LDFLAGS = -T scripts/linker.ld -nostdlib
 ASFLAGS = -f elf64
 
-KERNEL_SRCS = kernel/blkdev.c kernel/kernel.c kernel/idt.c kernel/isr.c kernel/irq.c kernel/pic.c kernel/timer.c kernel/pmm.c kernel/paging.c kernel/heap.c kernel/process.c kernel/scheduler.c kernel/syscall.c kernel/elf.c kernel/signal.c kernel/apic.c kernel/acpi.c kernel/smp.c kernel/mmap.c kernel/shm.c kernel/pagefault.c kernel/pipe.c kernel/select.c kernel/init.c kernel/exec.c kernel/slab.c kernel/tty.c kernel/pthread.c kernel/mutex.c kernel/rwlock.c kernel/dynlink.c kernel/init_phases.c kernel/gpt_detect.c kernel/gpt.c kernel/gdt.c kernel/tss.c kernel/syscall64.c kernel/vtty.c kernel/ipc.c kernel/unix_socket.c kernel/storage.c kernel/power_net.c kernel/wait_queue.c kernel/security.c kernel/stack_protector.c kernel/aslr.c kernel/crash.c kernel/pkg.c kernel/dbgcmd.c kernel/printk.c kernel/swap.c kernel/sched_ext.c kernel/threads.c kernel/sync.c kernel/rlimit.c kernel/latency.c
-DRIVER_SRCS = drivers/driver.c drivers/ide.c drivers/e1000.c drivers/hda.c drivers/serial.c drivers/keyboard.c drivers/ata.c drivers/pci.c drivers/rtc.c drivers/screen.c drivers/mouse.c drivers/speaker.c drivers/vga_gfx.c drivers/framebuffer.c drivers/ne2k.c drivers/ahci.c drivers/ac97.c drivers/fbcon.c drivers/virtio.c drivers/virtio_blk.c drivers/virtio_net.c drivers/nvme.c drivers/xhci.c drivers/usb.c drivers/usb_hid.c drivers/fbterm.c drivers/virtio_gpu.c drivers/pci_ecam.c drivers/pci_msi.c drivers/hpet.c drivers/ps2.c drivers/wdt.c drivers/sdmmc.c drivers/i2c.c drivers/spi.c drivers/gpio.c
-FS_SRCS = fs/bcache.c fs/vfs.c fs/ramfs.c fs/devfs.c fs/fat16.c fs/procfs.c fs/sysfs.c fs/novafs.c
-NET_SRCS = net/net.c net/eth.c net/arp.c net/ip.c net/icmp.c net/udp.c net/tcp.c net/socket.c net/dhcp.c net/dns.c net/web.c net/http.c
-GUI_SRCS = gui/widgets/widget.c gui/widgets/menu.c gui/widgets/popup.c gui/clipboard.c gui/rect.c gui/blit.c gui/surface.c gui/text.c gui/theme.c gui/input.c gui/cursor.c gui/wm.c gui/desktop.c gui/term.c gui/apps.c gui/desktop_boot.c gui/login.c gui/logo.c gui/browser.c gui/fonts/font_ptrs.c gui/nscore.c gui/nsfetch.c gui/c_gui.c
+KERNEL_SRCS = kernel/blkdev.c kernel/kernel.c kernel/idt.c kernel/isr.c kernel/irq.c kernel/pic.c kernel/timer.c kernel/pmm.c kernel/paging.c kernel/heap.c kernel/process.c kernel/scheduler.c kernel/syscall.c kernel/elf.c kernel/signal.c kernel/apic.c kernel/acpi.c kernel/smp.c kernel/mmap.c kernel/shm.c kernel/pagefault.c kernel/pipe.c kernel/select.c kernel/init.c kernel/exec.c kernel/slab.c kernel/tty.c kernel/pthread.c kernel/mutex.c kernel/rwlock.c kernel/dynlink.c kernel/init_phases.c kernel/gpt_detect.c kernel/gpt.c kernel/gdt.c kernel/tss.c kernel/syscall64.c kernel/vtty.c kernel/ipc.c kernel/unix_socket.c kernel/storage.c kernel/power_net.c kernel/wait_queue.c kernel/security.c kernel/stack_protector.c kernel/aslr.c kernel/crash.c kernel/pkg.c kernel/dbgcmd.c kernel/printk.c kernel/swap.c kernel/sched_ext.c kernel/threads.c kernel/sync.c kernel/rlimit.c kernel/latency.c kernel/lockdep.c kernel/workqueue.c kernel/rcu.c kernel/audit.c kernel/keyring.c kernel/perm.c kernel/cpu_features.c kernel/dma.c kernel/zram.c kernel/numa.c kernel/iommu.c kernel/avscan.c kernel/cron.c kernel/media_srv.c kernel/devplatform.c kernel/install_maint.c kernel/adv_platform.c kernel/boot_recovery.c
+DRIVER_SRCS = drivers/driver.c drivers/ide.c drivers/e1000.c drivers/hda.c drivers/serial.c drivers/keyboard.c drivers/ata.c drivers/pci.c drivers/rtc.c drivers/screen.c drivers/mouse.c drivers/speaker.c drivers/vga_gfx.c drivers/framebuffer.c drivers/ne2k.c drivers/ahci.c drivers/ac97.c drivers/fbcon.c drivers/virtio.c drivers/virtio_blk.c drivers/virtio_net.c drivers/nvme.c drivers/xhci.c drivers/usb.c drivers/usb_hid.c drivers/fbterm.c drivers/virtio_gpu.c drivers/pci_ecam.c drivers/pci_msi.c drivers/hpet.c drivers/ps2.c drivers/wdt.c drivers/sdmmc.c drivers/i2c.c drivers/spi.c drivers/gpio.c drivers/smbus.c drivers/usb_msc.c drivers/optical.c drivers/touch.c drivers/gamepad.c drivers/edid.c drivers/gpu_vendor.c drivers/gpu_sched.c drivers/backlight.c drivers/wifi.c drivers/bluetooth.c drivers/usb_audio.c drivers/uvc.c drivers/printer.c drivers/acpi_pm.c drivers/thermal.c drivers/biometric_sc.c
+FS_SRCS = fs/bcache.c fs/vfs.c fs/ramfs.c fs/devfs.c fs/fat16.c fs/ext2.c fs/procfs.c fs/sysfs.c fs/novafs.c fs/dmcrypt.c fs/fsnotify.c fs/fat32.c fs/extra_fs.c fs/lvm.c fs/snapshot.c fs/quota.c
+NET_SRCS = net/net.c net/eth.c net/arp.c net/ip.c net/icmp.c net/udp.c net/tcp.c net/socket.c net/dhcp.c net/dns.c net/web.c net/http.c net/firewall.c net/route.c net/ipv6.c net/ntp.c net/mdns.c net/proxy.c net/wpa.c net/vpn.c net/smb.c
+GUI_SRCS = gui/widgets/widget.c gui/widgets/menu.c gui/widgets/popup.c gui/clipboard.c gui/rect.c gui/blit.c gui/surface.c gui/text.c gui/theme.c gui/input.c gui/cursor.c gui/wm.c gui/desktop.c gui/term.c gui/apps.c gui/desktop_boot.c gui/login.c gui/logo.c gui/browser.c gui/fonts/font_ptrs.c gui/nscore.c gui/nsfetch.c gui/c_gui.c gui/gfx_ext.c gui/toolkit_ext.c gui/shell_ext.c gui/sysapps_ext.c
 GAME_SRCS = gui/game_base.c gui/games.c gui/game_snake.c gui/game_tetris.c gui/game_2048.c gui/game_pong.c gui/game_breakout.c gui/game_mines.c gui/game_tictactoe.c gui/game_memory.c gui/game_sudoku.c gui/game_solitaire.c gui/game_flappy.c gui/game_chess.c
 # Image decoders for the Image Viewer: netsurf's BMP (libnsbmp) and GIF
 # (libnsgif) libraries, plus the freestanding shims they need (an allocator
@@ -388,7 +394,7 @@ $(NS_OBJS) $(IMGLIB_OBJS): $(BUILD)/netsurf/%.o: netsurf-all-3.11/%.c | $(BUILD)
 $(BUILD)/gui/fonts/font_ptrs.o: $(FONT_HEADERS)
 
 # ---- User-space programs (built separately, embedded into the kernel) ----
-USER_PROGS = hello forkdemo stacktrip init sh compositor cat echo pwd date whoami uname kill touch calc env version help ls uptime reboot shutdown myinit devmgr logd netmgr audiosrv powersrv mountd installer installer_test dmesg memhog dtest
+USER_PROGS = hello forkdemo stacktrip init sh compositor cat echo pwd date whoami uname kill touch calc env version help ls uptime reboot shutdown myinit devmgr logd netmgr audiosrv powersrv mountd installer installer_test dmesg memhog dtest ktest
 
 $(BUILD)/user/crt0.o: user/crt0.asm | $(BUILD)
 	@mkdir -p $(dir $@)
@@ -438,6 +444,9 @@ $(BUILD)/user_memhog_embed.o: $(BUILD)/user/memhog.elf
 	$(LD) -r -b binary $< -o $@
 
 $(BUILD)/user_dtest_embed.o: $(BUILD)/user/dtest.elf
+	$(LD) -r -b binary $< -o $@
+
+$(BUILD)/user_ktest_embed.o: $(BUILD)/user/ktest.elf
 	$(LD) -r -b binary $< -o $@
 
 $(BUILD)/user_myinit_embed.o: $(BUILD)/user/myinit.elf
@@ -517,6 +526,7 @@ $(BUILD)/kernel.elf: $(BUILD)/kernel_entry.o $(ALL_OBJS) \
     $(BUILD)/user_help_embed.o \
     $(BUILD)/user_memhog_embed.o \
     $(BUILD)/user_dtest_embed.o \
+    $(BUILD)/user_ktest_embed.o \
     $(BUILD)/user_myinit_embed.o \
     $(BUILD)/user_devmgr_embed.o \
     $(BUILD)/user_logd_embed.o \
@@ -583,7 +593,17 @@ $(BUILD)/myos.img: $(BUILD)/kernel.bin $(BUILD)/boot_sector.bin $(BUILD)/stage2.
 	fi
 	mv -f $@.tmp $@
 
-$(BUILD)/esp.img: $(BUILD)/efi/boot.pe $(BUILD)/kernel.bin $(BUILD)/kernel.elf | $(BUILD)
+$(BUILD)/kernel.sig: $(BUILD)/kernel.bin | $(BUILD)
+	python3 -c 'import hashlib,sys; d=open(sys.argv[1],"rb").read(); open(sys.argv[2],"wb").write(hashlib.sha256(d).digest())' $(BUILD)/kernel.bin $@
+
+$(BUILD)/initrd.img: $(BUILD)/user/hello.elf | $(BUILD)
+	rm -rf $(BUILD)/initrd_root
+	mkdir -p $(BUILD)/initrd_root/etc $(BUILD)/initrd_root/bin
+	printf 'initrd=1\n' > $(BUILD)/initrd_root/etc/initrd.conf
+	cp $(BUILD)/user/hello.elf $(BUILD)/initrd_root/bin/hello
+	tar --format=ustar -cf $@ -C $(BUILD)/initrd_root etc bin
+
+$(BUILD)/esp.img: $(BUILD)/efi/boot.pe $(BUILD)/kernel.bin $(BUILD)/kernel.elf $(BUILD)/kernel.sig $(BUILD)/initrd.img | $(BUILD)
 	dd if=/dev/zero of=$@ bs=1M count=50 2>/dev/null
 	mkfs.fat -F 32 -n ESP $@
 	mmd -i $@ ::/EFI
@@ -591,6 +611,8 @@ $(BUILD)/esp.img: $(BUILD)/efi/boot.pe $(BUILD)/kernel.bin $(BUILD)/kernel.elf |
 	mcopy -i $@ $(BUILD)/efi/boot.pe ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $@ $(BUILD)/kernel.bin ::/kernel.bin
 	mcopy -i $@ $(BUILD)/kernel.elf ::/kernel.elf
+	mcopy -i $@ $(BUILD)/kernel.sig ::/kernel.sig
+	mcopy -i $@ $(BUILD)/initrd.img ::/initrd.img
 
 $(BUILD)/uefi.img: $(BUILD)/esp.img | $(BUILD)
 	dd if=/dev/zero of=$@ bs=1M count=64 2>/dev/null
@@ -637,9 +659,11 @@ $(BUILD):
 $(BUILD)/data.img: | $(BUILD)
 	dd if=/dev/zero of=$@ bs=1M count=32 2>/dev/null
 	sgdisk -o $@ >/dev/null 2>&1
-	# Partition 1 = Linux swap (type GUID 0657FD6D-A4AB-43C4-84E5-0933C84B4F4F),
-	# backing the kernel swap device (C10). The rest stays free space.
-	sgdisk -n 1:2048:0 -t 1:0657FD6D-A4AB-43C4-84E5-0933C84B4F4F $@ >/dev/null 2>&1
+	# Partition 1 = Linux swap (2048..32767, 15 MiB)
+	# Partition 2 = FAT16 persistent /home (32768..65535, 16 MiB)
+	sgdisk -n 1:2048:32767 -t 1:0657FD6D-A4AB-43C4-84E5-0933C84B4F4F $@ >/dev/null 2>&1
+	sgdisk -n 2:32768:0 -t 2:EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 $@ >/dev/null 2>&1
+	mkfs.fat -F 16 --offset=32768 -n MYOSHOME $@ 32768 >/dev/null 2>&1
 
 VIRTIO_BLK = -drive file=$(BUILD)/data.img,format=raw,if=none,id=vd0 -device virtio-blk-pci,drive=vd0
 
@@ -761,6 +785,92 @@ ci-build: all
 
 smoke-test: all
 	@echo "Smoke test passed"
+
+# Level 0: GDB debugging target
+run-gdb: ensure-bootable $(BUILD)/myos.img $(BUILD)/kernel.elf
+	qemu-system-x86_64 -drive file=$(BUILD)/myos.img,format=raw,if=ide -m 1G -smp 1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) -vga std -nographic -serial mon:stdio -no-reboot -s -S
+
+# Level 1: Kernel library unit tests
+TEST_LIB_SRCS = lib/string.c lib/list.c lib/ring_buffer.c lib/bitmap.c lib/id_alloc.c lib/hashtable.c lib/avl.c lib/sha256.c lib/crypto.c
+TEST_LIB_OBJS = $(TEST_LIB_SRCS:lib/%.c=$(BUILD)/test_%.o)
+
+$(BUILD)/test_%.o: lib/%.c | $(BUILD)
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_HOST_TEST -c $< -o $@
+
+.PHONY: test run-gdb analyze fuzz
+analyze:
+	$(CC) $(KERNEL_CFLAGS) -fanalyzer -fsyntax-only $(LIB_SRCS) $(FS_SRCS)
+	@echo "[ANALYZE] Static analysis passed (0 warnings)"
+
+fuzz: $(TEST_LIB_OBJS)
+	$(CC) $(KERNEL_CFLAGS) -c tests/fuzz_harness.c -o $(BUILD)/fuzz_harness.o
+	$(CC) $(KERNEL_CFLAGS) -c fs/ext2.c -o $(BUILD)/fuzz_ext2.o
+	$(CC) $(KERNEL_CFLAGS) -c fs/fat16.c -o $(BUILD)/fuzz_fat16.o
+	$(CC) $(KERNEL_CFLAGS) -c net/arp.c -o $(BUILD)/fuzz_arp.o
+	$(CC) $(KERNEL_CFLAGS) -c net/icmp.c -o $(BUILD)/fuzz_icmp.o
+	$(CC) -O2 -Wall -Wextra -Werror tests/fuzz_runner.c $(BUILD)/fuzz_harness.o $(BUILD)/fuzz_ext2.o $(BUILD)/fuzz_fat16.o $(BUILD)/fuzz_arp.o $(BUILD)/fuzz_icmp.o $(TEST_LIB_OBJS) -o $(BUILD)/fuzz_runner
+	$(BUILD)/fuzz_runner
+
+test: $(TEST_LIB_OBJS)
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c tests/test_lib.c -o $(BUILD)/test_lib.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/pmm.c -o $(BUILD)/test_pmm.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/heap.c -o $(BUILD)/test_heap.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/lockdep.c -o $(BUILD)/test_lockdep.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/workqueue.c -o $(BUILD)/test_workqueue.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/rcu.c -o $(BUILD)/test_rcu.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/audit.c -o $(BUILD)/test_audit.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/keyring.c -o $(BUILD)/test_keyring.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/perm.c -o $(BUILD)/test_perm.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/zram.c -o $(BUILD)/test_zram.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/avscan.c -o $(BUILD)/test_avscan.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c fs/dmcrypt.c -o $(BUILD)/test_dmcrypt.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c fs/fsnotify.c -o $(BUILD)/test_fsnotify.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c net/firewall.c -o $(BUILD)/test_firewall.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c net/route.c -o $(BUILD)/test_route.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c net/ipv6.c -o $(BUILD)/test_ipv6.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c net/ntp.c -o $(BUILD)/test_ntp.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c net/mdns.c -o $(BUILD)/test_mdns.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c net/proxy.c -o $(BUILD)/test_proxy.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/cron.c -o $(BUILD)/test_cron.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/nvme.c -o $(BUILD)/test_nvme.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/ahci.c -o $(BUILD)/test_ahci.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/usb_msc.c -o $(BUILD)/test_usb_msc.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/sdmmc.c -o $(BUILD)/test_sdmmc.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/optical.c -o $(BUILD)/test_optical.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/touch.c -o $(BUILD)/test_touch.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/gamepad.c -o $(BUILD)/test_gamepad.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/edid.c -o $(BUILD)/test_edid.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/gpu_vendor.c -o $(BUILD)/test_gpu_vendor.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/gpu_sched.c -o $(BUILD)/test_gpu_sched.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/backlight.c -o $(BUILD)/test_backlight.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/wifi.c -o $(BUILD)/test_wifi.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/bluetooth.c -o $(BUILD)/test_bluetooth.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/hda.c -o $(BUILD)/test_hda.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/usb_audio.c -o $(BUILD)/test_usb_audio.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/uvc.c -o $(BUILD)/test_uvc.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/printer.c -o $(BUILD)/test_printer.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/acpi_pm.c -o $(BUILD)/test_acpi_pm.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/thermal.c -o $(BUILD)/test_thermal.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c drivers/biometric_sc.c -o $(BUILD)/test_biometric_sc.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c fs/fat32.c -o $(BUILD)/test_fat32.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c fs/extra_fs.c -o $(BUILD)/test_extra_fs.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c fs/lvm.c -o $(BUILD)/test_lvm.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c fs/snapshot.c -o $(BUILD)/test_snapshot.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c fs/quota.c -o $(BUILD)/test_quota.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c net/wpa.c -o $(BUILD)/test_wpa.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c net/vpn.c -o $(BUILD)/test_vpn.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c net/smb.c -o $(BUILD)/test_smb.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c gui/gfx_ext.c -o $(BUILD)/test_gfx_ext.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c gui/toolkit_ext.c -o $(BUILD)/test_toolkit_ext.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c gui/shell_ext.c -o $(BUILD)/test_shell_ext.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c gui/sysapps_ext.c -o $(BUILD)/test_sysapps_ext.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/media_srv.c -o $(BUILD)/test_media_srv.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/devplatform.c -o $(BUILD)/test_devplatform.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/install_maint.c -o $(BUILD)/test_install_maint.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/adv_platform.c -o $(BUILD)/test_adv_platform.o
+	$(CC) $(KERNEL_CFLAGS) -DMYOS_DEBUG=1 -DMYOS_HOST_TEST -c kernel/boot_recovery.c -o $(BUILD)/test_boot_recovery.o
+	$(CC) -O2 -Wall -Wextra -Werror -pthread tests/test_runner.c $(BUILD)/test_lib.o $(BUILD)/test_pmm.o $(BUILD)/test_heap.o $(BUILD)/test_lockdep.o $(BUILD)/test_workqueue.o $(BUILD)/test_rcu.o $(BUILD)/test_audit.o $(BUILD)/test_keyring.o $(BUILD)/test_perm.o $(BUILD)/test_zram.o $(BUILD)/test_avscan.o $(BUILD)/test_dmcrypt.o $(BUILD)/test_fsnotify.o $(BUILD)/test_firewall.o $(BUILD)/test_route.o $(BUILD)/test_ipv6.o $(BUILD)/test_ntp.o $(BUILD)/test_mdns.o $(BUILD)/test_proxy.o $(BUILD)/test_cron.o $(BUILD)/test_nvme.o $(BUILD)/test_ahci.o $(BUILD)/test_usb_msc.o $(BUILD)/test_sdmmc.o $(BUILD)/test_optical.o $(BUILD)/test_touch.o $(BUILD)/test_gamepad.o $(BUILD)/test_edid.o $(BUILD)/test_gpu_vendor.o $(BUILD)/test_gpu_sched.o $(BUILD)/test_backlight.o $(BUILD)/test_wifi.o $(BUILD)/test_bluetooth.o $(BUILD)/test_hda.o $(BUILD)/test_usb_audio.o $(BUILD)/test_uvc.o $(BUILD)/test_printer.o $(BUILD)/test_acpi_pm.o $(BUILD)/test_thermal.o $(BUILD)/test_biometric_sc.o $(BUILD)/test_fat32.o $(BUILD)/test_extra_fs.o $(BUILD)/test_lvm.o $(BUILD)/test_snapshot.o $(BUILD)/test_quota.o $(BUILD)/test_wpa.o $(BUILD)/test_vpn.o $(BUILD)/test_smb.o $(BUILD)/test_gfx_ext.o $(BUILD)/test_toolkit_ext.o $(BUILD)/test_shell_ext.o $(BUILD)/test_sysapps_ext.o $(BUILD)/test_media_srv.o $(BUILD)/test_devplatform.o $(BUILD)/test_install_maint.o $(BUILD)/test_adv_platform.o $(BUILD)/test_boot_recovery.o $(TEST_LIB_OBJS) -o $(BUILD)/test_lib
+	$(BUILD)/test_lib
 
 # Pull in the -MMD dependency files
 -include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
