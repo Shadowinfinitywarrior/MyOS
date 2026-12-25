@@ -47,8 +47,7 @@ isr_common_stub:
     mov ax, 0x10
     mov ds, ax
     mov es, ax
-    mov fs, ax
-    mov gs, ax
+    ; Do NOT reload fs/gs in 64-bit mode: mov fs/gs zeroes IA32_FS_BASE / IA32_GS_BASE!
     mov rdi, rsp
     call isr_handler   ; invoke ISR handler
 

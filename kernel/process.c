@@ -61,6 +61,7 @@ void process_init(void) {
     idle->page_dir = paging_get_directory();
     idle->priority = 255;    /* Lowest priority */
     idle->time_slice = 1;
+    idle->sandbox_caps = 0xFFFFFFFFU;
 
     current_process[current_cpu_slot()] = idle;
 
@@ -91,6 +92,7 @@ static int process_oom_kill_victim(void) {
         if (!p->is_user) continue;
         if (p->state == PROC_UNUSED || p->state == PROC_DEAD ||
             p->state == PROC_ZOMBIE) continue;
+        if (p->pid == 1) continue; /* keep PID 1 (myinit) alive so system stays usable */
         /* The caller is a valid victim too: the allocation is failing inside
          * its own page fault, so it is the process driving the pressure. */
         if (!victim || p->priority >= victim->priority) victim = p;
@@ -160,6 +162,15 @@ void process_stack_guard_check(process_t *p) {
     }
 }
 
+/* Initialize a 512-byte FXSAVE area with valid default x87/SSE control words
+ * (FCW=0x037F, MXCSR=0x1F80) so SSE/x87 code in new tasks never starts with
+ * unmasked exceptions. */
+static void fpu_init_state(uint8_t *fpu) {
+    memset(fpu, 0, 512);
+    *(uint16_t *)(fpu + 0) = 0x037F;
+    *(uint32_t *)(fpu + 24) = 0x1F80;
+}
+
 process_t *process_create_kernel(const char *name, void (*entry)(void)) {
     process_t *proc = alloc_process();
     if (!proc) {
@@ -177,6 +188,21 @@ process_t *process_create_kernel(const char *name, void (*entry)(void)) {
     proc->pgrp = proc->pid;
     proc->session = proc->pid;
     proc->tty_pgrp = proc->pid;
+    {
+        process_t *parent = process_get_current();
+        if (parent) {
+            proc->uid = parent->uid;
+            proc->gid = parent->gid;
+            proc->euid = parent->euid;
+            proc->egid = parent->egid;
+            proc->suid = parent->suid;
+            proc->sgid = parent->sgid;
+            proc->sandbox_caps = parent->sandbox_caps;
+            proc->sandbox_locked = parent->sandbox_locked;
+        } else {
+            proc->sandbox_caps = 0xFFFFFFFFU;
+        }
+    }
 
     /* Allocate the 64KB kernel stack plus the guard page below it. */
     if (!stack_alloc_with_guard(proc)) {
@@ -191,7 +217,7 @@ process_t *process_create_kernel(const char *name, void (*entry)(void)) {
     proc->context.r12 = (uint64_t)entry;
     proc->context.rip = (uint64_t)kernel_task_trampoline;
     proc->context.rflags = 0x202;
-    memset(proc->context.fpu, 0, sizeof(proc->context.fpu));
+    fpu_init_state(proc->context.fpu);
 
     /* Use kernel page directory */
     proc->page_dir = paging_get_directory();
@@ -234,6 +260,21 @@ static process_t *process_create_user_inner(const char *name, const uint8_t *elf
     proc->pgrp = proc->pid;
     proc->session = proc->pid;
     proc->tty_pgrp = proc->pid;
+    {
+        process_t *parent = process_get_current();
+        if (parent) {
+            proc->uid = parent->uid;
+            proc->gid = parent->gid;
+            proc->euid = parent->euid;
+            proc->egid = parent->egid;
+            proc->suid = parent->suid;
+            proc->sgid = parent->sgid;
+            proc->sandbox_caps = parent->sandbox_caps;
+            proc->sandbox_locked = parent->sandbox_locked;
+        } else {
+            proc->sandbox_caps = 0xFFFFFFFFU;
+        }
+    }
 
     proc->page_dir = paging_clone_directory(paging_get_directory());
     if (!proc->page_dir) {
@@ -258,7 +299,7 @@ static process_t *process_create_user_inner(const char *name, const uint8_t *elf
     proc->context.rbp = proc->kernel_stack;
     proc->context.rip = (uint64_t)usermode_enter_trampoline;
     proc->context.rflags = 0x202;
-    memset(proc->context.fpu, 0, sizeof(proc->context.fpu));
+    fpu_init_state(proc->context.fpu);
 
     uint64_t user_stack_bottom = USER_STACK_TOP - USER_STACK_SIZE;
     /* Phase 2.4 guard page: the page just below the stack is deliberately left
@@ -303,6 +344,14 @@ static process_t *process_create_user_inner(const char *name, const uint8_t *elf
     }
     paging_switch_directory(old_dir);
 
+    {
+        extern int av_scan_elf(const uint8_t *data, size_t len, const char *name);
+        if (av_scan_elf(elf_data, (size_t)elf_size, name) != 0) {
+            kprintf("[AV] Blocked unsafe/malware ELF '%s'\n", name);
+            process_destroy(proc);
+            return NULL;
+        }
+    }
     uint64_t entry_point = elf_load(proc->page_dir, elf_data, elf_size);
     if (entry_point == 0) {
         kprintf("[PROC] Failed to load ELF for '%s'\n", name);
@@ -419,6 +468,11 @@ static process_t *process_create_user_inner(const char *name, const uint8_t *elf
     paging_switch_directory(old_dir2);
 
     proc->context.rsi = stack_base;
+
+    /* D11: set per-process FS base for user TLS.
+     * userland crt0 initializes the TCB (with stack-protector canary at
+     * fs:0x28) and calls SYS_SET_TLS before entering main(). */
+    proc->tls_base = USER_STACK_TOP;
 
     for (int i = 0; i < MAX_OPEN_FILES; i++)
         proc->fd_table[i].in_use = 0;
@@ -679,6 +733,8 @@ pid_t process_fork(registers_t *frame) {
      * is only created by setpgid()/setsid()). */
     child->pgrp = parent->pgrp;
     child->session = parent->session;
+    child->tls_base = parent->tls_base;
+    child->is_thread = 0;
 
     /* D9: limits are inherited, as are the signal mask and dispositions. */
     rlimit_inherit(child, parent);
@@ -755,7 +811,7 @@ pid_t process_fork(registers_t *frame) {
     child->context.rsp = (uint64_t)cframe;
     child->context.rip = (uint64_t)fork_child_iret;
     child->context.rflags = 0x202;
-    memset(child->context.fpu, 0, sizeof(child->context.fpu));
+    memcpy(child->context.fpu, parent->context.fpu, sizeof(child->context.fpu));
 
     child->state = PROC_READY;
     scheduler_add(child);

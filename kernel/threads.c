@@ -289,11 +289,11 @@ void threads_on_switch(process_t *next) {
         reap_countdown--;
     }
 
-    if (next && next->is_thread && next->tls_base) {
+    if (next && next->tls_base) {
         threads_wrmsr(MSR_FS_BASE, next->tls_base);
     } else {
-        /* Switching away from a thread that had a base: never leave its FS
-         * base installed on a task that does not expect it. */
+        /* Switching away from a process/thread that had a base: never leave its
+         * FS base installed on a task that does not expect it. */
         threads_wrmsr(MSR_FS_BASE, 0);
     }
 }
