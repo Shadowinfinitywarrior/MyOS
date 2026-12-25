@@ -2564,7 +2564,13 @@ static void editor_save(editor_state_t *st) {
             sound_play_click();
             return;
         }
-        f = ramfs_create_file(dir, name);
+        if (dir->create) {
+            if (dir->create(dir, name, 0) == 0 && dir->finddir) {
+                f = dir->finddir(dir, name);
+            }
+        } else {
+            f = ramfs_create_file(dir, name);
+        }
         if (!f) {
             ui_strcpy(st->status, sizeof(st->status), "Cannot create file");
             sound_play_click();
@@ -3167,7 +3173,10 @@ void app_open_editor(void) {
     editor_state_t *st = (editor_state_t *)kmalloc(sizeof(editor_state_t));
     if (!st) return;
     memset(st, 0, sizeof(editor_state_t));
-    ui_strcpy(st->path, sizeof(st->path), "/notes.txt");
+    if (vfs_resolve_path("/nova"))
+        ui_strcpy(st->path, sizeof(st->path), "/nova/notes.txt");
+    else
+        ui_strcpy(st->path, sizeof(st->path), "/notes.txt");
     ui_strcpy(st->status, sizeof(st->status), "Ready");
     st->syntax_on = true;
 
