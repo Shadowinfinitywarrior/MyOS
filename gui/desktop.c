@@ -536,7 +536,7 @@ static const uint8_t icon_about[32] = {
 
 static app_entry_t apps[] = {
     { "Terminal",   "Interactive shell",          launch_terminal,   icon_terminal,   "/bin/sh" },
-    { "Browser",    "Browser",         launch_browser,    icon_browser,    NULL },
+    { "Browser",    "NetSurf web browser",      launch_browser,    icon_browser,    NULL },
     { "Files",      "Disk & storage manager",     launch_files,      icon_files,      NULL },
     { "Editor",     "Text editor & notepad",      launch_editor,     icon_editor,     NULL },
     { "Calculator", "Interactive calculator",    launch_calculator, icon_calculator, NULL },
@@ -2392,7 +2392,7 @@ static const char *dock_apps[7] = {
     "Terminal",              /* 2: must match an apps[] name exactly */
     "Browser",               /* 3 */
     "Settings",              /* 4 */
-    "Music",                 /* 5: must match an apps[] name exactly */
+    "Images",                /* 5: matches icon36[14] Gallery/Photos */
     NULL                     /* 6: Trash */
 };
 
@@ -2402,7 +2402,9 @@ static int dock_ctx_slot = -1;
 static wm_window_t *dock_window_for(int slot) {
     const char *app = dock_apps[slot];
     if (!app) return NULL;
-    return wm_find_prefix(app);
+    wm_window_t *w = wm_find_prefix(app);
+    if (!w && slot == 3) w = wm_find_prefix("MyOS Browser");
+    return w;
 }
 
 /* Dock icon center a window's minimize/restore animation should target.
@@ -2463,7 +2465,10 @@ static void dock_activate(int slot) {
         menu_toggle();
         return;
     }
-    if (slot == 6) return;   /* Trash: opens Files in a later pass */
+    if (slot == 6) {
+        desktop_launch("Files");
+        return;
+    }
     wm_window_t *win = dock_window_for(slot);
     if (!win) {
         desktop_launch(dock_apps[slot]);
@@ -2568,6 +2573,11 @@ static bool desktop_click(int x, int y) {
         /* Battery click opens Power & Battery Manager */
         if (x >= hit_batt_x0 && x < hit_batt_x1) {
             app_open_power();
+            return true;
+        }
+        /* Volume icon click toggles volume popup */
+        if (x >= hit_vol_x0 && x < hit_vol_x1) {
+            tray_open(0, hit_vol_x0, topbar_h + 6);
             return true;
         }
         /* Network click (WiFi, BT, Ethernet) opens Network Connections */
