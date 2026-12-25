@@ -915,7 +915,7 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
                 br_find_open(st);
                 return true;
             default:
-                break;
+                return false;
             }
         }
         if (e->keycode == KEY_F5) {

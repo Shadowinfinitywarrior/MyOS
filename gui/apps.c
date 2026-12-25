@@ -2990,13 +2990,20 @@ static bool editor_event(wm_window_t *w, const gui_event_t *e) {
 
         if (ctrl) {
             switch (e->keycode) {
+                case KEY_S:
+                    if (shift) editor_save_as(st);
+                    else editor_save(st);
+                    wm_invalidate(w);
+                    return true;
+                case KEY_O: editor_open(st); wm_invalidate(w); return true;
+                case KEY_N: editor_new_doc(st); wm_invalidate(w); return true;
                 case KEY_C: editor_copy(st); wm_invalidate(w); return true;
                 case KEY_X: editor_cut(st); wm_invalidate(w); return true;
                 case KEY_V: editor_paste(st); wm_invalidate(w); return true;
                 case KEY_Z: editor_undo(st); wm_invalidate(w); return true;
                 case KEY_Y: editor_redo(st); wm_invalidate(w); return true;
                 case KEY_A: editor_select_all(st); wm_invalidate(w); return true;
-                default: break;
+                default: return false;
             }
         }
 
@@ -5194,10 +5201,13 @@ static bool notes_event(wm_window_t *w, const gui_event_t *e) {
             wm_close(w);
             return true;
         }
-        if ((e->modifiers & KMOD_CTRL) && e->keycode == KEY_S) {
-            notes_save(st);
-            wm_invalidate(w);
-            return true;
+        if (e->modifiers & KMOD_CTRL) {
+            if (e->keycode == KEY_S) {
+                notes_save(st);
+                wm_invalidate(w);
+                return true;
+            }
+            return false;
         }
         if (e->keycode == GUIKEY_BACKSPACE) {
             if (st->cursor > 0) {
