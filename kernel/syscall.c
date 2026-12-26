@@ -30,6 +30,7 @@
 #include "../net/socket.h"
 #include "pkg.h"
 #include "../fs/novafs.h"
+#include <errno.h>
 
 /* Forward declarations for file operation wrappers */
 static int32_t sys_file_read_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
@@ -319,11 +320,38 @@ static int32_t sys_open(uint64_t path_ptr, uint64_t flags, uint64_t a3,
     char path_buf[256];
     if (copy_str_from_user(path_buf, sizeof(path_buf),
                            (const char *)(uintptr_t)path_ptr) != 0) return -1;
+
+
+    /* Step 1: Resolve full path */
     vfs_node_t *node = vfs_resolve_path(path_buf);
     if (!node) {
-        kprintf("[SYSCALL] sys_open: vfs_resolve_path failed\n");
-        return -1;
+        if (!(flags & O_CREAT)) return -1;
+
+        char *slash = strrchr(path_buf, '/');
+        if (!slash || !slash[1]) return -1;
+
+        vfs_node_t *parent;
+        if (slash == path_buf) {
+            parent = vfs_resolve_path("/");
+        } else {
+            *slash = '\0';
+            parent = vfs_resolve_path(path_buf);
+            *slash = '/';
+        }
+
+        int r = -1;
+        if (parent && parent->create)
+            r = parent->create(parent, slash + 1, S_DEF_FILE_MODE);
+        if (r >= 0)
+            node = vfs_resolve_path(path_buf);
+        if (!node) {
+            kprintf("[SYSCALL] create failed: %s r=%d\n", path_buf, r);
+            return -1;
+        }
     }
+
+    /* Step 2: If O_CREAT, attempt to create missing file */
+    
 
     int fd = process_alloc_fd(proc);
     if (fd < 0) return -1;
