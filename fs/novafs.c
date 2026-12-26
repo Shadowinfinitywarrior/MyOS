@@ -114,11 +114,24 @@ static int novafs_vfs_create(vfs_node_t *node, const char *name, uint32_t mode);
 static int novafs_vfs_mkdir(vfs_node_t *node, const char *name, uint32_t mode);
 static int novafs_vfs_unlink(vfs_node_t *node, const char *name);
 
+static vfs_node_t **node_cache;  /* one node per inode */
+
 static vfs_node_t *create_vfs_node_for(uint32_t inum, const char *name) {
     if (inum == 0 || inum >= sb->s_inodes_count) return NULL;
     novafs_inode_t *in = &inode_table[inum];
 
-    vfs_node_t *vn = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+    if (!node_cache) {
+        node_cache = (vfs_node_t **)kzalloc(sb->s_inodes_count * sizeof(*node_cache));
+        if (!node_cache) return NULL;
+    }
+    vfs_node_t *vn = node_cache[inum];
+    if (vn) {
+        strncpy(vn->name, name, VFS_NAME_MAX - 1);
+        vn->flags = (in->i_mode == VFS_DIRECTORY) ? VFS_DIRECTORY : VFS_FILE;
+        vn->length = in->i_size;
+        return vn;
+    }
+    vn = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     if (!vn) return NULL;
 
     strncpy(vn->name, name, VFS_NAME_MAX - 1);
@@ -132,6 +145,7 @@ static vfs_node_t *create_vfs_node_for(uint32_t inum, const char *name) {
     vn->create = novafs_vfs_create;
     vn->mkdir = novafs_vfs_mkdir;
     vn->unlink = novafs_vfs_unlink;
+    node_cache[inum] = vn;
     return vn;
 }
 
@@ -593,15 +607,19 @@ int novafs_mount_at(const char *mountpoint) {
             const char *clean_name = mountpoint;
             while (*clean_name == '/') clean_name++;
             target = ramfs_create_dir(root_vfs, clean_name);
-            if (!target) target = vfs_resolve_path(mountpoint);
         }
+        if (!target) target = vfs_resolve_path(mountpoint);
     }
 
     if (target) {
+        /* Always set the NovaFS mount pointer for /nova so daemons can
+         * create status files. This replaces any ramfs directory at /nova
+         * with the proper NovaFS mount. */
         target->mount = nova_vfs_root;
         kprintf("[NOVAFS] Mounted volume '%s' on %s\n", sb->s_volume_name, mountpoint);
         return 0;
     }
+    kprintf("[NOVAFS] mount_at: FAILED - no target\n");
     return -1;
 }
 
