@@ -192,6 +192,18 @@ void kernel_main_64(boot_info_t *boot_info){
     stack_protector_init();
     aslr_init();
     cpu_enable_security();
+    {
+        extern void cpu_fpu_avx_init(void);
+        extern void mce_init(void);
+        extern uint32_t cpu_microcode_revision(void);
+        extern void cpuidle_init(void);
+        extern void cpufreq_init(void);
+        cpu_fpu_avx_init();
+        mce_init();
+        cpu_microcode_revision();
+        cpuidle_init();
+        cpufreq_init();
+    }
     crash_dump_check();
 
     /* Initialize PMM from boot info memory map */
@@ -271,6 +283,18 @@ void kernel_main_64(boot_info_t *boot_info){
     } else {
         acpi_init();
     }
+    {
+        extern uint32_t acpi_get_ioapic_addr(void);
+        extern void ioapic_init(uint32_t ioapic_addr);
+        extern void numa_init(void);
+        extern int acpi_aml_scan_dsdt(void);
+        extern void iommu_init(void);
+        uint32_t ioa = acpi_get_ioapic_addr();
+        if (ioa) ioapic_init(ioa);
+        acpi_aml_scan_dsdt();
+        numa_init();
+        iommu_init();
+    }
     smp_init();
 
     /* Page fault handler (vector 14) with COW and demand paging support */
@@ -329,7 +353,7 @@ void kernel_main_64(boot_info_t *boot_info){
     }
 }
 
-static void latency_thread_func(void)
+static __attribute__((unused)) void latency_thread_func(void)
 {
     /* give the scheduler a few ticks to start its timeslicing */
     process_sleep(200);            /* 200 ms ≈ 200 ticks @ 1 kHz */

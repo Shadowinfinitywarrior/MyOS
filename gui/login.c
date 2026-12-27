@@ -8,6 +8,8 @@
 #include "desktop.h"
 #include "../lib/string.h"
 #include "../lib/printf.h"
+#include "../lib/sha256.h"
+#include "../kernel/aslr.h"
 #include "../kernel/heap.h"
 #include "../kernel/timer.h"
 #include "../kernel/storage.h"
@@ -18,6 +20,68 @@ static int user_count = 0;
 static char current_user[AUTH_NAME_MAX] = "";
 static bool system_locked = true;
 static bool in_storage_load = false;
+
+#define AUTH_HASH_PREFIX  "$s256$"
+#define AUTH_HASH_ROUNDS  1000
+#define AUTH_MAX_FAILS    5
+#define AUTH_LOCKOUT_SECS 30
+
+static uint32_t auth_fail_count[AUTH_MAX_USERS];
+static uint64_t auth_lock_until[AUTH_MAX_USERS];
+
+static void auth_hex_encode(const uint8_t *in, size_t n, char *out) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[i * 2 + 0] = hex[(in[i] >> 4) & 0x0F];
+        out[i * 2 + 1] = hex[in[i] & 0x0F];
+    }
+    out[n * 2] = '\0';
+}
+
+static bool auth_ct_equal(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    uint8_t diff = (uint8_t)(la ^ lb);
+    size_t n = la < lb ? la : lb;
+    for (size_t i = 0; i < n; i++) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+static void auth_compute_salted_hash(const char salt_hex[17], const char *password,
+                                     char out[AUTH_PASS_MAX]) {
+    uint8_t digest[SHA256_DIGEST_SIZE];
+    sha256_ctx_t ctx;
+    sha256_init(&ctx);
+    sha256_update(&ctx, salt_hex, 16);
+    sha256_update(&ctx, password, strlen(password));
+    sha256_final(&ctx, digest);
+
+    for (int r = 1; r < AUTH_HASH_ROUNDS; r++) {
+        sha256_init(&ctx);
+        sha256_update(&ctx, digest, SHA256_DIGEST_SIZE);
+        sha256_update(&ctx, salt_hex, 16);
+        sha256_final(&ctx, digest);
+    }
+
+    char hash_hex[65];
+    auth_hex_encode(digest, SHA256_DIGEST_SIZE, hash_hex);
+    snprintf(out, AUTH_PASS_MAX, "%s%s$%s", AUTH_HASH_PREFIX, salt_hex, hash_hex);
+}
+
+static void auth_store_password(char dst[AUTH_PASS_MAX], const char *password) {
+    if (strncmp(password, AUTH_HASH_PREFIX, 6) == 0 && strlen(password) >= 23) {
+        strncpy(dst, password, AUTH_PASS_MAX - 1);
+        dst[AUTH_PASS_MAX - 1] = '\0';
+        return;
+    }
+    uint64_t r = aslr_rand();
+    uint8_t salt[8];
+    memcpy(salt, &r, sizeof(salt));
+    char salt_hex[17];
+    auth_hex_encode(salt, sizeof(salt), salt_hex);
+    auth_compute_salted_hash(salt_hex, password, dst);
+}
 
 /* Login screen UI state */
 static char input_user[AUTH_NAME_MAX] = "";
@@ -144,11 +208,12 @@ static void login_list_move(int delta) {
 /* Initialize users with default credentials */
 void auth_init(void) {
     user_count = 0;
-    /* Default user: username = "myos", password = "myos" */
+    memset(auth_fail_count, 0, sizeof(auth_fail_count));
+    memset(auth_lock_until, 0, sizeof(auth_lock_until));
+    /* Default user: username = "myos", password = "myos" (stored salted+hashed) */
     strncpy(users[0].username, "myos", AUTH_NAME_MAX - 1);
     users[0].username[AUTH_NAME_MAX - 1] = '\0';
-    strncpy(users[0].password, "myos", AUTH_PASS_MAX - 1);
-    users[0].password[AUTH_PASS_MAX - 1] = '\0';
+    auth_store_password(users[0].password, "myos");
     users[0].active = true;
     user_count = 1;
 
@@ -177,12 +242,35 @@ void auth_init(void) {
 
 bool auth_validate(const char *username, const char *password) {
     if (!username || !password) return false;
+    uint64_t now = timer_get_seconds();
     for (int i = 0; i < user_count; i++) {
-        if (users[i].active &&
-            strcmp(users[i].username, username) == 0 &&
-            strcmp(users[i].password, password) == 0) {
+        if (!users[i].active || strcmp(users[i].username, username) != 0) continue;
+        if (auth_lock_until[i] > now) {
+            return false; /* Login rate limit active */
+        }
+        bool ok = false;
+        if (strncmp(users[i].password, AUTH_HASH_PREFIX, 6) == 0 &&
+            strlen(users[i].password) >= 23 && users[i].password[22] == '$') {
+            char salt_hex[17];
+            memcpy(salt_hex, users[i].password + 6, 16);
+            salt_hex[16] = '\0';
+            char expected[AUTH_PASS_MAX];
+            auth_compute_salted_hash(salt_hex, password, expected);
+            ok = auth_ct_equal(users[i].password, expected);
+        } else {
+            ok = auth_ct_equal(users[i].password, password);
+        }
+        if (ok) {
+            auth_fail_count[i] = 0;
+            auth_lock_until[i] = 0;
             return true;
         }
+        auth_fail_count[i]++;
+        if (auth_fail_count[i] >= AUTH_MAX_FAILS) {
+            auth_lock_until[i] = now + AUTH_LOCKOUT_SECS;
+            auth_fail_count[i] = 0;
+        }
+        return false;
     }
     return false;
 }
@@ -192,9 +280,10 @@ bool auth_add_user(const char *username, const char *password) {
     /* Check if user already exists -> update password */
     for (int i = 0; i < user_count; i++) {
         if (strcmp(users[i].username, username) == 0) {
-            strncpy(users[i].password, password, AUTH_PASS_MAX - 1);
-            users[i].password[AUTH_PASS_MAX - 1] = '\0';
+            auth_store_password(users[i].password, password);
             users[i].active = true;
+            auth_fail_count[i] = 0;
+            auth_lock_until[i] = 0;
             if (!in_storage_load) storage_save_users();
             return true;
         }
@@ -203,9 +292,10 @@ bool auth_add_user(const char *username, const char *password) {
     if (user_count >= AUTH_MAX_USERS) return false;
     strncpy(users[user_count].username, username, AUTH_NAME_MAX - 1);
     users[user_count].username[AUTH_NAME_MAX - 1] = '\0';
-    strncpy(users[user_count].password, password, AUTH_PASS_MAX - 1);
-    users[user_count].password[AUTH_PASS_MAX - 1] = '\0';
+    auth_store_password(users[user_count].password, password);
     users[user_count].active = true;
+    auth_fail_count[user_count] = 0;
+    auth_lock_until[user_count] = 0;
     user_count++;
     if (!in_storage_load) storage_save_users();
     return true;
@@ -215,8 +305,9 @@ bool auth_change_password(const char *username, const char *new_password) {
     if (!username || !new_password) return false;
     for (int i = 0; i < user_count; i++) {
         if (strcmp(users[i].username, username) == 0) {
-            strncpy(users[i].password, new_password, AUTH_PASS_MAX - 1);
-            users[i].password[AUTH_PASS_MAX - 1] = '\0';
+            auth_store_password(users[i].password, new_password);
+            auth_fail_count[i] = 0;
+            auth_lock_until[i] = 0;
             if (!in_storage_load) storage_save_users();
             return true;
         }

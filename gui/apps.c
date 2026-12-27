@@ -2562,23 +2562,33 @@ static void editor_save(editor_state_t *st) {
         if (!dir || !(dir->flags & VFS_DIRECTORY)) {
             ui_strcpy(st->status, sizeof(st->status), "No such directory");
             sound_play_click();
+            /* Show error in Editor window */
+            snprintf(st->status, sizeof(st->status), "Save error: dir not found %s", st->path);
             return;
         }
         if (dir->create) {
             if (dir->create(dir, name, 0644) == 0 && dir->finddir) {
                 f = dir->finddir(dir, name);
             }
-        } else {
-            f = ramfs_create_file(dir, name);
         }
+        /* Remove ramfs fallback: /home is mounted on FAT persistent storage.
+         * If create failed, f remains NULL and the caller will report an error. */
+        /* Old fallback: } else {
+            f = ramfs_create_file(dir, name);
+        } */
         if (!f) {
             ui_strcpy(st->status, sizeof(st->status), "Cannot create file");
+            /* Show error in Editor window */
+            snprintf(st->status, sizeof(st->status), "Save error: cannot create %s", st->path);
             sound_play_click();
             return;
         }
     }
-    if (vfs_write(f, 0, (uint32_t)st->len, (const uint8_t *)st->text) != st->len) {
+    int bytes_written = vfs_write(f, 0, (uint32_t)st->len, (const uint8_t *)st->text);
+    if (bytes_written != st->len) {
         ui_strcpy(st->status, sizeof(st->status), "Write failed");
+        /* Show error in Editor window */
+        snprintf(st->status, sizeof(st->status), "Save error: wrote %d of %d bytes", bytes_written, st->len);
         sound_play_click();
         return;
     }
@@ -2588,6 +2598,8 @@ static void editor_save(editor_state_t *st) {
     }
     st->dirty = false;
     snprintf(st->status, sizeof(st->status), "Saved to %s", st->path);
+    /* Log save: path, bytes written, result */
+    kprintf("[EDITOR] save: path=%s bytes=%d result=success\n", st->path, st->len);
     sound_play_chime();
 }
 

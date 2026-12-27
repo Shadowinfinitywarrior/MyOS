@@ -46,6 +46,10 @@ void idt_init(void) {
     for (int i = 0; i < IDT_ENTRIES; i++)
         idt_set_gate((uint8_t)i, isr_stub_table[i], 0x08, 0x8E);
 
+    /* Route #DF (Double Fault, vector 8) to IST1 so a kernel stack overflow
+     * switches to a dedicated stack instead of triple-faulting. */
+    idt[8].ist = 1;
+
     idt_load();
     kprintf("[IDT] Initialized with 256 gates (64-bit)\n");
 }

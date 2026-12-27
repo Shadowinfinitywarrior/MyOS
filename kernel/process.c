@@ -1068,3 +1068,90 @@ void process_dump_all(void) {
     kprintf("\n");
 }
 
+/* Credential syscalls (178-186) */
+uint32_t process_getuid(void) {
+    process_t *proc = process_get_current();
+    return proc ? proc->uid : 0;
+}
+
+int process_setuid(uint32_t uid) {
+    process_t *proc = process_get_current();
+    if (!proc) return -1;
+    extern const char *auth_get_current_user(void);
+    extern bool login_is_locked(void);
+    const char *u = auth_get_current_user();
+    if (!u || u[0] == '\0' || login_is_locked()) return -EPERM;
+    proc->uid = uid;
+    return 0;
+}
+
+uint32_t process_getgid(void) {
+    process_t *proc = process_get_current();
+    return proc ? proc->gid : 0;
+}
+
+int process_setgid(uint32_t gid) {
+    process_t *proc = process_get_current();
+    if (!proc) return -1;
+    extern const char *auth_get_current_user(void);
+    extern bool login_is_locked(void);
+    const char *u = auth_get_current_user();
+    if (!u || u[0] == '\0' || login_is_locked()) return -EPERM;
+    proc->gid = gid;
+    return 0;
+}
+
+uint32_t process_geteuid(void) {
+    process_t *proc = process_get_current();
+    return proc ? proc->euid : 0;
+}
+
+uint32_t process_getegid(void) {
+    process_t *proc = process_get_current();
+    return proc ? proc->egid : 0;
+}
+
+int process_elevate(const char *username, const char *password) {
+    if (!username || !password) return -1;
+    /* Check credentials and set effective UID to 0 (root) */
+    extern int auth_validate(const char *user, const char *pass);
+    if (auth_validate(username, password)) {
+        process_t *proc = process_get_current();
+        if (proc) {
+            proc->euid = 0;
+            proc->egid = 0;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+int process_sandbox_entry(uint32_t caps) {
+    process_t *proc = process_get_current();
+    if (!proc) return -1;
+    /* Limit capabilities to requested caps */
+    proc->sandbox_caps = caps;
+    proc->sandbox_locked = 1;
+    return 0;
+}
+
+int process_perm_request(const char *app, uint32_t resource) {
+    if (!app) return -1;
+    /* Permission requests are logged - actual grant depends on policy */
+    kprintf("[PERM] %s requests permission for resource %u\n", app, resource);
+    return 0;
+}
+
+/* Working directory management */
+const char *process_get_cwd(process_t *proc) {
+    if (!proc) return "/";
+    if (!proc->cwd[0]) return "/";
+    return proc->cwd;
+}
+
+void process_set_cwd(process_t *proc, const char *path) {
+    if (!proc || !path) return;
+    strncpy(proc->cwd, path, sizeof(proc->cwd) - 1);
+    proc->cwd[sizeof(proc->cwd) - 1] = '\0';
+}
+

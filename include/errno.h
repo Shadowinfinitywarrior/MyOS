@@ -35,5 +35,30 @@ extern int errno;
 #define EPIPE   32
 #define EDOM    33
 #define ERANGE  34
+#ifndef ENOSYS
+#define ENOSYS      38
+#endif
+#define ENOTEMPTY   39
+#define EOVERFLOW   75
+#define ENOTSUP     95
+#define ETIMEDOUT   110
+#define ECONNREFUSED 111
+#define EWOULDBLOCK EAGAIN
+
+/* Kernel pointer-encoded error helpers (-MAX_ERRNO .. -1). */
+#define MAX_ERRNO 4095
+#define IS_ERR_VALUE(x) ((unsigned long)(void *)(x) >= (unsigned long)(-MAX_ERRNO))
+
+static inline void *ERR_PTR(long error) {
+    return (void *)(unsigned long)error;
+}
+
+static inline long PTR_ERR(const void *ptr) {
+    return (long)(unsigned long)ptr;
+}
+
+static inline int IS_ERR(const void *ptr) {
+    return IS_ERR_VALUE(ptr);
+}
 
 #endif

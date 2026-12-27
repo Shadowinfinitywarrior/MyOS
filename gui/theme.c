@@ -1,6 +1,7 @@
 #include "theme.h"
 #include "../drivers/framebuffer.h"
 #include "../lib/string.h"
+#include "../lib/printf.h"
 
 /* =========================================================================
  * Flat surface design system
@@ -175,19 +176,30 @@ static void ui_blend(uint32_t *bb, int stride, int x, int y, color_t c,
     bb[(size_t)y * (size_t)stride + x] = (or_ << 16) | (og << 8) | ob;
 }
 
-static void ui_fill_rect_aa(uint32_t *bb, int stride, const rect_t *r,
+static void ui_fill_rect_aa(uint32_t *bb, int stride, const rect_t *r_orig,
                             color_t c, int alpha, int scr_w, int scr_h) {
-    if (!bb || !r || r->w <= 0 || r->h <= 0) return;
-    int x0 = r->x < 0 ? 0 : r->x;
-    int y0 = r->y < 0 ? 0 : r->y;
+    if (!bb || !r_orig || r_orig->w <= 0 || r_orig->h <= 0) return;
+    /* Copy rect so we can safely clip without modifying the caller's data. */
+    rect_t r = *r_orig;
+    /* Validate that the rectangle stays within the visible surface bounds.
+     * Without this, x1/y1 can exceed scr_w/scr_h, causing y*stride to overflow
+     * the backbuffer and trigger a kernel page fault on row[x] access. */
+    if (r.x < 0) r.x = 0;
+    if (r.y < 0) r.y = 0;
     /* Far edge without forming r->x + r->w: a rect with a garbage origin
      * can wrap the sum and slip past the naive comparison. */
-    int x1 = (r->w <= 0 || x0 > scr_w - r->w) ? scr_w : r->x + r->w;
-    int y1 = (r->h <= 0 || y0 > scr_h - r->h) ? scr_h : r->y + r->h;
+    int x0 = r.x;
+    int y0 = r.y;
+    int x1 = (r.w <= 0 || x0 > scr_w - r.w) ? scr_w : r.x + r.w;
+    int y1 = (r.h <= 0 || y0 > scr_h - r.h) ? scr_h : r.y + r.h;
     if (x1 < x0) x1 = x0;
     if (y1 < y0) y1 = y0;
     if (x0 >= x1 || y0 >= y1) return;
     for (int y = y0; y < y1; y++) {
+        /* Additional safety: ensure row offset stays within plausible framebuffer range.
+         * If stride * y exceeds reasonable bounds, skip this row to prevent
+         * out-of-bounds write that kills the kernel. */
+        if (y >= scr_h || stride <= 0) break;
         uint32_t *row = bb + (size_t)y * (size_t)stride;
         for (int x = x0; x < x1; x++) {
             if (alpha >= 255) row[x] = c;

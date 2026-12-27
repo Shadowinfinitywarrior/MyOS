@@ -63,6 +63,17 @@ int blkdev_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buf);
 int blkdev_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buf);
 int blkdev_flush(block_device_t *dev);
 
+typedef struct {
+    block_device_t *dev;
+    uint64_t lba;
+    uint32_t count;
+    uint8_t  is_write;
+    void    *buf;
+} blk_io_req_t;
+
+int blkdev_sched_submit(const blk_io_req_t *req);
+int blkdev_sched_dispatch_all(void);
+
 /* Partition scanning: MBR (incl. one level of extended partitions) then GPT.
  * Registers sdaN/pN devices for every partition found on `disk`. */
 int blkdev_scan_partitions(block_device_t *disk);

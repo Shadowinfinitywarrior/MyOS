@@ -26,6 +26,7 @@
 #include "../drivers/driver.h"
 #include "../drivers/pci.h"
 #include "storage.h"
+#include "acpi.h"
 #include "power_net.h"
 #include "../net/socket.h"
 #include "pkg.h"
@@ -641,6 +642,247 @@ static int32_t sys_execve(uint64_t a1, uint64_t a2, uint64_t a3,
     if (envp) { for (int i = 0; i < envc; i++) kfree((void *)envp[i]); kfree(envp); }
     if (!proc) return -1;
     return proc->pid;
+}
+
+/* --- Credential Syscalls (178-186) --- */
+static int32_t sys_getuid(uint64_t a1, uint64_t a2, uint64_t a3,
+                           uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    return (int32_t)process_getuid();
+}
+
+static int32_t sys_setuid(uint64_t uid, uint64_t a2, uint64_t a3,
+                           uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    return process_setuid((uint32_t)uid);
+}
+
+static int32_t sys_getgid(uint64_t a1, uint64_t a2, uint64_t a3,
+                           uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    return (int32_t)process_getgid();
+}
+
+static int32_t sys_setgid(uint64_t gid, uint64_t a2, uint64_t a3,
+                           uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    return process_setgid((uint32_t)gid);
+}
+
+static int32_t sys_geteuid(uint64_t a1, uint64_t a2, uint64_t a3,
+                            uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    return (int32_t)process_geteuid();
+}
+
+static int32_t sys_getegid(uint64_t a1, uint64_t a2, uint64_t a3,
+                            uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    return (int32_t)process_getegid();
+}
+
+static int32_t sys_elevate(uint64_t cred_ptr, uint64_t a2, uint64_t a3,
+                             uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    /* Expect username:password format in cred_ptr */
+    char cred[128];
+    if (copy_str_from_user(cred, sizeof(cred), (const char *)(uintptr_t)cred_ptr) != 0)
+        return -1;
+    /* Split on ':' */
+    char *sep = strchr(cred, ':');
+    if (sep) {
+        *sep = '\0';
+        char *user = cred;
+        char *pass = sep + 1;
+        return process_elevate(user, pass);
+    }
+    return -1;
+}
+
+static int32_t sys_sandbox(uint64_t caps, uint64_t a2, uint64_t a3,
+                            uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    return process_sandbox_entry((uint32_t)caps);
+}
+
+static int32_t sys_perm_request(uint64_t app_ptr, uint64_t resource, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    char app[64];
+    if (copy_str_from_user(app, sizeof(app), (const char *)(uintptr_t)app_ptr) != 0)
+        return -1;
+    return process_perm_request(app, (uint32_t)resource);
+}
+
+/* --- PATH/Filesystem Syscalls --- */
+static int32_t sys_getcwd(uint64_t buf_ptr, uint64_t size, uint64_t a3,
+                           uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    process_t *proc = process_get_current();
+    if (!proc) return -1;
+    if (!buf_ptr || size == 0) return -EINVAL;
+    if (!in_user_range(buf_ptr, size)) return -EFAULT;
+
+    /* Get current working directory from process */
+    const char *cwd = process_get_cwd(proc);
+    if (!cwd) {
+        cwd = "/";  /* Default to root */
+    }
+
+    size_t cwd_len = strlen(cwd);
+    if (cwd_len >= size) return -ERANGE;
+
+    const char *src = cwd;
+    char *dst = (char *)(uintptr_t)buf_ptr;
+    while (*src) {
+        *dst++ = *src++;
+    }
+    *dst = '\0';
+
+    return (int32_t)cwd_len;
+}
+
+static int32_t sys_chdir(uint64_t path_ptr, uint64_t a2, uint64_t a3,
+                          uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    process_t *proc = process_get_current();
+    if (!proc) return -1;
+
+    char path_buf[256];
+    if (copy_str_from_user(path_buf, sizeof(path_buf),
+                           (const char *)(uintptr_t)path_ptr) != 0)
+        return -EFAULT;
+
+    vfs_node_t *node = vfs_resolve_path(path_buf);
+    if (!node || !(node->flags & VFS_DIRECTORY))
+        return -ENOENT;
+
+    /* Update process cwd */
+    process_set_cwd(proc, path_buf);
+    return 0;
+}
+
+static int32_t sys_mkdir(uint64_t path_ptr, uint64_t mode, uint64_t a3,
+                          uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)mode; (void)a3; (void)a4; (void)a5; (void)a6;
+    process_t *proc = process_get_current();
+    if (!proc) return -1;
+
+    char path_buf[256];
+    if (copy_str_from_user(path_buf, sizeof(path_buf),
+                           (const char *)(uintptr_t)path_ptr) != 0)
+        return -EFAULT;
+
+    /* Find parent directory */
+    char parent[256], name[64];
+    int last_slash = -1;
+    for (int i = 0; path_buf[i]; i++) {
+        if (path_buf[i] == '/') last_slash = i;
+    }
+    if (last_slash <= 0) return -EINVAL;
+
+    strncpy(parent, path_buf, last_slash);
+    parent[last_slash] = '\0';
+    strncpy(name, path_buf + last_slash + 1, sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+
+    vfs_node_t *dir = vfs_resolve_path(parent);
+    if (!dir || !(dir->flags & VFS_DIRECTORY)) return -ENOENT;
+
+    /* Create directory */
+    if (dir->mkdir) {
+        return dir->mkdir(dir, name, S_DEF_DIR_MODE);
+    }
+    return -ENOSYS;
+}
+
+static int32_t sys_unlink(uint64_t path_ptr, uint64_t a2, uint64_t a3,
+                           uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    process_t *proc = process_get_current();
+    if (!proc) return -1;
+
+    char path_buf[256];
+    if (copy_str_from_user(path_buf, sizeof(path_buf),
+                           (const char *)(uintptr_t)path_ptr) != 0)
+        return -EFAULT;
+
+    /* Find parent directory */
+    char parent[256], name[64];
+    int last_slash = -1;
+    for (int i = 0; path_buf[i]; i++) {
+        if (path_buf[i] == '/') last_slash = i;
+    }
+    if (last_slash <= 0) return -EINVAL;
+
+    strncpy(parent, path_buf, last_slash);
+    parent[last_slash] = '\0';
+    strncpy(name, path_buf + last_slash + 1, sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+
+    vfs_node_t *dir = vfs_resolve_path(parent);
+    if (!dir || !(dir->flags & VFS_DIRECTORY)) return -ENOENT;
+
+    /* Delete file/directory */
+    if (dir->unlink) {
+        return dir->unlink(dir, name);
+    }
+    return -ENOSYS;
+}
+
+static int32_t sys_readdir(uint64_t fd, uint64_t name_buf, uint64_t index,
+                            uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a4; (void)a5; (void)a6;
+    process_t *proc = process_get_current();
+    if (!proc) return -1;
+    if (fd >= MAX_OPEN_FILES || !proc->fd_table[fd].in_use)
+        return -1;
+
+    vfs_node_t *node = proc->fd_table[fd].node;
+    if (!node || !(node->flags & VFS_DIRECTORY) || !node->readdir)
+        return -ENOENT;
+
+    if (!name_buf) return -EFAULT;
+
+    /* Read directory entry at index */
+    vfs_node_t *child = node->readdir(node, (uint32_t)index);
+    if (!child) return 0;  /* End of directory */
+
+    /* Copy name to user space */
+    size_t name_len = strlen(child->name);
+    if (name_len == 0) {
+        return -1;
+    }
+
+    /* Copy the filename */
+    size_t to_copy = name_len;
+    if (to_copy > 255) to_copy = 255;
+
+    if (copy_to_user((void *)(uintptr_t)name_buf, child->name, to_copy + 1) != 0)
+        return -EFAULT;
+
+    return (int32_t)to_copy;
+}
+
+static int32_t sys_power_reboot(uint64_t a1, uint64_t a2, uint64_t a3,
+                                 uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    /* Trigger system reboot */
+    acpi_reboot();
+    return 0;
+}
+
+static int32_t sys_power_shutdown(uint64_t a1, uint64_t a2, uint64_t a3,
+                                     uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    /* Trigger system shutdown */
+    acpi_shutdown();
+    return 0;
+}
+
+static int32_t sys_socket_shutdown_wrapper(uint64_t a1, uint64_t a2, uint64_t a3,
+                                            uint64_t a4, uint64_t a5, uint64_t a6) {
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    return shutdown((int)a1, (int)a2);
 }
 
 /* --- mmap/munmap/mprotect Syscalls --- */
@@ -1781,7 +2023,17 @@ void syscall_init(void) {
     syscall_table[SYS_GETRLIMIT]      = rl_sys_getrlimit;
     syscall_table[SYS_SETRLIMIT]      = rl_sys_setrlimit;
 
+    syscall_table[SYS_WAIT]    = sys_wait;
+    syscall_table[SYS_EXEC]    = sys_execve;  /* SYS_EXEC is alias for SYS_EXECVE */
     syscall_table[SYS_EXECVE]  = sys_execve;
+    syscall_table[SYS_GETCWD]  = sys_getcwd;
+    syscall_table[SYS_CHDIR]   = sys_chdir;
+    syscall_table[SYS_MKDIR]   = sys_mkdir;
+    syscall_table[SYS_UNLINK]  = sys_unlink;
+    syscall_table[SYS_READDIR] = sys_readdir;
+    syscall_table[SYS_REBOOT]  = sys_power_reboot;
+    syscall_table[SYS_SHUTDOWN] = sys_power_shutdown;
+    syscall_table[SYS_SHUTDOWN_SOCK] = sys_socket_shutdown_wrapper;
     syscall_table[SYS_MMAP]    = syscall_mmap;
     syscall_table[SYS_MUNMAP]  = syscall_munmap;
     syscall_table[SYS_MPROTECT] = syscall_mprotect;
@@ -1871,6 +2123,17 @@ void syscall_init(void) {
     syscall_table[SYS_FILE_LIST]      = sys_file_list_wrapper;
     syscall_table[SYS_FILE_INFO]      = sys_file_info_wrapper;
     syscall_table[SYS_DMESG]          = sys_dmesg;
+
+    /* Credential syscalls (178-186) */
+    syscall_table[SYS_GETUID]         = sys_getuid;
+    syscall_table[SYS_SETUID]         = sys_setuid;
+    syscall_table[SYS_GETGID]         = sys_getgid;
+    syscall_table[SYS_SETGID]         = sys_setgid;
+    syscall_table[SYS_GETEUID]        = sys_geteuid;
+    syscall_table[SYS_GETEGID]        = sys_getegid;
+    syscall_table[SYS_ELEVATE]        = sys_elevate;
+    syscall_table[SYS_SANDBOX]        = sys_sandbox;
+    syscall_table[SYS_PERM_REQUEST]   = sys_perm_request;
 
     kprintf("[SYSCALL] System call interface initialized (ABI v%d.%d.%d, %d calls)\n",
             ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH, NUM_SYSCALLS);

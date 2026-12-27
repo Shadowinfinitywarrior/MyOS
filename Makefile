@@ -514,7 +514,7 @@ BROWSER_OBJS = $(BROWSER_SRCS:user/%.c=$(BUILD)/%.o)
 GUI_OBJS = $(GUI_SRCS:gui/%.c=$(BUILD)/gui/%.o)
 GAME_OBJS = $(GAME_SRCS:gui/%.c=$(BUILD)/gui/%.o)
 
-ALL_OBJS = $(KERNEL_OBJS) $(DRIVER_OBJS) $(FS_OBJS) $(NET_OBJS) $(LIB_OBJS) $(GUI_OBJS) $(GAME_OBJS) $(TERMINAL_OBJS) $(FILE_EXPLORER_OBJS) $(SETTINGS_OBJS) $(BROWSER_OBJS) $(BUILD)/smp_trampoline.o $(BUILD)/context_switch.o $(BUILD)/isr_stubs.o $(PYTHON_EMBED)
+ALL_OBJS = $(KERNEL_OBJS) $(DRIVER_OBJS) $(FS_OBJS) $(NET_OBJS) $(LIB_OBJS) $(GUI_OBJS) $(GAME_OBJS) $(TERMINAL_OBJS) $(FILE_EXPLORER_OBJS) $(SETTINGS_OBJS) $(BROWSER_OBJS) $(BUILD)/smp_trampoline.o $(BUILD)/context_switch.o $(BUILD)/isr_stubs.o
 
 $(BUILD)/kernel.elf: $(BUILD)/kernel_entry.o $(ALL_OBJS) \
     $(BUILD)/user_hello_embed.o $(BUILD)/user_forkdemo_embed.o $(BUILD)/user_stacktrip_embed.o \

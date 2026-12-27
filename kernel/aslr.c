@@ -55,3 +55,8 @@ uint64_t aslr_mmap_base(void) {
     uint64_t offset = (aslr_rand() % 65536) * 4096;
     return 0x7F0000000000ULL + offset;
 }
+
+uint64_t aslr_kernel_heap_slide(void) {
+    /* KASLR heap slide: 0..255 pages (up to ~1 MiB) inside the 16 MiB heap */
+    return (aslr_rand() & 0xFFULL) * 4096ULL;
+}

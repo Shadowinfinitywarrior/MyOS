@@ -45,9 +45,9 @@ typedef struct cpu_context {
     uint64_t rsp;
     uint64_t rip;
     uint64_t rflags;
-    uint64_t padding;    /* 8 bytes padding so fpu starts at offset 96 */
-    uint8_t  fpu[512] __attribute__((aligned(16)));
-} __attribute__((aligned(16))) cpu_context_t;
+    uint64_t padding[5]; /* 40 bytes padding so fpu starts at 64-byte-aligned offset 128 */
+    uint8_t  fpu[1024] __attribute__((aligned(64)));
+} __attribute__((aligned(64))) cpu_context_t;
 
 /* Full register state for interrupt returns */
 typedef struct trap_frame {
@@ -127,6 +127,9 @@ typedef struct process {
     /* Resource limits (D9), indexed by RLIMIT_* */
     uint64_t         rlimits[RLIMIT_NLIMITS];
 
+    /* Current working directory */
+    char             cwd[256];
+
     /* Job control (D4) */
     pid_t            pgrp;            /* process group */
     pid_t            session;         /* session id */
@@ -156,6 +159,16 @@ typedef struct process {
 
     /* wait(): pid being waited for (0 = none, -1 = any child) */
     pid_t            wait_child;
+
+    /* Security credentials & sandbox (Level 10) */
+    uint32_t         uid;
+    uint32_t         gid;
+    uint32_t         euid;
+    uint32_t         egid;
+    uint32_t         suid;
+    uint32_t         sgid;
+    uint32_t         sandbox_caps;
+    uint32_t         sandbox_locked;
 
     /* Linked list pointers for scheduler queues */
     struct process  *next;
@@ -199,5 +212,19 @@ void       process_dump_all(void);
 int        process_alloc_fd(process_t *proc);
 void       process_free_fd(process_t *proc, int fd);
 
+/* Credential syscalls (178-186) */
+uint32_t   process_getuid(void);
+int        process_setuid(uint32_t uid);
+uint32_t   process_getgid(void);
+int        process_setgid(uint32_t gid);
+uint32_t   process_geteuid(void);
+uint32_t   process_getegid(void);
+int        process_elevate(const char *username, const char *password);
+int        process_sandbox_entry(uint32_t caps);
+int        process_perm_request(const char *app, uint32_t resource);
+
+/* Working directory */
+const char *process_get_cwd(process_t *proc);
+void        process_set_cwd(process_t *proc, const char *path);
+
 #endif
-void       process_wake_waiters(process_t *child);

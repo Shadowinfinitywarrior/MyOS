@@ -27,6 +27,7 @@ typedef struct {
 } PACKED tss_t;
 
 static tss_t tss;
+static uint8_t df_ist1_stack[16384] ALIGNED(16);
 
 static inline void load_tss(uint16_t selector) {
     __asm__ __volatile__("ltr %w0" : : "r"(selector));
@@ -35,9 +36,10 @@ static inline void load_tss(uint16_t selector) {
 void tss_init(void) {
     memset(&tss, 0, sizeof(tss));
     tss.rsp0 = 0x90000 + 8192;
+    tss.ist1 = (uint64_t)(df_ist1_stack + sizeof(df_ist1_stack));
     tss.iomap_base = sizeof(tss);
     gdt_set_tss((uint64_t)&tss, sizeof(tss) - 1);
-    kprintf("[TSS] Per-CPU TSS initialized (placeholder rsp0)\n");
+    kprintf("[TSS] Per-CPU TSS initialized (IST1 double-fault stack ready)\n");
     load_tss(0x28);
 }
 

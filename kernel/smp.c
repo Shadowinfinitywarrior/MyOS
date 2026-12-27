@@ -40,6 +40,8 @@ static cpu_info_t cpus[MAX_CPUS];
 static int cpu_count = 0;
 static volatile uint32_t ap_ready = 0;
 volatile uint32_t smp_init_complete = 0;
+static volatile uint64_t tlb_shootdown_addr = 0;
+static volatile int32_t  tlb_shootdown_pending = 0;
 static uint8_t ap_stacks[MAX_CPUS][AP_STACK_SIZE] ALIGNED(16);
 
 extern uint8_t TRAMPOLINE_START[];
@@ -64,6 +66,40 @@ void ipi_reschedule_handler(registers_t *regs) {
     apic_eoi();
     kprintf("[IPI] CPU %d: reschedule IPI received\n", THIS_CPU()->cpu_id);
     scheduler_schedule();
+}
+
+static void ipi_tlb_shootdown_handler(registers_t *regs) {
+    (void)regs;
+    uint64_t addr = tlb_shootdown_addr;
+    if (addr) {
+        __asm__ volatile("invlpg (%0)" :: "r"(addr) : "memory");
+    } else {
+        __asm__ volatile("movq %%cr3, %%rax\n\tmovq %%rax, %%cr3" ::: "rax", "memory");
+    }
+    __atomic_sub_fetch(&tlb_shootdown_pending, 1, __ATOMIC_SEQ_CST);
+    apic_eoi();
+}
+
+void smp_tlb_shootdown(uint64_t vaddr) {
+    if (!smp_init_complete || cpu_count <= 1) return;
+    uint32_t self = THIS_CPU()->cpu_id;
+    tlb_shootdown_addr = vaddr;
+    int32_t targets = 0;
+    for (int i = 0; i < cpu_count; i++) {
+        if ((uint32_t)i != self && cpus[i].active) targets++;
+    }
+    if (targets == 0) return;
+
+    __atomic_store_n(&tlb_shootdown_pending, targets, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < cpu_count; i++) {
+        if ((uint32_t)i != self && cpus[i].active) {
+            apic_send_ipi(cpus[i].apic_id, IPI_VECTOR_TLB_SHOOTDOWN);
+        }
+    }
+    for (int spin = 0; spin < 50000; spin++) {
+        if (__atomic_load_n(&tlb_shootdown_pending, __ATOMIC_SEQ_CST) <= 0) break;
+        __asm__ volatile("pause");
+    }
 }
 
 void ap_main(uint32_t apic_id) {
@@ -139,8 +175,9 @@ void smp_init(void) {
     write_msr(MSR_GS_BASE, (uint64_t)&per_cpu_data[0]);
     write_msr(MSR_KERNEL_GS_BASE, 0);
 
-    /* Register IPI reschedule handler */
+    /* Register IPI handlers */
     isr_register_handler(IPI_VECTOR_RESCHEDULE, ipi_reschedule_handler);
+    isr_register_handler(IPI_VECTOR_TLB_SHOOTDOWN, ipi_tlb_shootdown_handler);
 
     int acpi_cpus = acpi_get_num_cpus();
     kprintf("[SMP] ACPI reports %d CPU(s)\n", acpi_cpus);

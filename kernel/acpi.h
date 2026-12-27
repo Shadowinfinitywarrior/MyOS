@@ -135,4 +135,6 @@ acpi_fadt_t *acpi_get_fadt(void);
 uint8_t acpi_get_pm_profile(void);
 
 void *acpi_find_table(const char *sig);
+int   acpi_aml_scan_dsdt(void);
+int   acpi_aml_eval_int(const char *name4, uint64_t *out);
 #endif

@@ -195,6 +195,51 @@ struct EFI_FILE_PROTOCOL {
     EFI_STATUS (EFIAPI *FlushEx)(EFI_FILE_PROTOCOL *This, void *Token);
 };
 
+typedef struct {
+    uint16_t ScanCode;
+    CHAR16   UnicodeChar;
+} EFI_INPUT_KEY;
+
+typedef struct {
+    EFI_STATUS (EFIAPI *Reset)(void *This, BOOLEAN ExtendedVerification);
+    EFI_STATUS (EFIAPI *ReadKeyStroke)(void *This, EFI_INPUT_KEY *Key);
+    EFI_EVENT  WaitForKey;
+} EFI_SIMPLE_TEXT_INPUT_PROTOCOL;
+
+typedef struct {
+    EFI_TABLE_HEADER Hdr;
+    void *GetTime;
+    void *SetTime;
+    void *GetWakeupTime;
+    void *SetWakeupTime;
+    void *SetVirtualAddressMap;
+    void *ConvertPointer;
+    EFI_STATUS (EFIAPI *GetVariable)(CHAR16 *VariableName, const EFI_GUID *VendorGuid,
+                                     UINT32 *Attributes, UINTN *DataSize, void *Data);
+} EFI_RUNTIME_SERVICES;
+
+typedef struct {
+    UINT32 Size;
+    struct {
+        UINT32 HeaderSize;
+        uint16_t HeaderVersion;
+        UINT32 PCRIndex;
+        UINT32 EventType;
+    } __attribute__((packed)) Header;
+    UINT8 Event[1];
+} __attribute__((packed)) EFI_TCG2_EVENT;
+
+typedef struct {
+    void *GetCapability;
+    void *GetEventLog;
+    EFI_STATUS (EFIAPI *HashLogExtendEvent)(void *This, UINT64 Flags,
+                                            EFI_PHYSICAL_ADDRESS DataToHash,
+                                            UINT64 DataToHashLen,
+                                            EFI_TCG2_EVENT *EfiTcgEvent);
+} EFI_TCG2_PROTOCOL;
+
+#define EFI_SECURITY_VIOLATION 0x800000000000001AULL
+
 #define EFI_FILE_MODE_READ 0x0000000000000001ULL
 #define EFI_FILE_MODE_WRITE 0x0000000000000002ULL
 #define EFI_FILE_MODE_CREATE 0x8000000000000000ULL

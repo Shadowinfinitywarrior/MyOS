@@ -7,7 +7,7 @@
 
 #define AUTH_MAX_USERS 16
 #define AUTH_NAME_MAX  32
-#define AUTH_PASS_MAX  32
+#define AUTH_PASS_MAX  88
 
 typedef struct {
     char username[AUTH_NAME_MAX];

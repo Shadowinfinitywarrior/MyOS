@@ -51,7 +51,7 @@ static process_t *idle_by_cpu[MAX_CPUS];
 static uint32_t sched_wait_since[MAX_PROCESSES];
 
 /* Get this CPU's run queue */
-static inline runqueue_t *get_runqueue(void) {
+runqueue_t *get_runqueue(void) {
     return &THIS_CPU()->rq;
 }
 
@@ -79,15 +79,19 @@ uint32_t sched_priority_class(const process_t *p) {
     return (uint32_t)cls;
 }
 
-static uint32_t sched_effective_priority(process_t *p, runqueue_t *rq) {
+/* Strict fixed-priority scheduling with foreground/audio responsiveness:
+ * a lower-priority task never outranks a higher-priority real-time or
+ * foreground task, and interactive/audio tasks receive a foreground boost. */
+uint32_t sched_effective_priority(process_t *p, runqueue_t *rq) {
+    (void)rq;
     uint32_t cls = sched_priority_class(p);
-    if (p == rq->idle_task || p->pid == 0) return cls;
-    uint32_t since = sched_wait_since[sched_slot(p)];
-    if (since == 0) return cls;
-    uint32_t waited = rq->tick_count - since;
-    uint32_t bonus = waited / SCHED_AGING_TICKS;
-    if (bonus > SCHED_AGING_MAX) bonus = SCHED_AGING_MAX;
-    return (bonus >= cls) ? 0 : cls - bonus;
+    if (p && p->pid != 0) {
+        if ((p->tty_pgrp && p->pgrp == p->tty_pgrp) ||
+            strcmp(p->name, "audiosrv") == 0) {
+            cls = (cls > SCHED_CLASS_MIN + 4U) ? (cls - 4U) : SCHED_CLASS_MIN;
+        }
+    }
+    return cls;
 }
 
 /* Higher classes get longer slices; the lowest class still gets a couple of
@@ -218,6 +222,10 @@ void scheduler_start(void) {
     scheduler_enabled = 1;
 }
 
+bool scheduler_is_running(void) {
+    return scheduler_enabled != 0;
+}
+
 void scheduler_init(void) {
     runqueue_t *rq = get_runqueue();
     spinlock_init(&rq->lock);
@@ -254,6 +262,10 @@ void scheduler_remove(process_t *proc) {
 __attribute__((optimize("no-optimize-sibling-calls"), noinline))
 void scheduler_schedule(void) {
     if (!scheduler_enabled) return;
+    {
+        extern void wdt_reset(void);
+        wdt_reset();
+    }
     process_t *current = process_get_current();
 
     process_t *next = NULL;
@@ -381,6 +393,39 @@ void scheduler_tick(void) {
 
     runqueue_t *rq = get_runqueue();
     rq->tick_count++;
+
+    /* Periodic multicore load balancing (every 50 ticks on BSP) */
+    if (smp_get_current_id() == 0 && (rq->tick_count % 50ULL) == 0 && smp_get_cpu_count() > 1) {
+        int ncpus = smp_get_cpu_count();
+        if (ncpus > MAX_CPUS) ncpus = MAX_CPUS;
+        int busiest = 0, idlest = 0;
+        for (int c = 1; c < ncpus; c++) {
+            if (per_cpu_data[c].rq.task_count > per_cpu_data[busiest].rq.task_count) busiest = c;
+            if (per_cpu_data[c].rq.task_count < per_cpu_data[idlest].rq.task_count) idlest = c;
+        }
+        if (busiest != idlest &&
+            per_cpu_data[busiest].rq.task_count >= per_cpu_data[idlest].rq.task_count + 2U) {
+            runqueue_t *brq = &per_cpu_data[busiest].rq;
+            runqueue_t *irq_q = &per_cpu_data[idlest].rq;
+            process_t *migrated = NULL;
+            uint64_t f1 = spin_lock_irqsave(&brq->lock);
+            for (process_t *p = brq->ready_head; p; p = p->next) {
+                if (p->state == PROC_READY && !sched_is_cpu_idle(p, brq) &&
+                    (p->cpu_affinity == 0 || (p->cpu_affinity & (1ULL << idlest)))) {
+                    sched_unlink_locked(p, brq);
+                    migrated = p;
+                    break;
+                }
+            }
+            spin_unlock_irqrestore(&brq->lock, f1);
+            if (migrated) {
+                uint64_t f2 = spin_lock_irqsave(&irq_q->lock);
+                sched_enqueue_locked(migrated, irq_q);
+                spin_unlock_irqrestore(&irq_q->lock, f2);
+            }
+        }
+    }
+
     bool has_ready = (rq->ready_head != NULL);
     bool is_idle = sched_is_cpu_idle(current, rq);
 
@@ -388,12 +433,6 @@ void scheduler_tick(void) {
      * slice - they run when nothing else is ready. But if there ARE ready
      * processes, yield to them. */
     if (!is_idle) {
-        /* HACK: Never preempt myinit (PID 1) via timer - let it run until it
-         * explicitly yields (via exec, yield, sleep, etc.). This ensures the
-         * installer can complete during early boot. */
-        if (current->pid == 1) {
-            return;
-        }
         if (current->time_slice > 0) current->time_slice--;
         if (current->time_slice == 0) {
             scheduler_schedule();

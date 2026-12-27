@@ -226,10 +226,17 @@ static int deb_extract_data_tar(const uint8_t *data, uint32_t data_len) {
 
             vfs_node_t *file = vfs_resolve_path(full_path);
             if (!file) {
-                vfs_node_t *parent = vfs_resolve_path(full_path);
-                if (parent && parent->create) {
-                    parent->create(parent, slash ? slash + 1 : full_path + 1, 0644);
-                    file = vfs_resolve_path(full_path);
+                /* Try creating the parent directory first */
+                char *slash = strrchr(full_path, '/');
+                if (slash && slash != full_path) {
+                    *slash = '\0';
+                    vfs_ensure_dir(full_path);
+                    *slash = '/';
+                }
+                /* Now try resolving again */
+                file = vfs_resolve_path(full_path);
+                if (!file) {
+                    kprintf("[PKG] resolve failed: %s\n", full_path);
                 }
             }
 
@@ -419,6 +426,17 @@ static void register_pkg(const char *name, const char *version, const char *arch
 
 void pkg_init(void) {
     kprintf("[PKG] Initializing package database...\n");
+    {
+        uint8_t sig[32];
+        const uint8_t sample[8] = {'m','y','o','s','-','p','k','g'};
+        if (pkg_sign_blob(sample, sizeof(sample), sig) == 0 &&
+            pkg_verify_blob(sample, sizeof(sample), sig) == 0) {
+            sig[0] ^= 0xFFU;
+            if (pkg_verify_blob(sample, sizeof(sample), sig) != 0) {
+                kprintf("[PKG] Package HMAC-SHA256 signing verified\n");
+            }
+        }
+    }
 
     vfs_ensure_dir("/var");
     vfs_ensure_dir("/var/lib");
@@ -604,4 +622,33 @@ void pkg_dpkg_list(void) {
 
 void pkg_dpkg_status(const char *name) {
     pkg_show(name);
+}
+
+static const uint8_t pkg_distro_hmac_key[32] = {
+    0x4d,0x59,0x4f,0x53,0x2d,0x50,0x4b,0x47,0x2d,0x53,0x49,0x47,0x4e,0x2d,0x56,0x31,
+    0x9a,0xbc,0xde,0xf0,0x12,0x34,0x56,0x78,0x87,0x65,0x43,0x21,0xfe,0xdc,0xba,0x98
+};
+
+int pkg_sign_blob(const uint8_t *data, size_t len, uint8_t sig_out[32]) {
+    extern void hmac_sha256(const uint8_t *key, size_t key_len,
+                            const uint8_t *data, size_t data_len,
+                            uint8_t out[32]);
+    if (!data || len == 0 || !sig_out) return -22;
+    hmac_sha256(pkg_distro_hmac_key, sizeof(pkg_distro_hmac_key), data, len, sig_out);
+    return 0;
+}
+
+int pkg_verify_blob(const uint8_t *data, size_t len, const uint8_t sig[32]) {
+    extern void hmac_sha256(const uint8_t *key, size_t key_len,
+                            const uint8_t *data, size_t data_len,
+                            uint8_t out[32]);
+    extern int crypto_consttime_eq(const void *a, const void *b, size_t len);
+    extern void audit_log(uint32_t uid, uint32_t pid, uint16_t type, int16_t result, const char *detail);
+    if (!data || len == 0 || !sig) return -22;
+    uint8_t expected[32];
+    hmac_sha256(pkg_distro_hmac_key, sizeof(pkg_distro_hmac_key), data, len, expected);
+    int ok = crypto_consttime_eq(expected, sig, 32);
+    memset(expected, 0, sizeof(expected));
+    audit_log(0, 0, 7 /* AUDIT_PKG_VERIFY */, ok ? 0 : -13, ok ? "sig_ok" : "sig_bad");
+    return ok ? 0 : -13;
 }

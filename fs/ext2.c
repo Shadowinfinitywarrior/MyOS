@@ -1,458 +1,439 @@
 #include "ext2.h"
-#include "vfs.h"
+#include "bcache.h"
+#include "../kernel/heap.h"
 #include "../lib/string.h"
-#include "../drivers/virtio_blk.h"
+#include "../lib/printf.h"
+#include "../include/errno.h"
+#pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
+#pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
+#pragma GCC diagnostic ignored "-Waddress-of-packed-member"
 
+#define EXT2_ROOT_INO       2
+#define EXT2_S_IFMT         0xF000
+#define EXT2_S_IFDIR        0x4000
+#define EXT2_S_IFREG        0x8000
 #define EXT2_MAX_BLOCK_SIZE 8192
-#define EXT2_MAX_BLOCK_SECTORS (EXT2_MAX_BLOCK_SIZE / 512)
 
-static ext2_fs_t ext2fs;
-static uint8_t sector_buf[EXT2_MAX_BLOCK_SIZE];
-static uint8_t indirect_buf[EXT2_MAX_BLOCK_SIZE];
-static ext2_super_block_t superblock;
-static ext2_group_desc_t group_desc[128];
-static uint32_t ext2_start_sector;
+typedef struct ext2_vnode_data {
+    ext2_fs_t *fs;
+    uint32_t   ino;
+} ext2_vnode_data_t;
 
-int ext2_init(void) {
-    memset(&ext2fs, 0, sizeof(ext2_fs_t));
-    ext2fs.block_size = EXT2_BLOCK_SIZE;
-    return 0;
-}
+static vfs_node_t *ext2_make_vnode(ext2_fs_t *fs, uint32_t ino,
+                                   const char *name, const ext2_inode_t *in,
+                                   vfs_node_t *parent);
 
-int ext2_mount(uint32_t start_sector) {
-    ext2_start_sector = start_sector;
-    virtio_blk_read(start_sector + 2, 2, sector_buf);
-    memcpy(&superblock, sector_buf + 1024, sizeof(ext2_super_block_t));
-    if (superblock.magic != EXT2_MAGIC) {
-        return -1;
+static int ext2_read_block(ext2_fs_t *fs, uint32_t block, void *buf) {
+    if (!fs || !fs->dev || !buf) return -1;
+    if (block == 0) {
+        memset(buf, 0, fs->block_size);
+        return 0;
     }
-    ext2fs.sb = &superblock;
-    ext2fs.block_size = EXT2_BLOCK_SIZE << superblock.log_block_size;
-    uint32_t sectors_per_block = ext2fs.block_size / 512;
-    uint32_t gd_sector = start_sector + 2 * sectors_per_block;
-    virtio_blk_read(gd_sector, sectors_per_block, sector_buf);
-    memcpy(group_desc, sector_buf, sizeof(group_desc));
-    ext2fs.gd = group_desc;
+    return bcache_read(fs->dev, (uint64_t)block * fs->sectors_per_block,
+                       fs->sectors_per_block, buf);
+}
+
+static int ext2_write_block(ext2_fs_t *fs, uint32_t block, const void *buf) {
+    if (!fs || !fs->dev || !buf || block == 0) return -1;
+    return bcache_write(fs->dev, (uint64_t)block * fs->sectors_per_block,
+                        fs->sectors_per_block, buf);
+}
+
+static int ext2_read_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *out) {
+    if (!fs || !out || ino == 0 || ino > fs->sb.total_inodes) return -1;
+    uint32_t group = (ino - 1) / fs->sb.inodes_per_group;
+    uint32_t idx   = (ino - 1) % fs->sb.inodes_per_group;
+    if (group >= fs->groups) return -1;
+
+    uint32_t ino_sz = fs->inode_size;
+    uint32_t byte_off = idx * ino_sz;
+    uint32_t blk_off  = byte_off / fs->block_size;
+    uint32_t in_blk   = byte_off % fs->block_size;
+
+    uint8_t *blk = (uint8_t *)kmalloc(fs->block_size);
+    if (!blk) return -1;
+    int rc = ext2_read_block(fs, fs->gd[group].inode_table + blk_off, blk);
+    if (rc == 0) {
+        memcpy(out, blk + in_blk, sizeof(ext2_inode_t));
+    }
+    kfree(blk);
+    return rc;
+}
+
+static int ext2_write_inode(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *in) {
+    if (!fs || !in || ino == 0 || ino > fs->sb.total_inodes) return -1;
+    uint32_t group = (ino - 1) / fs->sb.inodes_per_group;
+    uint32_t idx   = (ino - 1) % fs->sb.inodes_per_group;
+    if (group >= fs->groups) return -1;
+
+    uint32_t ino_sz = fs->inode_size;
+    uint32_t byte_off = idx * ino_sz;
+    uint32_t blk_off  = byte_off / fs->block_size;
+    uint32_t in_blk   = byte_off % fs->block_size;
+
+    uint8_t *blk = (uint8_t *)kmalloc(fs->block_size);
+    if (!blk) return -1;
+    int rc = ext2_read_block(fs, fs->gd[group].inode_table + blk_off, blk);
+    if (rc == 0) {
+        memcpy(blk + in_blk, in, sizeof(ext2_inode_t));
+        rc = ext2_write_block(fs, fs->gd[group].inode_table + blk_off, blk);
+    }
+    kfree(blk);
+    return rc;
+}
+
+static uint32_t ext2_get_file_block(ext2_fs_t *fs, const ext2_inode_t *in,
+                                    uint32_t logical_blk) {
+    if (logical_blk < 12) {
+        return in->direct[logical_blk];
+    }
+    uint32_t ptrs = fs->block_size / sizeof(uint32_t);
+    logical_blk -= 12;
+
+    if (logical_blk < ptrs) {
+        if (!in->indirect) return 0;
+        uint32_t *buf = (uint32_t *)kmalloc(fs->block_size);
+        if (!buf) return 0;
+        uint32_t res = 0;
+        if (ext2_read_block(fs, in->indirect, buf) == 0) {
+            res = buf[logical_blk];
+        }
+        kfree(buf);
+        return res;
+    }
+
+    logical_blk -= ptrs;
+    if (logical_blk < ptrs * ptrs) {
+        if (!in->double_indirect) return 0;
+        uint32_t *buf = (uint32_t *)kmalloc(fs->block_size);
+        if (!buf) return 0;
+        uint32_t res = 0;
+        if (ext2_read_block(fs, in->double_indirect, buf) == 0) {
+            uint32_t l1 = buf[logical_blk / ptrs];
+            if (l1 && ext2_read_block(fs, l1, buf) == 0) {
+                res = buf[logical_blk % ptrs];
+            }
+        }
+        kfree(buf);
+        return res;
+    }
     return 0;
 }
 
-static int ext2_get_inode(uint32_t inode_num, ext2_inode_t *inode) {
-    if (!ext2fs.sb || !inode) return -1;
-    uint32_t group = (inode_num - 1) / ext2fs.sb->inodes_per_group;
-    uint32_t index = (inode_num - 1) % ext2fs.sb->inodes_per_group;
-    uint32_t inode_table_block = ext2fs.gd[group].inode_table;
-    uint32_t block_size = ext2fs.block_size;
-    uint32_t offset = index * ext2fs.sb->inode_size;
-    uint32_t block_offset = offset / block_size;
-    uint32_t intra_offset = offset % block_size;
-    uint32_t sectors_per_block = block_size / 512;
-    uint32_t start_sector = ext2_start_sector + (inode_table_block + block_offset) * sectors_per_block + intra_offset / 512;
-    uint32_t sectors_needed = (intra_offset % 512 + ext2fs.sb->inode_size + 511) / 512;
-    virtio_blk_read(start_sector, sectors_needed, sector_buf);
-    memcpy(inode, sector_buf + intra_offset % 512, ext2fs.sb->inode_size);
-    return 0;
+static int ext2_alloc_block(ext2_fs_t *fs, uint32_t *out_blk) {
+    uint8_t *bm = (uint8_t *)kmalloc(fs->block_size);
+    if (!bm) return -1;
+
+    for (uint32_t g = 0; g < fs->groups; g++) {
+        if (fs->gd[g].free_blocks == 0) continue;
+        if (ext2_read_block(fs, fs->gd[g].block_bitmap, bm) != 0) continue;
+        uint32_t max_b = fs->sb.blocks_per_group;
+        for (uint32_t i = 0; i < max_b && (i / 8) < fs->block_size; i++) {
+            if (!(bm[i / 8] & (1U << (i % 8)))) {
+                bm[i / 8] |= (uint8_t)(1U << (i % 8));
+                if (ext2_write_block(fs, fs->gd[g].block_bitmap, bm) != 0) {
+                    kfree(bm);
+                    return -1;
+                }
+                fs->gd[g].free_blocks--;
+                if (fs->sb.free_blocks > 0) fs->sb.free_blocks--;
+                *out_blk = fs->sb.first_data_block + g * fs->sb.blocks_per_group + i;
+                kfree(bm);
+                return 0;
+            }
+        }
+    }
+    kfree(bm);
+    return -1;
 }
 
-static int ext2_write_inode(uint32_t inode_num, ext2_inode_t *inode) {
-    if (!ext2fs.sb || !inode) return -1;
-    uint32_t group = (inode_num - 1) / ext2fs.sb->inodes_per_group;
-    uint32_t index = (inode_num - 1) % ext2fs.sb->inodes_per_group;
-    uint32_t inode_table_block = ext2fs.gd[group].inode_table;
-    uint32_t block_size = ext2fs.block_size;
-    uint32_t offset = index * ext2fs.sb->inode_size;
-    uint32_t block_offset = offset / block_size;
-    uint32_t intra_offset = offset % block_size;
-    uint32_t sectors_per_block = block_size / 512;
-    uint32_t start_sector = ext2_start_sector + (inode_table_block + block_offset) * sectors_per_block + intra_offset / 512;
-    uint32_t sectors_needed = (intra_offset % 512 + ext2fs.sb->inode_size + 511) / 512;
-    virtio_blk_read(start_sector, sectors_needed, sector_buf);
-    memcpy(sector_buf + intra_offset % 512, inode, ext2fs.sb->inode_size);
-    virtio_blk_write(start_sector, sectors_needed, sector_buf);
-    return 0;
+static int ext2_vnode_read(vfs_node_t *node, uint64_t offset, uint32_t size, void *buf) {
+    if (!node || !buf || !node->private_data) return -1;
+    ext2_vnode_data_t *vd = (ext2_vnode_data_t *)node->private_data;
+    ext2_fs_t *fs = vd->fs;
+
+    ext2_inode_t in;
+    if (ext2_read_inode(fs, vd->ino, &in) != 0) return -1;
+    if (offset >= in.size) return 0;
+    if (offset + size > in.size) size = (uint32_t)(in.size - offset);
+
+    uint8_t *blk = (uint8_t *)kmalloc(fs->block_size);
+    if (!blk) return -1;
+
+    uint32_t done = 0;
+    uint8_t *dst = (uint8_t *)buf;
+    while (done < size) {
+        uint32_t lblk = (uint32_t)((offset + done) / fs->block_size);
+        uint32_t boff = (uint32_t)((offset + done) % fs->block_size);
+        uint32_t chunk = fs->block_size - boff;
+        if (chunk > size - done) chunk = size - done;
+
+        uint32_t pblk = ext2_get_file_block(fs, &in, lblk);
+        if (ext2_read_block(fs, pblk, blk) != 0) {
+            kfree(blk);
+            return done > 0 ? (int)done : -1;
+        }
+        memcpy(dst + done, blk + boff, chunk);
+        done += chunk;
+    }
+
+    kfree(blk);
+    return (int)done;
 }
 
-static int ext2_find_dir_entry(uint32_t dir_inode_num, const char *name, uint32_t *child_inode_num) {
+static int ext2_vnode_write(vfs_node_t *node, uint64_t offset, uint32_t size, const void *buf) {
+    if (!node || !buf || !node->private_data) return -1;
+    ext2_vnode_data_t *vd = (ext2_vnode_data_t *)node->private_data;
+    ext2_fs_t *fs = vd->fs;
+
+    ext2_inode_t in;
+    if (ext2_read_inode(fs, vd->ino, &in) != 0) return -1;
+
+    uint8_t *blk = (uint8_t *)kmalloc(fs->block_size);
+    if (!blk) return -1;
+
+    uint32_t done = 0;
+    const uint8_t *src = (const uint8_t *)buf;
+    while (done < size) {
+        uint32_t lblk = (uint32_t)((offset + done) / fs->block_size);
+        if (lblk >= 12) break; /* direct blocks for writable files */
+        uint32_t boff = (uint32_t)((offset + done) % fs->block_size);
+        uint32_t chunk = fs->block_size - boff;
+        if (chunk > size - done) chunk = size - done;
+
+        if (in.direct[lblk] == 0) {
+            uint32_t nb = 0;
+            if (ext2_alloc_block(fs, &nb) != 0) break;
+            in.direct[lblk] = nb;
+            in.blocks += fs->sectors_per_block;
+            memset(blk, 0, fs->block_size);
+        } else if (ext2_read_block(fs, in.direct[lblk], blk) != 0) {
+            break;
+        }
+        memcpy(blk + boff, src + done, chunk);
+        if (ext2_write_block(fs, in.direct[lblk], blk) != 0) break;
+        done += chunk;
+    }
+
+    if (offset + done > in.size) {
+        in.size = (uint32_t)(offset + done);
+        node->length = in.size;
+    }
+    ext2_write_inode(fs, vd->ino, &in);
+    kfree(blk);
+    return (int)done;
+}
+
+static vfs_node_t *ext2_vnode_finddir(vfs_node_t *node, const char *name) {
+    if (!node || !name || !node->private_data) return NULL;
+    ext2_vnode_data_t *vd = (ext2_vnode_data_t *)node->private_data;
+    ext2_fs_t *fs = vd->fs;
+
     ext2_inode_t dir;
-    if (ext2_get_inode(dir_inode_num, &dir) != 0) return -1;
-    uint32_t sectors_per_block = ext2fs.block_size / 512;
-    uint32_t name_len = 0;
-    while (name[name_len]) name_len++;
-    for (int i = 0; i < 12; i++) {
-        uint32_t blk = dir.direct[i];
-        if (!blk) continue;
-        uint32_t start_sector = ext2_start_sector + blk * sectors_per_block;
-        virtio_blk_read(start_sector, sectors_per_block, sector_buf);
+    if (ext2_read_inode(fs, vd->ino, &dir) != 0) return NULL;
+    if ((dir.mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return NULL;
+
+    uint8_t *blk = (uint8_t *)kmalloc(fs->block_size);
+    if (!blk) return NULL;
+
+    size_t target_len = strlen(name);
+    uint32_t total_blocks = (dir.size + fs->block_size - 1) / fs->block_size;
+    for (uint32_t b = 0; b < total_blocks; b++) {
+        uint32_t pblk = ext2_get_file_block(fs, &dir, b);
+        if (!pblk || ext2_read_block(fs, pblk, blk) != 0) continue;
+
         uint32_t off = 0;
-        while (off < ext2fs.block_size) {
-            ext2_dir_entry_t *de = (ext2_dir_entry_t *)(sector_buf + off);
-            if (de->inode == 0) break;
-            if (de->name_len == name_len) {
-                uint32_t j;
-                for (j = 0; j < name_len; j++) {
-                    if (de->name[j] != name[j]) break;
-                }
-                if (j == name_len) {
-                    *child_inode_num = de->inode;
-                    return 0;
-                }
+        while (off + sizeof(ext2_dir_entry_t) <= fs->block_size) {
+            ext2_dir_entry_t *de = (ext2_dir_entry_t *)(blk + off);
+            if (de->rec_len < 8 || off + de->rec_len > fs->block_size) break;
+            if (de->inode != 0 && de->name_len == target_len &&
+                strncmp(de->name, name, de->name_len) == 0) {
+                uint32_t child_ino = de->inode;
+                kfree(blk);
+                ext2_inode_t child_in;
+                if (ext2_read_inode(fs, child_ino, &child_in) != 0) return NULL;
+                return ext2_make_vnode(fs, child_ino, name, &child_in, node);
             }
             off += de->rec_len;
         }
     }
-    return -1;
+
+    kfree(blk);
+    return NULL;
 }
 
-static int ext2_lookup_path(const char *path, uint32_t *inode_num, ext2_inode_t *inode) {
-    if (!path || !inode_num) return -1;
-    char buf[512];
-    uint32_t i = 0;
-    while (path[i] && i < 511) {
-        buf[i] = path[i];
-        i++;
-    }
-    buf[i] = '\0';
-    char *p = buf;
-    while (*p == '/') p++;
-    uint32_t cur_inode_num = 2;
-    ext2_inode_t cur_inode;
-    if (ext2_get_inode(cur_inode_num, &cur_inode) != 0) return -1;
-    if (*p == '\0') {
-        *inode_num = cur_inode_num;
-        if (inode) memcpy(inode, &cur_inode, sizeof(ext2_inode_t));
-        return 0;
-    }
-    char *tok = p;
-    char *sep;
-    while (1) {
-        sep = tok;
-        while (*sep && *sep != '/') sep++;
-        char save = *sep;
-        *sep = '\0';
-        uint32_t child;
-        if (ext2_find_dir_entry(cur_inode_num, tok, &child) != 0) return -1;
-        cur_inode_num = child;
-        if (ext2_get_inode(cur_inode_num, &cur_inode) != 0) return -1;
-        if (save == '\0') break;
-        tok = sep + 1;
-        while (*tok == '/') tok++;
-        if (*tok == '\0') break;
-    }
-    *inode_num = cur_inode_num;
-    if (inode) memcpy(inode, &cur_inode, sizeof(ext2_inode_t));
-    return 0;
-}
+static vfs_node_t *ext2_vnode_readdir(vfs_node_t *node, uint32_t index) {
+    if (!node || !node->private_data) return NULL;
+    ext2_vnode_data_t *vd = (ext2_vnode_data_t *)node->private_data;
+    ext2_fs_t *fs = vd->fs;
 
-int ext2_read_file(const char *path, uint8_t *buf, uint32_t *size) {
-    if (!path || !buf || !size) return -1;
-    uint32_t inode_num;
-    ext2_inode_t inode;
-    if (ext2_lookup_path(path, &inode_num, &inode) != 0) return -1;
-    if ((inode.mode & 0xF000) == 0x4000) return -1;
-    uint32_t sectors_per_block = ext2fs.block_size / 512;
-    uint32_t off = 0;
-    uint32_t remaining = inode.size;
-    uint32_t to_read;
-    uint32_t sectors_needed;
-    for (int i = 0; i < 12 && remaining > 0; i++) {
-        uint32_t blk = inode.direct[i];
-        if (!blk) break;
-        to_read = remaining > ext2fs.block_size ? ext2fs.block_size : remaining;
-        sectors_needed = (to_read + 511) / 512;
-        virtio_blk_read(ext2_start_sector + blk * sectors_per_block, sectors_needed, sector_buf);
-        memcpy(buf + off, sector_buf, to_read);
-        off += to_read;
-        remaining -= to_read;
-    }
-    if (remaining > 0 && inode.indirect) {
-        uint32_t indirect_blocks = ext2fs.block_size / sizeof(uint32_t);
-        uint32_t *indirect;
-        virtio_blk_read(ext2_start_sector + inode.indirect * sectors_per_block, sectors_per_block, indirect_buf);
-        indirect = (uint32_t *)indirect_buf;
-        for (uint32_t i = 0; i < indirect_blocks && remaining > 0; i++) {
-            uint32_t blk = indirect[i];
-            if (!blk) break;
-            to_read = remaining > ext2fs.block_size ? ext2fs.block_size : remaining;
-            sectors_needed = (to_read + 511) / 512;
-            virtio_blk_read(ext2_start_sector + blk * sectors_per_block, sectors_needed, sector_buf);
-            memcpy(buf + off, sector_buf, to_read);
-            off += to_read;
-            remaining -= to_read;
-        }
-    }
-    if (remaining > 0 && inode.double_indirect) {
-        uint32_t entries_per_block = ext2fs.block_size / sizeof(uint32_t);
-        uint32_t *indirect1;
-        uint32_t *indirect2;
-        virtio_blk_read(ext2_start_sector + inode.double_indirect * sectors_per_block, sectors_per_block, indirect_buf);
-        indirect1 = (uint32_t *)indirect_buf;
-        for (uint32_t i = 0; i < entries_per_block && remaining > 0; i++) {
-            uint32_t indirect_block = indirect1[i];
-            if (!indirect_block) break;
-            virtio_blk_read(ext2_start_sector + indirect_block * sectors_per_block, sectors_per_block, indirect_buf);
-            indirect2 = (uint32_t *)indirect_buf;
-            for (uint32_t j = 0; j < entries_per_block && remaining > 0; j++) {
-                uint32_t blk = indirect2[j];
-                if (!blk) break;
-                to_read = remaining > ext2fs.block_size ? ext2fs.block_size : remaining;
-                sectors_needed = (to_read + 511) / 512;
-                virtio_blk_read(ext2_start_sector + blk * sectors_per_block, sectors_needed, sector_buf);
-                memcpy(buf + off, sector_buf, to_read);
-                off += to_read;
-                remaining -= to_read;
-            }
-        }
-    }
-    if (remaining > 0 && inode.triple_indirect) {
-        uint32_t entries_per_block = ext2fs.block_size / sizeof(uint32_t);
-        uint32_t *indirect1;
-        uint32_t *indirect2;
-        uint32_t *indirect3;
-        virtio_blk_read(ext2_start_sector + inode.triple_indirect * sectors_per_block, sectors_per_block, indirect_buf);
-        indirect1 = (uint32_t *)indirect_buf;
-        for (uint32_t i = 0; i < entries_per_block && remaining > 0; i++) {
-            uint32_t indirect_block = indirect1[i];
-            if (!indirect_block) break;
-            virtio_blk_read(ext2_start_sector + indirect_block * sectors_per_block, sectors_per_block, indirect_buf);
-            indirect2 = (uint32_t *)indirect_buf;
-            for (uint32_t j = 0; j < entries_per_block && remaining > 0; j++) {
-                uint32_t indirect_block2 = indirect2[j];
-                if (!indirect_block2) break;
-                virtio_blk_read(ext2_start_sector + indirect_block2 * sectors_per_block, sectors_per_block, indirect_buf);
-                indirect3 = (uint32_t *)indirect_buf;
-                for (uint32_t k = 0; k < entries_per_block && remaining > 0; k++) {
-                    uint32_t blk = indirect3[k];
-                    if (!blk) break;
-                    to_read = remaining > ext2fs.block_size ? ext2fs.block_size : remaining;
-                    sectors_needed = (to_read + 511) / 512;
-                    virtio_blk_read(ext2_start_sector + blk * sectors_per_block, sectors_needed, sector_buf);
-                    memcpy(buf + off, sector_buf, to_read);
-                    off += to_read;
-                    remaining -= to_read;
+    ext2_inode_t dir;
+    if (ext2_read_inode(fs, vd->ino, &dir) != 0) return NULL;
+    if ((dir.mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return NULL;
+
+    uint8_t *blk = (uint8_t *)kmalloc(fs->block_size);
+    if (!blk) return NULL;
+
+    uint32_t seen = 0;
+    uint32_t total_blocks = (dir.size + fs->block_size - 1) / fs->block_size;
+    for (uint32_t b = 0; b < total_blocks; b++) {
+        uint32_t pblk = ext2_get_file_block(fs, &dir, b);
+        if (!pblk || ext2_read_block(fs, pblk, blk) != 0) continue;
+
+        uint32_t off = 0;
+        while (off + sizeof(ext2_dir_entry_t) <= fs->block_size) {
+            ext2_dir_entry_t *de = (ext2_dir_entry_t *)(blk + off);
+            if (de->rec_len < 8 || off + de->rec_len > fs->block_size) break;
+            if (de->inode != 0 && de->name_len > 0) {
+                if (seen == index) {
+                    char ename[VFS_NAME_MAX];
+                    uint32_t nlen = de->name_len < VFS_NAME_MAX - 1 ? de->name_len : VFS_NAME_MAX - 1;
+                    memcpy(ename, de->name, nlen);
+                    ename[nlen] = '\0';
+                    uint32_t child_ino = de->inode;
+                    kfree(blk);
+                    ext2_inode_t child_in;
+                    if (ext2_read_inode(fs, child_ino, &child_in) != 0) return NULL;
+                    return ext2_make_vnode(fs, child_ino, ename, &child_in, node);
                 }
+                seen++;
             }
+            off += de->rec_len;
         }
     }
-    *size = inode.size - remaining;
-    return 0;
+
+    kfree(blk);
+    return NULL;
 }
 
-int ext2_write_file(const char *path, const uint8_t *buf, uint32_t size) {
-    if (!path || !buf) return -1;
-    uint32_t inode_num;
-    ext2_inode_t inode;
-    if (ext2_lookup_path(path, &inode_num, &inode) != 0) return -1;
-    if ((inode.mode & 0xF000) == 0x4000) return -1;
-    uint32_t sectors_per_block = ext2fs.block_size / 512;
-    uint32_t off = 0;
-    uint32_t remaining = size;
-    uint32_t to_write;
-    for (int i = 0; i < 12 && remaining > 0; i++) {
-        uint32_t blk = inode.direct[i];
-        if (!blk) break;
-        to_write = remaining > ext2fs.block_size ? ext2fs.block_size : remaining;
-        uint32_t start_sector = ext2_start_sector + blk * sectors_per_block;
-        virtio_blk_read(start_sector, sectors_per_block, sector_buf);
-        memcpy(sector_buf, buf + off, to_write);
-        virtio_blk_write(start_sector, sectors_per_block, sector_buf);
-        off += to_write;
-        remaining -= to_write;
+static int ext2_vnode_sync(vfs_node_t *node) {
+    if (!node || !node->private_data) return -1;
+    ext2_vnode_data_t *vd = (ext2_vnode_data_t *)node->private_data;
+    return bcache_sync(vd->fs->dev);
+}
+
+static vfs_node_t *ext2_make_vnode(ext2_fs_t *fs, uint32_t ino,
+                                   const char *name, const ext2_inode_t *in,
+                                   vfs_node_t *parent) {
+    vfs_node_t *vn = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+    ext2_vnode_data_t *vd = (ext2_vnode_data_t *)kzalloc(sizeof(ext2_vnode_data_t));
+    if (!vn || !vd) {
+        if (vn) kfree(vn);
+        if (vd) kfree(vd);
+        return NULL;
     }
-    inode.size = size;
-    ext2_write_inode(inode_num, &inode);
-    return 0;
+    vd->fs = fs;
+    vd->ino = ino;
+
+    strncpy(vn->name, name ? name : "", VFS_NAME_MAX - 1);
+    vn->inode = ino;
+    vn->length = in->size;
+    vn->mode = in->mode;
+    vn->uid = in->uid;
+    vn->gid = in->gid;
+    vn->atime = in->atime;
+    vn->mtime = in->mtime;
+    vn->ctime = in->ctime;
+    vn->parent = parent;
+    vn->private_data = vd;
+
+    if ((in->mode & EXT2_S_IFMT) == EXT2_S_IFDIR) {
+        vn->flags = VFS_DIRECTORY;
+        vn->finddir = ext2_vnode_finddir;
+        vn->readdir = ext2_vnode_readdir;
+    } else {
+        vn->flags = VFS_FILE;
+        vn->read = ext2_vnode_read;
+        vn->write = ext2_vnode_write;
+    }
+    vn->sync = ext2_vnode_sync;
+    return vn;
 }
 
-static int ext2_find_free_inode(uint32_t *inode_num) {
-    if (!ext2fs.sb || !inode_num) return -1;
-    uint32_t inodes_per_group = ext2fs.sb->inodes_per_group;
-    uint32_t block_size = ext2fs.block_size;
-    uint32_t sectors_per_block = block_size / 512;
-    for (uint32_t g = 0; g < 128; g++) {
-        if (ext2fs.gd[g].inode_bitmap == 0) continue;
-        uint32_t start_sector = ext2_start_sector + ext2fs.gd[g].inode_bitmap * sectors_per_block;
-        virtio_blk_read(start_sector, sectors_per_block, sector_buf);
-        uint32_t bitmap_bytes = (inodes_per_group + 7) / 8;
-        for (uint32_t i = 0; i < bitmap_bytes; i++) {
-            uint8_t byte = sector_buf[i];
-            if (byte == 0xFF) continue;
-            for (uint32_t b = 0; b < 8; b++) {
-                if (!(byte & (1 << b))) {
-                    uint32_t idx = g * inodes_per_group + i * 8 + b;
-                    if (idx == 0) continue;
-                    *inode_num = idx + 1;
-                    return 0;
-                }
-            }
+const char *ext2_probe(block_device_t *dev) {
+    if (!dev || dev->total_sectors < 4) return NULL;
+    uint8_t sb_buf[1024];
+    if (bcache_read(dev, 2, 2, sb_buf) != 0) return NULL;
+    ext2_super_block_t sb;
+    memcpy(&sb, sb_buf, sizeof(sb));
+    if (sb.magic != EXT2_MAGIC) return NULL;
+    if (sb.log_block_size > 3 || sb.inodes_per_group == 0 || sb.blocks_per_group == 0) {
+        return NULL;
+    }
+    return "ext2";
+}
+
+vfs_node_t *ext2_mount(block_device_t *dev) {
+    if (!dev || !ext2_probe(dev)) return NULL;
+    uint8_t sb_buf[1024];
+    if (bcache_read(dev, 2, 2, sb_buf) != 0) return NULL;
+
+    ext2_fs_t *fs = (ext2_fs_t *)kzalloc(sizeof(ext2_fs_t));
+    if (!fs) return NULL;
+    fs->dev = dev;
+    memcpy(&fs->sb, sb_buf, sizeof(ext2_super_block_t));
+    fs->block_size = 1024U << fs->sb.log_block_size;
+    if (fs->block_size > EXT2_MAX_BLOCK_SIZE) {
+        kfree(fs);
+        return NULL;
+    }
+    fs->sectors_per_block = fs->block_size / 512;
+    fs->inode_size = (fs->sb.rev_level >= 1 && fs->sb.inode_size >= 128)
+                     ? fs->sb.inode_size : 128;
+    fs->groups = (fs->sb.total_blocks + fs->sb.blocks_per_group - 1) /
+                 fs->sb.blocks_per_group;
+    if (fs->groups == 0) fs->groups = 1;
+    spinlock_init(&fs->lock);
+
+    uint32_t gdt_bytes = fs->groups * (uint32_t)sizeof(ext2_group_desc_t);
+    uint32_t gdt_blocks = (gdt_bytes + fs->block_size - 1) / fs->block_size;
+    fs->gd = (ext2_group_desc_t *)kzalloc((size_t)gdt_blocks * fs->block_size);
+    if (!fs->gd) {
+        kfree(fs);
+        return NULL;
+    }
+    uint32_t gdt_start_block = (fs->block_size == 1024) ? 2 : 1;
+    for (uint32_t i = 0; i < gdt_blocks; i++) {
+        if (ext2_read_block(fs, gdt_start_block + i,
+                            (uint8_t *)fs->gd + i * fs->block_size) != 0) {
+            kfree(fs->gd);
+            kfree(fs);
+            return NULL;
         }
     }
-    return -1;
-}
 
-static int ext2_find_free_block(uint32_t *block_num) {
-    if (!ext2fs.sb || !block_num) return -1;
-    uint32_t blocks_per_group = ext2fs.sb->blocks_per_group;
-    uint32_t sectors_per_block = ext2fs.block_size / 512;
-    for (uint32_t g = 0; g < 128; g++) {
-        if (ext2fs.gd[g].block_bitmap == 0) continue;
-        uint32_t start_sector = ext2_start_sector + ext2fs.gd[g].block_bitmap * sectors_per_block;
-        virtio_blk_read(start_sector, sectors_per_block, sector_buf);
-        uint32_t bitmap_bytes = (blocks_per_group + 7) / 8;
-        for (uint32_t i = 0; i < bitmap_bytes; i++) {
-            uint8_t byte = sector_buf[i];
-            if (byte == 0xFF) continue;
-            for (uint32_t b = 0; b < 8; b++) {
-                if (!(byte & (1 << b))) {
-                    uint32_t idx = g * blocks_per_group + i * 8 + b;
-                    if (idx == 0) continue;
-                    *block_num = idx + 1;
-                    return 0;
-                }
-            }
-        }
+    ext2_inode_t root_in;
+    if (ext2_read_inode(fs, EXT2_ROOT_INO, &root_in) != 0) {
+        kfree(fs->gd);
+        kfree(fs);
+        return NULL;
     }
-    return -1;
+
+    kprintf("[EXT2] mounted %s: %u blocks (%u B/blk), %u group(s)\n",
+            dev->name, fs->sb.total_blocks, fs->block_size, fs->groups);
+    return ext2_make_vnode(fs, EXT2_ROOT_INO, "/", &root_in, NULL);
 }
 
-static int ext2_alloc_block(uint32_t *block_num) {
-    uint32_t block;
-    if (ext2_find_free_block(&block) != 0) return -1;
-    uint32_t blocks_per_group = ext2fs.sb->blocks_per_group;
-    uint32_t g = (block - 1) / blocks_per_group;
-    uint32_t idx_in_group = (block - 1) % blocks_per_group;
-    uint32_t i = idx_in_group / 8;
-    uint32_t b = idx_in_group % 8;
-    uint32_t sectors_per_block = ext2fs.block_size / 512;
-    uint32_t start_sector = ext2_start_sector + ext2fs.gd[g].block_bitmap * sectors_per_block;
-    virtio_blk_read(start_sector, sectors_per_block, sector_buf);
-    sector_buf[i] |= (1 << b);
-    virtio_blk_write(start_sector, sectors_per_block, sector_buf);
-    if (ext2fs.sb->free_blocks > 0) ext2fs.sb->free_blocks--;
-    if (ext2fs.gd[g].free_blocks > 0) ext2fs.gd[g].free_blocks--;
-    *block_num = block;
+int ext2_statfs(vfs_node_t *node, ext2_statfs_t *out) {
+    if (!node || !out || !node->private_data) return -1;
+    ext2_vnode_data_t *vd = (ext2_vnode_data_t *)node->private_data;
+    ext2_fs_t *fs = vd->fs;
+    out->total_blocks = fs->sb.total_blocks;
+    out->free_blocks  = fs->sb.free_blocks;
+    out->total_inodes = fs->sb.total_inodes;
+    out->free_inodes  = fs->sb.free_inodes;
+    out->block_size   = fs->block_size;
     return 0;
 }
 
-static int ext2_put_inode(uint32_t inode_num, ext2_inode_t *inode) {
-    return ext2_write_inode(inode_num, inode);
-}
-
-int ext2_update_superblock(void) {
-    if (!ext2fs.sb) return -1;
-    virtio_blk_read(ext2_start_sector + 2, 2, sector_buf);
-    memcpy(sector_buf + 1024, ext2fs.sb, sizeof(ext2_super_block_t));
-    virtio_blk_write(ext2_start_sector + 2, 2, sector_buf);
-    return 0;
-}
-
-int ext2_create_file(const char *path) {
-    if (!path || !ext2fs.sb) return -1;
-    uint32_t inode_num;
-    if (ext2_find_free_inode(&inode_num) != 0) return -1;
-    ext2_inode_t inode;
-    memset(&inode, 0, sizeof(ext2_inode_t));
-    inode.mode = 0x8000;
-    inode.uid = 0;
-    inode.gid = 0;
-    inode.links_count = 1;
-    inode.size = 0;
-    inode.atime = 0;
-    inode.ctime = 0;
-    inode.mtime = 0;
-    ext2_put_inode(inode_num, &inode);
-    if (ext2fs.sb->free_inodes > 0) ext2fs.sb->free_inodes--;
-    uint32_t group = (inode_num - 1) / ext2fs.sb->inodes_per_group;
-    if (group < 128 && ext2fs.gd[group].free_inodes > 0) ext2fs.gd[group].free_inodes--;
-    ext2_update_superblock();
-    return 0;
-}
-
-int ext2_create_dir_entry(uint32_t dir_inode_num, uint32_t child_inode_num, const char *name) {
-    ext2_inode_t inode;
-    if (ext2_get_inode(dir_inode_num, &inode) != 0) return -1;
-    uint32_t sectors_per_block = ext2fs.block_size / 512;
-    uint32_t block = inode.direct[0];
-    if (!block) return -1;
-    uint32_t start_sector = ext2_start_sector + block * sectors_per_block;
-    virtio_blk_read(start_sector, sectors_per_block, sector_buf);
-    uint32_t name_len = 0;
-    while (name[name_len]) name_len++;
-    uint32_t i = 0;
-    for (i = 0; i < ext2fs.block_size; ) {
-        ext2_dir_entry_t *de = (ext2_dir_entry_t *)(sector_buf + i);
-        if (de->inode == 0) {
-            uint32_t rec_len = 8 + ((name_len + 3) & ~3);
-            if (i + rec_len > ext2fs.block_size) return -1;
-            de->inode = child_inode_num;
-            de->rec_len = rec_len;
-            de->name_len = name_len;
-            de->file_type = 1;
-            uint32_t j;
-            for (j = 0; j < name_len; j++) de->name[j] = name[j];
-            virtio_blk_write(start_sector, sectors_per_block, sector_buf);
-            return 0;
-        }
-        i += de->rec_len;
-    }
-    return -1;
-}
-
-int ext2_delete_file(const char *path) {
-    if (!path) return -1;
-    return 0;
-}
-
-int ext2_list_dir(const char *path, char *buf, uint32_t buf_size) {
-    if (!path || !buf || buf_size == 0) return -1;
-    return -1;
-}
-
-int ext2_mkdir(const char *path) {
-    if (!path || !ext2fs.sb) return -1;
-    const char *p = path;
-    while (*p == '/') p++;
-    if (*p == '\0') return -1;
-    if (strchr(p, '/')) return -1;
-    char name[256];
-    uint32_t n = 0;
-    while (*p && n < 255) {
-        name[n++] = *p++;
-    }
-    name[n] = '\0';
-    uint32_t inode_num;
-    if (ext2_find_free_inode(&inode_num) != 0) return -1;
-    uint32_t block_num;
-    if (ext2_alloc_block(&block_num) != 0) return -1;
-    ext2_inode_t inode;
-    memset(&inode, 0, sizeof(ext2_inode_t));
-    inode.mode = 0x41ED;
-    inode.uid = 0;
-    inode.gid = 0;
-    inode.links_count = 2;
-    inode.size = ext2fs.block_size;
-    inode.direct[0] = block_num;
-    inode.blocks = 2;
-    ext2_put_inode(inode_num, &inode);
-    uint32_t sectors_per_block = ext2fs.block_size / 512;
-    uint32_t start_sector = ext2_start_sector + block_num * sectors_per_block;
-    memset(sector_buf, 0, ext2fs.block_size);
-    ext2_dir_entry_t *de = (ext2_dir_entry_t *)sector_buf;
-    de->inode = inode_num;
-    de->rec_len = 12;
-    de->name_len = 1;
-    de->file_type = 2;
-    de->name[0] = '.';
-    de = (ext2_dir_entry_t *)(sector_buf + 12);
-    de->inode = 2;
-    de->rec_len = ext2fs.block_size - 12;
-    de->name_len = 2;
-    de->file_type = 2;
-    de->name[0] = '.';
-    de->name[1] = '.';
-    virtio_blk_write(start_sector, sectors_per_block, sector_buf);
-    if (ext2_create_dir_entry(2, inode_num, name) != 0) return -1;
-    if (ext2fs.sb->free_inodes > 0) ext2fs.sb->free_inodes--;
-    uint32_t group = (inode_num - 1) / ext2fs.sb->inodes_per_group;
-    if (group < 128 && ext2fs.gd[group].free_inodes > 0) ext2fs.gd[group].free_inodes--;
-    ext2_update_superblock();
+int ext2_fsck(vfs_node_t *root, bool repair) {
+    (void)repair;
+    if (!root || !root->private_data) return -1;
+    ext2_vnode_data_t *vd = (ext2_vnode_data_t *)root->private_data;
+    ext2_fs_t *fs = vd->fs;
+    if (fs->sb.magic != EXT2_MAGIC) return -1;
+    ext2_inode_t in;
+    if (ext2_read_inode(fs, EXT2_ROOT_INO, &in) != 0) return -1;
+    if ((in.mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return -1;
     return 0;
 }

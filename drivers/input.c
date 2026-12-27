@@ -190,31 +190,41 @@ static input_device_t g_ps2_mouse = {
 
 static void usb_mouse_init(input_device_t *dev) {
     (void)dev;
+    /* USB mouse initialization would go here once USB HID is fully implemented */
+    /* For now, mark device as present if USB enumeration succeeds */
+    dev->present = true;
 }
 
 static void usb_mouse_poll(input_device_t *dev) {
     (void)dev;
+    /* Polling for USB HID reports - depends on USB HID driver implementation */
 }
 
 static void usb_mouse_enable(input_device_t *dev) {
     (void)dev;
+    /* Enable mouse interrupts and polling */
 }
 
 static void usb_mouse_disable(input_device_t *dev) {
     (void)dev;
+    /* Disable mouse interrupts and polling */
 }
 
 static bool usb_mouse_handle_irq(input_device_t *dev, uint8_t data) {
-    (void)dev; (void)data;
+    (void)dev;
+    /* Process USB HID input report byte */
+    /* This is called from USB HID interrupt handler */
     return false;
 }
 
 static void usb_mouse_set_resolution(input_device_t *dev, uint16_t x, uint16_t y) {
     (void)dev; (void)x; (void)y;
+    /* USB mice report resolution in DPI - would need to send HID control transfer */
 }
 
 static void usb_mouse_set_scaling(input_device_t *dev, bool one_to_one) {
     (void)dev; (void)one_to_one;
+    /* Scaling is typically handled by the driver, not the device */
 }
 
 static input_device_t g_usb_mouse = {

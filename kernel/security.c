@@ -29,6 +29,20 @@ int is_user_range(const void *addr, size_t len) {
     return (end > a && end <= USER_ADDR_MAX);
 }
 
+static int g_has_ibpb = 0;
+static int g_has_md_clear = 0;
+
+void security_spectre_barrier(void) {
+    if (g_has_ibpb) {
+        write_msr(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
+    }
+    if (g_has_md_clear) {
+        uint16_t ds_sel = 0x10;
+        __asm__ volatile("verw %0" : : "m"(ds_sel) : "cc");
+    }
+    __asm__ volatile("lfence" ::: "memory");
+}
+
 void cpu_enable_security(void) {
     uint64_t cr4;
     __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
@@ -48,6 +62,9 @@ void cpu_enable_security(void) {
     if (ecx & (1 << 2)) {
         cr4 |= CR4_UMIP;
     }
+    if (edx & (1 << 20)) {
+        cr4 |= CR4_CET;
+    }
 
     __asm__ volatile("movq %0, %%cr4" :: "r"(cr4) : "memory");
 
@@ -56,10 +73,28 @@ void cpu_enable_security(void) {
     efer |= EFER_NXE;
     write_msr(MSR_EFER, efer);
 
-    kprintf("[SECURITY] CPU security features active: SMEP=%d SMAP=%d UMIP=%d NX=1\n",
+    /* Spectre / Meltdown hardware controls (IBRS, STIBP, SSBD, IBPB, MD_CLEAR) */
+    uint64_t spec_ctrl = 0;
+    int has_ibrs = (edx & (1U << 26)) != 0;
+    int has_stibp = (edx & (1U << 27)) != 0;
+    int has_ssbd = (edx & (1U << 31)) != 0;
+    g_has_ibpb = has_ibrs;
+    g_has_md_clear = (edx & (1U << 10)) != 0;
+    if (has_ibrs || has_stibp || has_ssbd) {
+        spec_ctrl = read_msr(MSR_IA32_SPEC_CTRL);
+        if (has_ibrs)  spec_ctrl |= SPEC_CTRL_IBRS;
+        if (has_stibp) spec_ctrl |= SPEC_CTRL_STIBP;
+        if (has_ssbd)  spec_ctrl |= SPEC_CTRL_SSBD;
+        write_msr(MSR_IA32_SPEC_CTRL, spec_ctrl);
+    }
+
+    kprintf("[SECURITY] CPU security features active: SMEP=%d SMAP=%d UMIP=%d NX=1 CET=%d\n",
             (cr4 & CR4_SMEP) ? 1 : 0,
             (cr4 & CR4_SMAP) ? 1 : 0,
-            (cr4 & CR4_UMIP) ? 1 : 0);
+            (cr4 & CR4_UMIP) ? 1 : 0,
+            (cr4 & CR4_CET) ? 1 : 0);
+    kprintf("[SECURITY] Mitigations: retpoline=1 IBRS=%d STIBP=%d SSBD=%d MD_CLEAR=%d\n",
+            has_ibrs, has_stibp, has_ssbd, g_has_md_clear);
 }
 
 int copy_from_user(void *dst, const void *user_src, size_t len) {

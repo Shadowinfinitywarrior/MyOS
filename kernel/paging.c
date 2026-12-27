@@ -1,5 +1,6 @@
 #include "paging.h"
 #include "pmm.h"
+extern void smp_tlb_shootdown(uint64_t vaddr);
 #include "../lib/string.h"
 #include "../lib/serial_printf.h"
 #include "../lib/printf.h"
@@ -311,6 +312,7 @@ void paging_unmap(uint64_t virt) {
     uint64_t *pt = (uint64_t*)(uintptr_t)pt_phys;
     pt[i1] = 0;
     invlpg(vaddr);
+    smp_tlb_shootdown(vaddr);
 }
 
 uint64_t paging_get_physical_in_dir(page_directory_t *dir, uint64_t virt) {

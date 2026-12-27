@@ -904,11 +904,13 @@ static vfs_node_t *fat_mount_internal(block_device_t *dev, fat_fs_t *fs) {
 
 vfs_node_t *fat_mount(block_device_t *dev) {
     if (!dev) return NULL;
+    uint8_t sec[512];
     fat_bpb_t bpb;
-    if (bcache_read(dev, 0, 1, &bpb) != 0) {
+    if (bcache_read(dev, 0, 1, sec) != 0) {
         kprintf("[FAT] failed to read boot sector\n");
         return NULL;
     }
+    memcpy(&bpb, sec, sizeof(bpb));
     if (bpb.bytes_per_sector != 512) {
         kprintf("[FAT] unsupported sector size %u\n", bpb.bytes_per_sector);
         return NULL;
@@ -944,8 +946,10 @@ vfs_node_t *fat_mount(block_device_t *dev) {
 }
 
 const char *fat_probe(block_device_t *dev) {
+    uint8_t sec[512];
     fat_bpb_t bpb;
-    if (bcache_read(dev, 0, 1, &bpb) != 0) return NULL;
+    if (bcache_read(dev, 0, 1, sec) != 0) return NULL;
+    memcpy(&bpb, sec, sizeof(bpb));
     if (bpb.bytes_per_sector != 512) return NULL;
     if (bpb.sectors_per_cluster == 0 ||
         (bpb.sectors_per_cluster & (bpb.sectors_per_cluster - 1)) != 0) return NULL;

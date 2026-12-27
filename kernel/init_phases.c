@@ -416,7 +416,10 @@ static void init_phase_drivers(void) {
 
     driver_seed_core();
     pci_init();
-    ps2_init();
+    /* ps2_init() intentionally not called: keyboard.c and mouse.c are the only
+     * code that sets up the i8042. ps2_init() runs after mouse_init() and
+     * disables both PS/2 ports (0xAD, 0xA7), then bails on the self-test
+     * without re-enabling them, leaving IRQ12 dead and the mouse frozen. */
     ide_init();
     {
         extern void blkdev_init(void);

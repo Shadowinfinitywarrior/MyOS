@@ -110,6 +110,10 @@ if (vector == 13) {
                 __asm__ __volatile__("hlt");
             }
         }
+        if (regs->int_no == 18) {
+            extern void mce_handle_exception(uint64_t rip);
+            mce_handle_exception(regs->rip);
+        }
         extern void kernel_panic(const char *, const char *, int);
         kernel_panic("Unhandled Exception", "isr.c", 0);
     }

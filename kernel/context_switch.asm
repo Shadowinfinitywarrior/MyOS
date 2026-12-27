@@ -42,9 +42,17 @@ context_switch:
     pushfq
     pop rax
     mov [r10 + 80], rax
-    ; Save FPU state (512 bytes)
-    lea rax, [r10 + 96]
-    fxsave [rax]
+    ; Save FPU/SSE/AVX state (1024-byte aligned buffer at offset 128)
+    lea r8, [r10 + 128]
+    extern g_xsave_enabled
+    cmp dword [rel g_xsave_enabled], 0
+    je .save_fx
+    mov eax, 7
+    xor edx, edx
+    xsave [r8]
+    jmp .load_new
+.save_fx:
+    fxsave [r8]
 
 .load_new:
     ; Load new context
@@ -57,9 +65,17 @@ context_switch:
     mov rdi, [r11 + 48]
     mov rsi, [r11 + 56]
 
-    ; Restore FPU state
-    lea rax, [r11 + 96]
-    fxrstor [rax]
+    ; Restore FPU/SSE/AVX state
+    lea r8, [r11 + 128]
+    cmp dword [rel g_xsave_enabled], 0
+    je .rstor_fx
+    mov eax, 7
+    xor edx, edx
+    xrstor [r8]
+    jmp .after_fpu
+.rstor_fx:
+    fxrstor [r8]
+.after_fpu:
 
     ; Restore stack pointer BEFORE rflags: rflags carries IF, and re-enabling
     ; interrupts before switching stacks would let an IRQ run the new task's

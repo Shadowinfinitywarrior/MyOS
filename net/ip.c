@@ -2,14 +2,34 @@
 #include "eth.h"
 #include "byteorder.h"
 #include "../lib/string.h"
+#include "../net/socket.h"
+#include "../lib/printf.h"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
 
-static uint32_t my_ip = 0xC0A80001;
+static uint32_t my_ip = 0;
+
 uint32_t ip_get_my_ip(void) { return my_ip; }
 void ip_set_my_ip(uint32_t ip) { my_ip = ip; }
 
-int ip_init(void) { return 0; }
+/* Derive IP from MAC using a simple hash - typically done by DHCP in real systems */
+static void derive_ip_from_mac(void) {
+    uint8_t mac[6];
+    eth_get_mac(mac);
+    /* Generate a link-local-ish IP based on MAC (169.254.x.x range would be for LLA) */
+    /* For now, use a simple assignment that won't conflict with DHCP */
+    my_ip = ((uint32_t)169 << 24) | ((uint32_t)254 << 16) |
+            ((uint32_t)mac[3] << 8) | mac[4];
+    kprintf("[IP] Derived IP %u.%u.%u.%u from MAC\n",
+            (my_ip >> 24) & 0xFF, (my_ip >> 16) & 0xFF,
+            (my_ip >> 8) & 0xFF, my_ip & 0xFF);
+}
+
+int ip_init(void) {
+    my_ip = 0;  /* Will be set by DHCP or static config */
+    derive_ip_from_mac();
+    return 0;
+}
 
 /* One's-complement sum over the buffer read as big-endian 16-bit words (the
  * wire convention): every field in a packet struct is stored big-endian, so

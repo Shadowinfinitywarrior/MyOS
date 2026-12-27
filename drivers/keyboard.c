@@ -37,6 +37,9 @@ static volatile int keyboard_queue_tail = 0;
 /* Modifier state */
 static volatile uint8_t keyboard_modifiers = 0;
 
+/* Timer-exported diagnostics (printed by the timer, not the keyboard handler). */
+static volatile uint32_t keyboard_irq1_count = 0;
+
 /* Key state tracking for repeat */
 #define MAX_KEYS_TRACKED        256
 static volatile bool key_pressed[MAX_KEYS_TRACKED];
@@ -476,10 +479,17 @@ void keyboard_process_repeat(void) {
 static void keyboard_callback(registers_t *regs) {
     (void)regs;
     /* IRQ entry hook for GUI input ring */
-    
-    
+    keyboard_irq1_count++;
+
     uint8_t status = inb(KBD_STATUS_PORT);
+    /* Accept keyboard data only if bit 0 (OBF) is set.
+     * Do NOT rely on bit 5 alone - that would accept mouse bytes as keyboard.
+     * The mouse driver now requires both bit 0 and bit 5 ((status & 0x21) == 0x21),
+     * so keyboard must guard against the reverse contamination. */
     if (!(status & KBD_STATUS_OBF)) return;
+    /* Extra guard: if bit 5 is also set, this looks like a mouse packet,
+     * not a keyboard scancode - drop it to avoid cross-contamination. */
+    if (status & 0x20) return;
     
     uint8_t scancode = inb(KBD_DATA_PORT);
     
@@ -623,6 +633,8 @@ bool keyboard_get_event(key_event_t *event) {
 uint8_t keyboard_get_modifiers(void) {
     return keyboard_modifiers;
 }
+
+uint32_t keyboard_get_irq1_count(void) { return keyboard_irq1_count; }
 
 bool keyboard_is_key_pressed(uint16_t keycode) {
     if (keycode >= MAX_KEYS_TRACKED) return false;

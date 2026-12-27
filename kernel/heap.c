@@ -17,6 +17,8 @@ typedef struct block {
     uint32_t total_pages;
     uint32_t state;
     uint32_t tag;        /* allocation tag for leak tracking (C2) */
+    uint32_t req_size;   /* requested byte count for debug redzone checks */
+    uint32_t debug_magic;/* 0xDEADBEEF=used, 0xDEADF00D=free-poisoned */
     struct block *prev;
     struct block *next;
 } PACKED block_t;
@@ -25,15 +27,95 @@ typedef struct block {
  * __kernel_end. The heap previously started there too, so its block headers
  * clobbered the PML4/PDPT (the crash showed "HEAP" magic in the PML4). Start
  * the heap at a fixed high identity-mapped address far above those pages. */
+#ifdef MYOS_HOST_TEST
+static uint8_t host_heap_arena[1024 * 1024] __attribute__((aligned(4096)));
+#define HEAP_BASE ((uintptr_t)host_heap_arena)
+#define HEAP_SIZE sizeof(host_heap_arena)
+#define HEAP_GROW_SIZE (256UL * 1024)
+#define HEAP_MAX_SIZE sizeof(host_heap_arena)
+#else
 #define HEAP_BASE 0x4000000UL  /* 64 MB */
 #define HEAP_SIZE  (16UL * 1024 * 1024)  /* 16 MiB initial heap */
-#define HEAP_END   (HEAP_BASE + HEAP_SIZE)
-/* The heap grows on demand instead of failing at its initial bound: each
- * growth step reserves another 4 MiB of identity-mapped low RAM in the PMM
- * and links it into the block list. The cap keeps a runaway allocation from
- * eating the whole machine; hitting it is what the OOM path handles. */
 #define HEAP_GROW_SIZE (4UL * 1024 * 1024)
 #define HEAP_MAX_SIZE  (256UL * 1024 * 1024)
+#endif
+#define HEAP_END   (HEAP_BASE + HEAP_SIZE)
+
+#define HEAP_REDZONE_SIZE  64U
+#define HEAP_REDZONE_BYTE  0xFD
+#define HEAP_POISON_FREE   0xDD
+#define HEAP_DBG_USED      0xDEADBEEFU
+#define HEAP_DBG_FREE      0xDEADF00DU
+
+static uint32_t g_heap_corruptions = 0;
+
+#ifdef MYOS_DEBUG
+extern void kernel_panic(const char *msg, const char *file, int line);
+
+static void heap_report_corruption(const char *kind, const void *addr) {
+    g_heap_corruptions++;
+    kprintf("[HEAP-CORRUPT] %s at %p (total=%u)\n",
+            kind, addr, g_heap_corruptions);
+#ifndef MYOS_HOST_TEST
+    kernel_panic("Heap memory corruption detected", __FILE__, __LINE__);
+#endif
+}
+
+static void heap_stamp_redzones(block_t *blk, size_t size, size_t data_pages) {
+    blk->req_size = (uint32_t)size;
+    blk->debug_magic = HEAP_DBG_USED;
+    uint8_t *payload = (uint8_t *)((uintptr_t)blk + PAGE_SIZE);
+    memset(payload - HEAP_REDZONE_SIZE, HEAP_REDZONE_BYTE, HEAP_REDZONE_SIZE);
+    size_t cap = data_pages * PAGE_SIZE;
+    if (size < cap) {
+        size_t tail = cap - size;
+        if (tail > HEAP_REDZONE_SIZE) tail = HEAP_REDZONE_SIZE;
+        memset(payload + size, HEAP_REDZONE_BYTE, tail);
+    }
+}
+
+static uint32_t heap_verify_used_block(const block_t *blk) {
+    const uint8_t *payload = (const uint8_t *)((uintptr_t)blk + PAGE_SIZE);
+    if (blk->debug_magic != HEAP_DBG_USED) {
+        heap_report_corruption("corrupted debug magic", payload);
+        return 1;
+    }
+    const uint8_t *lrz = payload - HEAP_REDZONE_SIZE;
+    for (size_t i = 0; i < HEAP_REDZONE_SIZE; i++) {
+        if (lrz[i] != HEAP_REDZONE_BYTE) {
+            heap_report_corruption("buffer underflow", payload);
+            return 1;
+        }
+    }
+    size_t cap = (size_t)(blk->total_pages - 1) * PAGE_SIZE;
+    if (blk->req_size > cap) {
+        heap_report_corruption("corrupted req_size", payload);
+        return 1;
+    }
+    size_t tail = cap - blk->req_size;
+    if (tail > HEAP_REDZONE_SIZE) tail = HEAP_REDZONE_SIZE;
+    for (size_t i = 0; i < tail; i++) {
+        if (payload[blk->req_size + i] != HEAP_REDZONE_BYTE) {
+            heap_report_corruption("buffer overflow", payload);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t heap_verify_free_block(const block_t *blk) {
+    if (blk->debug_magic != HEAP_DBG_FREE) return 0;
+    const uint8_t *payload = (const uint8_t *)((uintptr_t)blk + PAGE_SIZE);
+    size_t cap = (size_t)(blk->total_pages - 1) * PAGE_SIZE;
+    for (size_t i = 0; i < cap; i++) {
+        if (payload[i] != HEAP_POISON_FREE) {
+            heap_report_corruption("use-after-free write", payload + i);
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
 
 static uintptr_t next_free_addr = 0;
 static uintptr_t heap_end = HEAP_END;
@@ -58,6 +140,10 @@ static void heap_ensure_init(void) {
 
 void heap_init(uint32_t start, uint32_t size) {
     (void)start; (void)size;
+#ifdef MYOS_HOST_TEST
+    free_head = NULL;
+    g_heap_corruptions = 0;
+#else
     /* The heap starts at VA==PA 0x4000000 inside the allocatable E820 region.
      * Claim those frames in the PMM now so the allocator can never hand them
      * out for page tables/DMA and then have them clobbered by heap writes
@@ -66,7 +152,14 @@ void heap_init(uint32_t start, uint32_t size) {
     if (reserved <= 0) {
         kprintf("[HEAP] WARNING: failed to reserve heap frames in PMM (reserved=%d)\n", reserved);
     }
+#endif
     next_free_addr = HEAP_BASE;
+#ifndef MYOS_HOST_TEST
+    {
+        extern uint64_t aslr_kernel_heap_slide(void);
+        next_free_addr += aslr_kernel_heap_slide();
+    }
+#endif
     heap_end = HEAP_END;
     kprintf("[HEAP] init base=0x%lx size=%lu (grows to %lu)\n",
             (unsigned long)HEAP_BASE, (unsigned long)HEAP_SIZE,
@@ -130,12 +223,18 @@ void *kmalloc_tagged(size_t size, uint32_t tag) {
         }
 
         if (blk) {
+#ifdef MYOS_DEBUG
+            heap_verify_free_block(blk);
+#endif
             size_t leftover = blk->total_pages - need;
             if (leftover >= 2) {
                 block_t *rest = (block_t *)((uintptr_t)blk + need * PAGE_SIZE);
                 rest->magic = HEAP_MAGIC;
                 rest->total_pages = (uint32_t)leftover;
                 rest->state = BLOCK_FREE;
+#ifdef MYOS_DEBUG
+                rest->debug_magic = (blk->debug_magic == HEAP_DBG_FREE) ? HEAP_DBG_FREE : 0;
+#endif
                 rest->prev = blk->prev;
                 rest->next = blk->next;
                 if (rest->prev) rest->prev->next = rest;
@@ -152,6 +251,9 @@ void *kmalloc_tagged(size_t size, uint32_t tag) {
             blk->prev = blk->next = NULL;
             heap_exit(if_bit);
             memset((void *)((uintptr_t)blk + PAGE_SIZE), 0, data_pages * PAGE_SIZE);
+#ifdef MYOS_DEBUG
+            heap_stamp_redzones(blk, size, data_pages);
+#endif
             return (void *)((uintptr_t)blk + PAGE_SIZE);
         }
 
@@ -169,6 +271,9 @@ void *kmalloc_tagged(size_t size, uint32_t tag) {
         blk->state = BLOCK_USED;
         blk->tag = tag;
         blk->prev = blk->next = NULL;
+#ifdef MYOS_DEBUG
+        heap_stamp_redzones(blk, size, data_pages);
+#endif
         return (void *)((uintptr_t)blk + PAGE_SIZE);
     }
     heap_exit(if_bit);
@@ -261,8 +366,26 @@ void kfree(void *ptr) {
         return;
     }
     uint64_t if_bit = heap_enter();
-    if (blk->magic != HEAP_MAGIC) { heap_exit(if_bit); return; }
-    if (blk->state == BLOCK_FREE) { heap_exit(if_bit); return; }
+    if (blk->magic != HEAP_MAGIC) {
+#ifdef MYOS_DEBUG
+        heap_report_corruption("bad header magic", ptr);
+#endif
+        heap_exit(if_bit);
+        return;
+    }
+    if (blk->state == BLOCK_FREE) {
+#ifdef MYOS_DEBUG
+        heap_report_corruption("double free", ptr);
+#endif
+        heap_exit(if_bit);
+        return;
+    }
+#ifdef MYOS_DEBUG
+    heap_verify_used_block(blk);
+    memset((void *)((uintptr_t)blk + PAGE_SIZE), HEAP_POISON_FREE,
+           (size_t)(blk->total_pages - 1) * PAGE_SIZE);
+    blk->debug_magic = HEAP_DBG_FREE;
+#endif
     blk->state = BLOCK_FREE;
     block_t *after = free_head, *before = NULL;
     while (after && (uintptr_t)after < (uintptr_t)blk) {
@@ -278,11 +401,45 @@ void kfree(void *ptr) {
         blk->total_pages += after->total_pages;
         blk->next = after->next;
         if (after->next) after->next->prev = blk;
+#ifdef MYOS_DEBUG
+        memset((void *)after, HEAP_POISON_FREE, PAGE_SIZE);
+#endif
     }
     if (before && (uintptr_t)before + before->total_pages * PAGE_SIZE == (uintptr_t)blk) {
         before->total_pages += blk->total_pages;
         before->next = blk->next;
         if (blk->next) blk->next->prev = before;
+#ifdef MYOS_DEBUG
+        memset((void *)blk, HEAP_POISON_FREE, PAGE_SIZE);
+#endif
     }
     heap_exit(if_bit);
+}
+
+uint32_t heap_check_corruption(void) {
+    uint32_t found = 0;
+#ifdef MYOS_DEBUG
+    uint64_t if_bit = heap_enter();
+    heap_ensure_init();
+    block_t *blk = (block_t *)HEAP_BASE;
+    while ((uintptr_t)blk < (uintptr_t)next_free_addr) {
+        if (blk->magic != HEAP_MAGIC) {
+            heap_report_corruption("walk bad magic", blk);
+            found++;
+            break;
+        }
+        if (blk->state == BLOCK_USED) {
+            found += heap_verify_used_block(blk);
+        } else {
+            found += heap_verify_free_block(blk);
+        }
+        blk = (block_t *)((uintptr_t)blk + (size_t)blk->total_pages * PAGE_SIZE);
+    }
+    heap_exit(if_bit);
+#endif
+    return found;
+}
+
+uint32_t heap_get_corruption_count(void) {
+    return g_heap_corruptions;
 }

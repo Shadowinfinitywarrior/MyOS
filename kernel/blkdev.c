@@ -329,3 +329,49 @@ const char *blkdev_partition_type_name(const uint8_t type_guid[16]) {
     if (memcmp(type_guid, BLKDEV_GUID_MS_BASIC_DATA, 16) == 0) return "basic-data";
     return "unknown";
 }
+
+#define BLK_SCHED_MAX 32U
+static blk_io_req_t io_sched_q[BLK_SCHED_MAX];
+static uint32_t io_sched_len = 0;
+
+int blkdev_sched_submit(const blk_io_req_t *req) {
+    if (!req || !req->dev || !req->buf || req->count == 0) return -1;
+    uint64_t flags = spin_lock_irqsave(&blkdev_lock);
+    if (io_sched_len >= BLK_SCHED_MAX) {
+        spin_unlock_irqrestore(&blkdev_lock, flags);
+        return -1;
+    }
+    /* Insert sorted by ascending LBA (elevator/C-SCAN order) */
+    uint32_t pos = io_sched_len;
+    while (pos > 0 && io_sched_q[pos - 1U].lba > req->lba) {
+        io_sched_q[pos] = io_sched_q[pos - 1U];
+        pos--;
+    }
+    io_sched_q[pos] = *req;
+    io_sched_len++;
+    spin_unlock_irqrestore(&blkdev_lock, flags);
+    return 0;
+}
+
+int blkdev_sched_dispatch_all(void) {
+    int errs = 0;
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave(&blkdev_lock);
+        if (io_sched_len == 0) {
+            spin_unlock_irqrestore(&blkdev_lock, flags);
+            break;
+        }
+        blk_io_req_t req = io_sched_q[0];
+        for (uint32_t i = 1; i < io_sched_len; i++) {
+            io_sched_q[i - 1U] = io_sched_q[i];
+        }
+        io_sched_len--;
+        spin_unlock_irqrestore(&blkdev_lock, flags);
+
+        int rc = req.is_write
+            ? blkdev_write(req.dev, req.lba, req.count, req.buf)
+            : blkdev_read(req.dev, req.lba, req.count, req.buf);
+        if (rc != 0) errs++;
+    }
+    return errs ? -1 : 0;
+}

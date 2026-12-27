@@ -62,6 +62,10 @@ void driver_seed_core(void);
 int bus_register(bus_t *bus);
 int driver_module_register(driver_obj_t *drv);
 int device_register(device_t *dev);
+int device_remove(device_t *dev);
+int device_suspend_all(void);
+int device_resume_all(void);
 void device_hotplug(device_t *dev, int action);
+void driver_model_init(void);
 
 #endif

@@ -5,11 +5,43 @@
 #include "byteorder.h"
 #include "../lib/printf.h"
 #include "../lib/string.h"
+#include "../drivers/pci.h"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
-static uint8_t my_mac[6] = {0xDE,0xAD,0xBE,0xEF,0x00,0x01};
+
+static uint8_t my_mac[6] = {0};
+
+static void generate_mac_from_pci(void) {
+    /* Generate MAC from PCI device vendor/device ID if available,
+     * or use a deterministic default based on CPU/CPUID.
+     * This ensures each VM gets a unique but consistent MAC. */
+    int dummy_device = pci_find_by_class(0x02, 0x00, NULL);  /* Network controller */
+    if (dummy_device) {
+        const pci_device_t *dev = pci_get_device(0);
+        if (!dev) {
+            /* Fallback: use a locally administered MAC (bit 1 of first octet set) */
+            my_mac[0] = 0x02;  /* Locally administered, unicast */
+            my_mac[1] = 0x00;
+            my_mac[2] = 0x5E;  /* IEEE 802.11 prefix */
+            my_mac[3] = (uint8_t)(dev->vendor & 0xFF);
+            my_mac[4] = (uint8_t)((dev->vendor >> 8) & 0xFF);
+            my_mac[5] = (uint8_t)(dev->device & 0xFF);
+        }
+    } else {
+        /* No PCI network device found - use a deterministic placeholder */
+        my_mac[0] = 0x52;  /* Locally administered MAC prefix */
+        my_mac[1] = 0x54;  /* QEMU/KVM-style prefix */
+        my_mac[2] = 0x00;
+        my_mac[3] = 0x00;
+        my_mac[4] = 0x00;
+        my_mac[5] = 0x01;  /* Increment if needed */
+    }
+}
+
 int eth_init(void) {
-    kprintf("[ETH] Initialized\n");
+    generate_mac_from_pci();
+    kprintf("[ETH] Initialized with MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
+            my_mac[0], my_mac[1], my_mac[2], my_mac[3], my_mac[4], my_mac[5]);
     return 0;
 }
 void eth_set_mac(const uint8_t *mac) {

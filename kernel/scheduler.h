@@ -4,8 +4,15 @@
 
 #include "process.h"
 
+typedef struct runqueue runqueue_t;
+
+/* Scheduler internals exported for process.c usage */
+runqueue_t *get_runqueue(void);
+uint32_t sched_effective_priority(process_t *p, runqueue_t *rq);
+
 void scheduler_init(void);
 void scheduler_start(void);
+bool scheduler_is_running(void);
 void scheduler_add(process_t *proc);
 void scheduler_remove(process_t *proc);
 void scheduler_schedule(void);

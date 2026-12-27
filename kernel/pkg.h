@@ -42,5 +42,7 @@ void pkg_dpkg_status(const char *name);
 int  pkg_count(void);
 deb_package_t *pkg_get(int index);
 deb_package_t *pkg_find(const char *name);
+int  pkg_sign_blob(const uint8_t *data, size_t len, uint8_t sig_out[32]);
+int  pkg_verify_blob(const uint8_t *data, size_t len, const uint8_t sig[32]);
 
 #endif /* PKG_H */

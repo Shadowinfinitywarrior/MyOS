@@ -354,6 +354,12 @@ void pagefault_handler(registers_t *regs) {
         if (cow_phys) {
             uint64_t cow_attrs = paging_get_attrs(cow_page);
             if (cow_attrs & PAGE_COW) {
+                vma_entry_t *svma = vma_find(fault_addr);
+                if (svma && (svma->flags & MAP_SHARED) && (svma->prot & PROT_WRITE)) {
+                    uint64_t new_flags = (cow_attrs & ~PAGE_COW) | PAGE_WRITE;
+                    paging_map(cow_page, cow_phys, new_flags);
+                    return;
+                }
                 uint64_t np = pmm_alloc_page();
                 if (!np) {
                     process_t *cur = process_get_current();

@@ -103,6 +103,23 @@ extern int errno;
 #define SYS_SIGACTION      100
 #define SYS_SIGRETURN      101
 #define SYS_SIGPROCMASK    102
+#define SYS_GETRANDOM      104
+#define SYS_GETUID         178
+#define SYS_SETUID         179
+#define SYS_GETGID         180
+#define SYS_SETGID         181
+#define SYS_GETEUID        182
+#define SYS_GETEGID        183
+#define SYS_ELEVATE        184
+#define SYS_SANDBOX        185
+#define SYS_PERM_REQUEST   186
+
+#define SANDBOX_CAP_FS     (1U << 0)
+#define SANDBOX_CAP_NET    (1U << 1)
+#define SANDBOX_CAP_AUDIO  (1U << 2)
+#define SANDBOX_CAP_CAM    (1U << 3)
+#define SANDBOX_CAP_LOC    (1U << 4)
+#define SANDBOX_CAP_PROC   (1U << 5)
 
 /* Syscall wrapper (SYSCALL instruction, SysV argument slots).
  * Returns -1 and sets errno on negative-errno results. */
@@ -118,6 +135,16 @@ pid_t execve(const char *path, char *const argv[], char *const envp[]);
 pid_t wait(pid_t pid, int *status);
 int kill(pid_t pid, int sig);
 pid_t getpid(void);
+ssize_t getrandom(void *buf, size_t len, unsigned int flags);
+uint32_t getuid(void);
+int setuid(uint32_t uid);
+uint32_t getgid(void);
+int setgid(uint32_t gid);
+uint32_t geteuid(void);
+uint32_t getegid(void);
+int elevate_admin(const char *username, const char *password);
+int sandbox_enter(uint32_t caps);
+int perm_request_res(const char *app, uint32_t resource);
 void ps(void);
 int uptime(void);
 int reboot(void);
@@ -243,5 +270,26 @@ void print_hex(unsigned int n);
 void printf_simple(const char *fmt, ...);
 int printf(const char *fmt, ...);
 int snprintf(char *str, size_t size, const char *format, ...);
+
+/* Userspace threading (over SYS_CLONE) */
+typedef struct {
+    int tid;
+    volatile int done;
+    void *(*start)(void *);
+    void *arg;
+    void *ret;
+    uint8_t *stack;
+} pthread_t;
+
+int pthread_create(pthread_t *thread, const void *attr,
+                   void *(*start_routine)(void *), void *arg);
+int pthread_join(pthread_t *thread, void **retval);
+
+/* Time zones and locales */
+#define LC_ALL 0
+const char *setlocale(int category, const char *locale);
+void tz_set(int offset_minutes, const char *name);
+int  tz_get_offset(void);
+const char *tz_get_name(void);
 
 #endif

@@ -55,6 +55,38 @@ pid_t getpid(void) {
     return _syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0);
 }
 
+ssize_t getrandom(void *buf, size_t len, unsigned int flags) {
+    return (ssize_t)_syscall(SYS_GETRANDOM, (long)buf, (long)len, (long)flags, 0, 0, 0);
+}
+
+uint32_t getuid(void) { return (uint32_t)_syscall(SYS_GETUID, 0, 0, 0, 0, 0, 0); }
+int setuid(uint32_t uid) { return (int)_syscall(SYS_SETUID, (long)uid, 0, 0, 0, 0, 0); }
+uint32_t getgid(void) { return (uint32_t)_syscall(SYS_GETGID, 0, 0, 0, 0, 0, 0); }
+int setgid(uint32_t gid) { return (int)_syscall(SYS_SETGID, (long)gid, 0, 0, 0, 0, 0); }
+uint32_t geteuid(void) { return (uint32_t)_syscall(SYS_GETEUID, 0, 0, 0, 0, 0, 0); }
+uint32_t getegid(void) { return (uint32_t)_syscall(SYS_GETEGID, 0, 0, 0, 0, 0, 0); }
+int elevate_admin(const char *username, const char *password) {
+    /* Pack username:password into a single buffer */
+    char cred[128];
+    int ulen = 0, plen = 0;
+    const char *u = username;
+    const char *p = password;
+    while (u[ulen]) ulen++;
+    while (p[plen]) plen++;
+    if (ulen + plen + 2 > 128) return -1;
+    cred[0] = '\0';
+    for (int i = 0; i < ulen; i++) cred[i] = u[i];
+    cred[ulen] = ':';
+    for (int i = 0; i <= plen; i++) cred[ulen + 1 + i] = p[i];
+    return (int)_syscall(SYS_ELEVATE, (long)cred, 0, 0, 0, 0, 0);
+}
+int sandbox_enter(uint32_t caps) {
+    return (int)_syscall(SYS_SANDBOX, (long)caps, 0, 0, 0, 0, 0);
+}
+int perm_request_res(const char *app, uint32_t resource) {
+    return (int)_syscall(SYS_PERM_REQUEST, (long)app, (long)resource, 0, 0, 0, 0);
+}
+
 void ps(void) {
     _syscall(SYS_PS, 0, 0, 0, 0, 0, 0);
 }
@@ -615,4 +647,86 @@ int sscanf(const char *str, const char *format, ...) {
 off_t lseek(int fd, off_t offset, int whence) {
     return (off_t)_syscall(SYS_LSEEK, (long)fd, offset, whence, 0, 0, 0);
 }
+
+unsigned long __stack_chk_guard = 0x595e9fbd94fda700UL;
+
+__attribute__((noreturn))
+void __stack_chk_fail(void) {
+    printf_simple("PANIC: user stack smashing detected\n");
+    exit(134);
+    for (;;) {}
+}
+
+#define USER_SYS_CLONE 160
+static void user_pthread_trampoline(void) {
+    /* On clone entry, arg pointer is passed in RDI by kernel threads.c */
+    pthread_t *t = NULL;
+    __asm__ volatile("movq %%rdi, %0" : "=r"(t));
+    if (t && t->start) {
+        t->ret = t->start(t->arg);
+    }
+    if (t) {
+        __atomic_store_n(&t->done, 1, __ATOMIC_RELEASE);
+    }
+    exit(0);
+}
+
+int pthread_create(pthread_t *thread, const void *attr,
+                   void *(*start_routine)(void *), void *arg) {
+    (void)attr;
+    if (!thread || !start_routine) return -1;
+    uint8_t *stk = (uint8_t *)malloc(16384);
+    if (!stk) return -1;
+    thread->done = 0;
+    thread->start = start_routine;
+    thread->arg = arg;
+    thread->ret = NULL;
+    thread->stack = stk;
+    long tid = _syscall(USER_SYS_CLONE, (long)user_pthread_trampoline,
+                        (long)(stk + 16384), (long)thread, 0, 0, 0);
+    if (tid < 0) {
+        free(stk);
+        thread->stack = NULL;
+        return -1;
+    }
+    thread->tid = (int)tid;
+    return 0;
+}
+
+int pthread_join(pthread_t *thread, void **retval) {
+    if (!thread) return -1;
+    while (!__atomic_load_n(&thread->done, __ATOMIC_ACQUIRE)) {
+        _syscall(SYS_YIELD, 0, 0, 0, 0, 0, 0);
+    }
+    if (retval) *retval = thread->ret;
+    if (thread->stack) {
+        free(thread->stack);
+        thread->stack = NULL;
+    }
+    return 0;
+}
+
+static char g_locale[32] = "en_US.UTF-8";
+static int  g_tz_offset_min = 0;
+static char g_tz_name[16] = "UTC";
+
+const char *setlocale(int category, const char *locale) {
+    (void)category;
+    if (locale && locale[0]) {
+        strncpy(g_locale, locale, sizeof(g_locale) - 1);
+        g_locale[sizeof(g_locale) - 1] = '\0';
+    }
+    return g_locale;
+}
+
+void tz_set(int offset_minutes, const char *name) {
+    g_tz_offset_min = offset_minutes;
+    if (name && name[0]) {
+        strncpy(g_tz_name, name, sizeof(g_tz_name) - 1);
+        g_tz_name[sizeof(g_tz_name) - 1] = '\0';
+    }
+}
+
+int tz_get_offset(void) { return g_tz_offset_min; }
+const char *tz_get_name(void) { return g_tz_name; }
 

@@ -28,15 +28,10 @@
 #include "../kernel/vtty.h"
 #include "../lib/printf.h"
 
-/* gui/nsfetch.c - fetch layer for the render core (Phase 6, M2). - DISABLED */
-#if 0
-bool        nsfetch_load(const char *target, char *out, int out_size, int *out_len);
-const char *nsfetch_last_error(void);
-int         nsfetch_bytes_fetched(void);
-#else
+/* gui/nsfetch.c - fetch layer for the render core (Phase 6, M2). - DISABLED
+ * Stub implementations are used since the module is not linked into the kernel. */
 static bool nsfetch_load(const char *target, char *out, int out_size, int *out_len) { (void)target; (void)out; (void)out_size; (void)out_len; return false; }
 static const char *nsfetch_last_error(void) { return "NetSurf not built"; }
-#endif
 
 #define DBG_LINE_MAX 64
 #define DBG_SAMPLES  32

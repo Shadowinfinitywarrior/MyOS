@@ -227,3 +227,25 @@ ata_device_t *ata_get_device(int idx) {
     if (idx < 0 || idx >= 4) return NULL;
     return ata_devices[idx];
 }
+
+int ata_smart_status(ata_device_t *dev, int *healthy_out) {
+    if (!dev || !dev->present || dev->is_atapi || !healthy_out) return -1;
+    uint64_t flags = spin_lock_irqsave(&ata_lock);
+    outb(dev->io_base + 6, (uint8_t)(0xA0 | (dev->drive << 4)));
+    ata_delay_400ns(dev->ctrl_base);
+    outb(dev->io_base + 1, 0xDA); /* SMART RETURN STATUS */
+    outb(dev->io_base + 4, 0x4F); /* LBA_MID */
+    outb(dev->io_base + 5, 0xC2); /* LBA_HI */
+    outb(dev->io_base + ATA_REG_COMMAND, 0xB0); /* ATA_CMD_SMART */
+    ata_wait_bsy(dev->io_base, dev->ctrl_base);
+    uint8_t st = inb(dev->io_base + ATA_REG_COMMAND);
+    if (st & 0x01) {
+        spin_unlock_irqrestore(&ata_lock, flags);
+        return -1;
+    }
+    uint8_t mid = inb(dev->io_base + 4);
+    uint8_t hi  = inb(dev->io_base + 5);
+    spin_unlock_irqrestore(&ata_lock, flags);
+    *healthy_out = (mid == 0x4F && hi == 0xC2) ? 1 : 0;
+    return 0;
+}

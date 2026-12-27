@@ -5,6 +5,7 @@
 #include "../kernel/pic.h"
 #include "../kernel/isr.h"
 #include "../kernel/scheduler.h"
+#include "../kernel/process.h"
 #include "apic.h"
 #include "../drivers/hpet.h"
 #include "../drivers/serial.h"
@@ -19,6 +20,18 @@ static int use_apic = 0;
 static int use_hpet = 0;
 static struct timer_event *timer_list = NULL;
 static int hpet_initialized = 0;
+
+/* Timer-exported input diagnostics, defined in the drivers and GUI.
+ * The timer (not the mouse/keyboard handler) prints these every 5 seconds. */
+extern uint32_t mouse_get_irq12_count(void);
+extern uint32_t keyboard_get_irq1_count(void);
+extern uint32_t mouse_get_cycle(void);
+extern uint32_t mouse_get_events_queued(void);
+extern uint32_t mouse_get_events_consumed(void);
+extern uint8_t  mouse_get_i8042_status(void);
+extern int      input_mouse_x(void);
+extern int      input_mouse_y(void);
+extern int      input_pending(void);
 
 static void timer_callback(registers_t *regs) {
     (void)regs;
@@ -42,9 +55,27 @@ static void timer_callback(registers_t *regs) {
         outb(0x20, 0x20);
     }
     scheduler_tick();
+    {
+        extern void wdt_tick(void);
+        wdt_tick();
+    }
     timer_tick_process();
     /* Poll the debug serial console (dbgcmd commands for automated tests). */
     dbgcmd_poll();
+
+    /* Print input diagnostics every 5 seconds (from the timer, not from the
+     * mouse or keyboard interrupt handlers). */
+    static uint32_t last_stats_ticks = 0;
+    uint32_t now = timer_get_ticks();
+    if (now - last_stats_ticks >= 5 * 1000) {
+        last_stats_ticks = now;
+        kprintf("[INPUT_STATS] irq12=%u irq1=%u i8042=0x%02x cycle=%u "
+                "queued=%u consumed=%u cursor=%d,%d gui_pending=%d\n",
+                mouse_get_irq12_count(), keyboard_get_irq1_count(),
+                mouse_get_i8042_status(), mouse_get_cycle(),
+                mouse_get_events_queued(), mouse_get_events_consumed(),
+                input_mouse_x(), input_mouse_y(), input_pending());
+    }
 }
 
 /* LAPIC counts per millisecond, calibrated once on the BSP. APs program
@@ -152,6 +183,12 @@ void timer_init_hpet(void) {
 
 void timer_sleep(uint32_t ms) {
     if (ms == 0) {
+        return;
+    }
+    uint64_t rflags;
+    __asm__ volatile("pushfq; popq %0" : "=r"(rflags));
+    if ((rflags & (1ULL << 9)) && scheduler_is_running() && process_get_current() != NULL) {
+        process_sleep(ms);
         return;
     }
     if (use_hpet) {

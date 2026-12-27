@@ -192,3 +192,59 @@ void acpi_reboot(void) {
 
 int acpi_get_num_cpus(void) { return num_cpus > 0 ? num_cpus : 1; }
 uint32_t acpi_get_ioapic_addr(void) { return ioapic_address; }
+
+static int aml_decode_int(const uint8_t *p, uint32_t rem, uint64_t *val) {
+    if (rem == 0) return -1;
+    switch (p[0]) {
+        case 0x00: *val = 0; return 1; /* ZeroOp */
+        case 0x01: *val = 1; return 1; /* OneOp */
+        case 0x0A: if (rem < 2) return -1; *val = p[1]; return 2; /* BytePrefix */
+        case 0x0B: if (rem < 3) return -1; *val = (uint16_t)p[1] | ((uint16_t)p[2] << 8); return 3; /* WordPrefix */
+        case 0x0C: if (rem < 5) return -1;
+            *val = (uint32_t)p[1] | ((uint32_t)p[2] << 8) | ((uint32_t)p[3] << 16) | ((uint32_t)p[4] << 24);
+            return 5; /* DWordPrefix */
+        case 0x0E: if (rem < 9) return -1; {
+            uint64_t v = 0;
+            for (int i = 0; i < 8; i++) v |= ((uint64_t)p[1 + i]) << (i * 8);
+            *val = v;
+            return 9; /* QWordPrefix */
+        }
+        default: return -1;
+    }
+}
+
+int acpi_aml_eval_int(const char *name4, uint64_t *out) {
+    if (!name4 || !out || !fadt || !fadt->dsdt) return -1;
+    acpi_sdt_header_t *dsdt = (acpi_sdt_header_t *)(uintptr_t)fadt->dsdt;
+    if (memcmp(dsdt->signature, "DSDT", 4) != 0 || dsdt->length <= sizeof(acpi_sdt_header_t)) {
+        return -1;
+    }
+    const uint8_t *aml = (const uint8_t *)dsdt + sizeof(acpi_sdt_header_t);
+    uint32_t len = dsdt->length - (uint32_t)sizeof(acpi_sdt_header_t);
+    for (uint32_t i = 0; i + 6 <= len; i++) {
+        if (aml[i] == 0x08 && memcmp(&aml[i + 1], name4, 4) == 0) {
+            if (aml_decode_int(&aml[i + 5], len - (i + 5), out) > 0) {
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+int acpi_aml_scan_dsdt(void) {
+    if (!fadt || !fadt->dsdt) return 0;
+    acpi_sdt_header_t *dsdt = (acpi_sdt_header_t *)(uintptr_t)fadt->dsdt;
+    if (memcmp(dsdt->signature, "DSDT", 4) != 0 || dsdt->length <= sizeof(acpi_sdt_header_t)) {
+        return 0;
+    }
+    const uint8_t *aml = (const uint8_t *)dsdt + sizeof(acpi_sdt_header_t);
+    uint32_t len = dsdt->length - (uint32_t)sizeof(acpi_sdt_header_t);
+    int devices = 0, names = 0;
+    for (uint32_t i = 0; i + 2 <= len; i++) {
+        if (aml[i] == 0x5B && aml[i + 1] == 0x82) devices++; /* DeviceOp */
+        else if (aml[i] == 0x08) names++;                    /* NameOp */
+    }
+    kprintf("[ACPI-AML] DSDT parsed (%u bytes): %d DeviceOp(s), %d NameOp(s)\n",
+            len, devices, names);
+    return devices;
+}

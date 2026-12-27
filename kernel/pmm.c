@@ -75,6 +75,7 @@ void pmm_init(uint64_t mmap_addr, uint64_t mmap_count) {
     if (total_pages > MAX_PAGES) total_pages = MAX_PAGES;
     for (uint64_t i = 0; i < total_pages; i++) {
         bitmap_clear(i);
+        frame_refcount[i] = 0;
     }
     free_pages = total_pages;
     kprintf("[PMM] init: %u region(s), total_pages=%llu, free_pages=%llu\n", region_count, (unsigned long long)total_pages, (unsigned long long)free_pages);
@@ -189,6 +190,7 @@ uint64_t pmm_alloc_contiguous(uint32_t pages) {
         uint64_t rp = region_pages[r];
         uint64_t run = 0;
         for (uint64_t p = 0; p < rp; p++) {
+            if (offset + p >= total_pages) break;
             if (bitmap_test(offset + p)) {
                 run = 0;
                 continue;

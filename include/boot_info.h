@@ -51,7 +51,17 @@ typedef struct {
 
     /* Bootloader type: 0 = BIOS, 1 = UEFI */
     uint8_t bootloader_type;
-    uint8_t reserved[7];     /* Padding to 64-bit alignment */
+    uint8_t secure_boot_verified;
+    uint8_t measured_boot;
+    uint8_t boot_mode;       /* 0=normal, 1=safe_mode, 2=recovery, 3=prev_kernel */
+    uint8_t reserved[4];     /* Padding to 64-bit alignment */
+
+    /* Initial RAM disk (physical address and byte size) */
+    uint64_t initrd_phys;
+    uint64_t initrd_size;
+
+    /* Measured boot SHA-256 digest of kernel + initrd */
+    uint8_t pcr_boot_hash[32];
 } boot_info_t;
 
 extern boot_info_t *g_boot_info;

@@ -32,11 +32,12 @@
 #define SYS_PS       26
 #define SYS_UPTIME   27
 #define SYS_EXECVE   28
-#define SYS_REBOOT   29
-#define SYS_SHUTDOWN 30
-#define SYS_MEMINFO  31
-#define SYS_READDIR  32
-#define SYS_LSEEK    33
+#define SYS_REBOOT        29
+#define SYS_SHUTDOWN      30
+#define SYS_MEMINFO       31
+#define SYS_READDIR       32
+#define SYS_LSEEK         33
+#define SYS_SHUTDOWN_SOCK 117  /* socket shutdown */
 #define SYS_GUI_CREATE_SURFACE 40
 #define SYS_GUI_BLIT_SURFACE   41
 #define SYS_GUI_INVALIDATE     42
@@ -187,6 +188,23 @@
 #define SYS_SCHED_GETAFFINITY 175
 #define SYS_SET_THREAD_AREA  176  /* set FS base (TLS) */
 #define SYS_CPUTIME        177   /* D10 accounting readout */
+#define SYS_GETUID         178
+#define SYS_SETUID         179
+#define SYS_GETGID         180
+#define SYS_SETGID         181
+#define SYS_GETEUID        182
+#define SYS_GETEGID        183
+#define SYS_ELEVATE        184
+#define SYS_SANDBOX        185
+#define SYS_PERM_REQUEST   186
+
+#define SANDBOX_CAP_FS     (1U << 0)
+#define SANDBOX_CAP_NET    (1U << 1)
+#define SANDBOX_CAP_AUDIO  (1U << 2)
+#define SANDBOX_CAP_CAM    (1U << 3)
+#define SANDBOX_CAP_LOC    (1U << 4)
+#define SANDBOX_CAP_PROC   (1U << 5)
+#define SANDBOX_CAP_ALL    0xFFFFFFFFU
 
 #define NUM_SYSCALLS 256
 

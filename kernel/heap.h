@@ -9,10 +9,10 @@ void *kzalloc(size_t size);
 void kfree(void *ptr);
 /* Payload totals of the used and free heap blocks (dbgcmd memory readout). */
 void heap_stats(size_t *used_bytes, size_t *free_bytes);
-
-#endif
 void *kmalloc_tagged(size_t size, uint32_t tag);
 size_t heap_leak_report(char *buf, size_t buf_size);
+uint32_t heap_check_corruption(void);
+uint32_t heap_get_corruption_count(void);
 
 /* Allocation tags for leak tracking (C2). 0 = untagged legacy allocation. */
 enum {
@@ -28,3 +28,5 @@ enum {
     HEAP_TAG_PROCFS   = 9,
     HEAP_TAG_SWAP     = 10,
 };
+
+#endif

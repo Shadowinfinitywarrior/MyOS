@@ -352,7 +352,12 @@ void cursor_draw(void) {
     if (sy < 0) { sh += sy; sy = 0; }
     if (sx + sw > (int)info->width) sw = (int)info->width - sx;
     if (sy + sh > (int)info->height) sh = (int)info->height - sy;
-    if (sw <= 0 || sh <= 0 || sw > UNDER_W || sh > UNDER_H) return;
+    /* Clamp to minimum size rather than returning - cursor must be visible
+     * or at least restored to the underlying pixels when at screen edges */
+    if (sw <= 0) sw = 1;
+    if (sh <= 0) sh = 1;
+    if (sw > UNDER_W) sw = UNDER_W;
+    if (sh > UNDER_H) sh = UNDER_H;
 
     under_x = sx;
     under_y = sy;

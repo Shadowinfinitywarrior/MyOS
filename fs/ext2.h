@@ -31,8 +31,8 @@ typedef struct ext2_super_block {
     uint32_t checkinterval;
     uint32_t creator_os;
     uint32_t rev_level;
-    uint32_t def_resuid;
-    uint32_t def_resgid;
+    uint16_t def_resuid;
+    uint16_t def_resgid;
     uint32_t first_inode;
     uint16_t inode_size;
     uint16_t block_group_nr;

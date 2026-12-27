@@ -60,11 +60,21 @@ static bool mouse_awaiting_ack = false;
 
 /* Mouse settings */
 static uint8_t mouse_sensitivity = 5;  /* 1-10, 5 = 1:1 on 1600x900 */
-static bool mouse_acceleration = true;   /* gentle acceleration for fast sweeps */
+static bool mouse_acceleration = false;   /* disabled: 1:1 precision for all movements */
 static int16_t last_dx = 0, last_dy = 0;
 
 /* Previous button state for event detection */
 static uint8_t prev_buttons = 0;
+
+/* Statistics counters */
+static uint32_t mouse_packets = 0;
+static uint32_t bad_sync = 0;
+static uint32_t overflow_count = 0;
+
+/* Timer-exported diagnostics (updated from IRQ context and the queue path).
+ * These let the timer, not the mouse handler, report where the pipeline stalls. */
+static volatile uint32_t mouse_irq12_count = 0;
+static volatile uint32_t mouse_events_consumed = 0;
 
 /* Queue a mouse event */
 static void mouse_queue_event(mouse_event_type_t type, int16_t x, int16_t y, uint8_t button, int8_t scroll_delta) {
@@ -237,12 +247,19 @@ void mouse_input(uint8_t buttons, int8_t dx, int8_t dy, int8_t scroll) {
 static void mouse_callback(registers_t *regs) {
     (void)regs;
     /* IRQ entry hook for GUI input ring */
+    mouse_irq12_count++;
 
     uint8_t status = inb(MOUSE_PORT_CMD);
-    /* Accept mouse data if either bit 4 (aux output buffer) or bit 5 (mouse data) is set */
-    if (!(status & 0x30)) {
+    /* Accept mouse data only if both bit 0 (OBF) and bit 5 are set.
+     * Bit 0 = Output Buffer Full (data available in data port).
+     * Bit 5 = Mouse data / auxiliary device flag on i8042.
+     * Using status & 0x01 alone would accept keyboard bytes as mouse data. */
+    if (((status & 0x21) != 0x21)) {
         return;   /* Not mouse data */
     }
+
+    /* --- Statistics: count valid packets --- */
+    mouse_packets++;
 
     int8_t data = (int8_t)inb(MOUSE_PORT_DATA);
 
@@ -254,9 +271,7 @@ static void mouse_callback(registers_t *regs) {
      * from then on, which shows up as wild garbage pointer motion. Filter the
      * reserved responses unconditionally instead of relying on the ack flag. */
     uint8_t raw = (uint8_t)data;
-    if (raw == MOUSE_ACK || raw == MOUSE_ERROR || raw == MOUSE_NACK ||
-        raw == MOUSE_CMD_ENABLE || raw == MOUSE_CMD_DISABLE ||
-        raw == MOUSE_CMD_SET_DEFAULTS) {
+    if (mouse_awaiting_ack && mouse_cycle == 0 && raw == MOUSE_ACK) {
         mouse_awaiting_ack = false;
         return;
     }
@@ -280,22 +295,23 @@ static void mouse_callback(registers_t *regs) {
     
     if (mouse_cycle == 2) {
         mouse_bytes[2] = data;
-        
+
         if (expecting_4th_byte) {
             mouse_cycle = 3;
             return;
         }
-        
+
         mouse_cycle = 0;
     }
-    
+
     if (mouse_cycle == 3) {
         /* In a wheel packet byte 3 only carries a 4-bit wheel delta, so any
          * value with bits above the low nibble means the stream slipped and we
          * are looking at the wrong byte. Drop it and resync on the next one
          * that looks like a header, instead of decoding a corrupted packet. */
-        if (mouse.scroll_supported && !mouse.five_button && (data & 0xF0)) {
+        if (mouse.scroll_supported && !mouse.five_button && (data < -8 || data > 7)) {
             mouse_cycle = 0;
+            bad_sync++;
             return;
         }
         mouse_bytes[3] = data;
@@ -305,8 +321,13 @@ static void mouse_callback(registers_t *regs) {
     /* Decode standard 3-byte packet */
     uint8_t byte0 = mouse_bytes[0];
 
-    /* Discard packet if overflow occurred to prevent jumping */
+    /* if overflow occurred, don't discard - instead resync on the next header.
+     * A dropped packet means the cursor position is stale until the next
+     * valid packet, which is less jarring than garbage dx/dy from a corrupted
+     * packet that shifts the byte stream. */
     if (byte0 & 0xC0) {
+        overflow_count++;
+        mouse_cycle = 0;  /* reset cycle to resync on next packet */
         return;
     }
 
@@ -320,7 +341,7 @@ static void mouse_callback(registers_t *regs) {
     if (mouse.scroll_supported && !mouse.five_button) {
         scroll = (int8_t)mouse_bytes[3];
     }
-    
+
     /* Handle horizontal scroll and 4th/5th buttons (5th byte in IntelliMouse Explorer) */
     if (mouse.five_button) {
         scroll = (int8_t)mouse_bytes[3];
@@ -456,6 +477,7 @@ bool mouse_get_event(mouse_event_t *event) {
     
     *event = mouse_queue[mouse_queue_tail];
     mouse_queue_tail = (mouse_queue_tail + 1) % MOUSE_QUEUE_SIZE;
+    mouse_events_consumed++;
     return true;
 }
 
@@ -463,6 +485,14 @@ void mouse_get_position(int *x, int *y) {
     if (x) *x = mouse.x;
     if (y) *y = mouse.y;
 }
+
+uint32_t mouse_get_irq12_count(void) { return mouse_irq12_count; }
+uint32_t mouse_get_cycle(void) { return mouse_cycle; }
+uint32_t mouse_get_events_queued(void) {
+    return (uint32_t)((mouse_queue_head - mouse_queue_tail + MOUSE_QUEUE_SIZE) % MOUSE_QUEUE_SIZE);
+}
+uint32_t mouse_get_events_consumed(void) { return mouse_events_consumed; }
+uint8_t  mouse_get_i8042_status(void) { return inb(MOUSE_PORT_CMD); }
 
 void mouse_set_position(int16_t x, int16_t y) {
     int max_x, max_y;

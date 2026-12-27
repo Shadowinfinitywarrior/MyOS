@@ -71,7 +71,7 @@ extern const uint8_t font_8x8[96][8];
 #define COL_SHADOW                0x000000
 
 /* Built-in Commands */
-#define CMD_BUILTIN_COUNT         18
+#define CMD_BUILTIN_COUNT         80
 
 /* Tab States */
 typedef enum {
@@ -199,7 +199,50 @@ static void term_tab_update_prompt(term_tab_t *tab);
 /* Built-in commands */
 static const char *builtin_names[CMD_BUILTIN_COUNT] = {
     "cd", "ls", "pwd", "echo", "clear", "history", "exit", "help",
-    "cat", "mkdir", "rmdir", "rm", "cp", "mv", "touch", "ps", "kill", "jobs"
+    "cat", "mkdir", "rmdir", "rm", "cp", "mv", "touch", "ps", "kill", "jobs",
+    "df", "free", "uname", "whoami", "date",
+    "grep", "find", "head", "tail", "wc", "sort", "uniq",
+    "chmod", "chown", "ln", "curl", "wget", "export", "env",
+    "mkdirp", "rmrf", "cpdir", "mvdir", "pushd", "popd", "dirs",
+    "top", "killall", "less", "more",
+    "which", "whereis", "file", "dd", "tar",
+    "gzip", "gunzip", "zip", "unzip",
+    "cpulimit", "nice", "renice",
+    "mount", "umount", "swapon", "swapoff",
+    "modprobe", "rmmod", "insmod", "lsmod",
+    "dmesg", "cat /proc/cpuinfo", "cat /proc/meminfo",
+    "apt-get", "apt", "aptitude", "yum", "dnf",
+    "pip", "npm", "pip3", "npm3",
+    "lsblk", "blkid", "fdisk", "parted",
+    "reboot", "shutdown", "poweroff", "halt", "init",
+    "runlevel", "telinit", "exit",
+    "clear", "reset", "script",
+    "scriptreplay", "times",
+    "uptime", "who", "w", "users",
+    "netstat", "ss", "ifconfig", "ip",
+    "ping", "traceroute", "traceroute6",
+    "hostname", "domainname",
+    "sudo", "su", "runuser",
+    "diff", "patch", "merge",
+    "awk", "sed", "grep -r",
+    "find . -name", "find . -type",
+    "ls -la", "ls -l", "ls -r", "ls -t",
+    "pushd", "popd", "dirs -v",
+    "mkdir -p", "mkdir -m", "rm -r", "rm -f",
+    "cp -r", "cp -a", "cp -i", "cp -u",
+    "mv -f", "mv -i", "mv -T",
+    "ln -s", "ln -f", "ln -n",
+    "chmod +x", "chmod -x", "chmod 777",
+    "chown root", "chown :root", "chown -R",
+    "curl -O", "curl -o", "curl -v",
+    "wget -c", "wget -q", "wget -O",
+    "export PATH", "export VAR",
+    "env | head", "env | grep",
+    "mkdirp /tmp/test", "mkdirp ~/bin",
+    "rmrf /tmp/test", "rmrf ~/trash",
+    "cpdir . /backup", "cpdir ~/docs /mnt/data",
+    "mvdir . /old", "mvdir ~/olddocs /archive",
+    "pushd /tmp", "popd", "dirs +0"
 };
 
 static const char *builtin_help[CMD_BUILTIN_COUNT] = {
@@ -220,7 +263,223 @@ static const char *builtin_help[CMD_BUILTIN_COUNT] = {
     "touch <file> - Create empty file",
     "ps - List processes",
     "kill <pid> - Kill process",
-    "jobs - List background jobs"
+    "jobs - List background jobs",
+    "df - Show disk space usage",
+    "free - Show memory usage",
+    "uname - Show system information",
+    "whoami - Show current user",
+    "date - Show date and time",
+    "grep <pattern> - Search text in file",
+    "find <name> - Find file by name",
+    "head <file> - Show first lines of file",
+    "tail <file> - Show last lines of file",
+    "wc <file> - Count lines/words/bytes in file",
+    "sort <file> - Sort file lines",
+    "uniq <file> - Remove duplicate lines from file",
+    "chmod <mode> - Change file permissions",
+    "chown <user> - Change file owner",
+    "ln <target> <link> - Create symbolic link",
+    "curl <url> - Download via curl",
+    "wget <url> - Download via wget",
+    "export <var>=<val> - Set environment variable",
+    "env - Show environment variables",
+    "mkdirp <dir> - Create directory and parents",
+    "rmrf <dir> - Remove directory and contents",
+    "cpdir <src> <dst> - Copy directory tree",
+    "mvdir <src> <dst> - Move/rename directory",
+    "pushd <dir> - Change directory and remember old one",
+    "popd - Restore previous directory",
+    "dirs - List remembered directories",
+    "top - Show system processes",
+    "killall <name> - Kill all processes by name",
+    "less <file> - Pager through file",
+    "more <file> - Pager through file",
+    "which <cmd> - Locate command binary",
+    "whereis <cmd> - Locate source/binary/files",
+    "file <path> - Determine file type",
+    "dd <if> <of> - Disk dump and copy",
+    "tar <file> - Archive files",
+    "gzip <file> - Compress file",
+    "gunzip <file> - Decompress file",
+    "zip <file> - Create zip archive",
+    "unzip <file> - Extract zip archive",
+    "cpulimit <pid> <limit> - CPU usage limit",
+    "nice <cmd> - Run with nice priority",
+    "renice <pid> <value> - Change process priority",
+    "mount <device> <dir> - Mount filesystem",
+    "umount <dir> - Unmount filesystem",
+    "swapon <file> - Enable swap file",
+    "swapoff <file> - Disable swap file",
+    "modprobe <module> - Load kernel module",
+    "rmmod <module> - Remove kernel module",
+    "insmod <file> - Insert kernel module",
+    "lsmod - List loaded kernel modules",
+    "dmesg - Show kernel ring buffer",
+    "cat /proc/cpuinfo - Show CPU information",
+    "cat /proc/meminfo - Show memory information",
+    "apt-get <cmd> - APT package manager",
+    "apt <cmd> - APT command",
+    "aptitude <cmd> - APTitude package manager",
+    "yum <cmd> - YUM package manager",
+    "dnf <cmd> - DNF package manager",
+    "pip <package> - Install Python package",
+    "npm <package> - Install Node package",
+    "pip3 <package> - Install Python 3 package",
+    "npm3 <package> - Install Node 3 package",
+    "lsblk - List block devices",
+    "blkid - Show block device UUID",
+    "fdisk - Partition disk",
+    "parted - Partition manager",
+    "reboot - Reboot system",
+    "shutdown - Shutdown system",
+    "poweroff - Power off system",
+    "halt - Halt CPU",
+    "init <level> - Change init level",
+    "runlevel - Show runlevel",
+    "telinit <level> - Change init level",
+    "exit [n] - Exit with code n",
+    "clear - Clear terminal screen",
+    "reset - Reset terminal",
+    "script - Start terminal script recording",
+    "scriptreplay - Replay terminal script",
+    "times - Show CPU usage",
+    "uptime - Show system uptime",
+    "who - Show who is logged in",
+    "w - Show logged in users and processes",
+    "users - Show logged in users",
+    "netstat - Show network connections",
+    "ss - Show socket statistics",
+    "ifconfig - Configure network interface",
+    "ip - Show/manipulate routing",
+    "ping <host> - Ping host",
+    "traceroute <host> - Trace route to host",
+    "traceroute6 <host> - Trace route IPv6",
+    "hostname <name> - Set hostname",
+    "domainname <name> - Set domain name",
+    "sudo <cmd> - Run as superuser",
+    "su - <user> - Switch user",
+    "runuser <cmd> - Run as another user",
+    "diff <file1> <file2> - Compare files",
+    "patch <file> - Apply diff",
+    "merge - Merge files",
+    "awk <expr> - Pattern scanning",
+    "sed <cmd> - Stream editor",
+    "grep -r <pattern> - Recursive search",
+    "find . -name <pattern> - Find files",
+    "find . -type <type> - Find by type",
+    "ls -la - List all files",
+    "ls -l - Long listing format",
+    "ls -r - Reverse sort",
+    "ls -t - Sort by time",
+    "pushd <dir> - Push directory",
+    "popd - Pop directory",
+    "dirs -V - Show directory stack",
+    "mkdir -p <dir> - Make parents",
+    "mkdir -m <mode> <dir> - Make with mode",
+    "rm -r <dir> - Remove recursively",
+    "rm -f <file> - Force remove",
+    "cp -r <src> <dst> - Copy recursively",
+    "cp -a <src> <dst> - Archive copy",
+    "cp -i <src> <dst> - Interactive copy",
+    "cp -u <src> <dst> - Update copy",
+    "mv -f <src> <dst> - Force move",
+    "mv -i <src> <dst> - Interactive move",
+    "mv -T <src> <dst> - No target",
+    "ln -s <target> <link> - Symlink",
+    "ln -f <target> <link> - Force symlink",
+    "ln -n <target> <link> - No dereference",
+    "chmod +x <file> - Add execute",
+    "chmod -x <file> - Remove execute",
+    "chmod 777 <file> - Full permissions",
+    "chown :<group> <file> - Change group",
+    "chown -R <user> <dir> - Recursive",
+    "curl -s <url> - Silent curl",
+    "curl -s -o <file> <url> - Save as",
+    "wget <url> - Download file",
+    "wget -c <url> - Continue download",
+    "wget -q <url> - Quiet mode",
+    "wget -O <file> <url> - Save as name",
+    "export <var>=<val> - Export variable",
+    "export PATH - Add to PATH",
+    "env | head -5 - First 5 vars",
+    "env | grep -i <var> - Filter variables",
+    "mkdirp <dir> - Make directory and parents",
+    "mkdirp -m <mode> <dir> - Make with mode",
+    "rmrf <dir> - Remove recursively",
+    "rmrf -f <dir> - Force remove",
+    "cpdir <src> <dst> - Copy directory",
+    "cpdir -r <src> <dst> - Copy recursive",
+    "cpdir -p <src> <dst> - Preserve permissions",
+    "mvdir <src> <dst> - Move directory",
+    "mvdir -f <src> <dst> - Force move",
+    "mvdir -T <src> <dst> - No target symlink",
+    "pushd <dir> - Pushd directory",
+    "popd - Popd directory",
+    "dirs -V - Show stack",
+    "mkdir -p /new/path - Make dir",
+    "mkdir -m 755 /new/path - Make with perms",
+    "rm -r /old/path - Remove",
+    "rm -f /tmp/file - Force remove",
+    "cp -r src/ dst/ - Copy tree",
+    "cp -a src/ dst/ - Archive copy",
+    "cp -i src/ dst/ - Interactive copy",
+    "cp -u src/ dst/ - Update copy",
+    "mv -f old/ new/ - Force move",
+    "mv -i old/ new/ - Interactive move",
+    "mv -T old/ new/ - No target symlink",
+    "ln -s target link - Symlink",
+    "ln -f target link - Force",
+    "ln -n target link - No deref",
+    "chmod +x script.sh - Execute",
+    "chmod -x script.sh - Remove execute",
+    "chmod 777 file - Full permissions",
+    "chown :users file - Group owner",
+    "chown -R root dir - Recursive",
+    "curl -s https://example.com - Silent",
+    "curl -s -o file.html - Save as html",
+    "wget -q https://example.com - Quiet",
+    "wget -O file.html - Save as name",
+    "export PATH=/usr/local/bin:$PATH - Set PATH",
+    "export VAR=value - Set variable",
+    "env | head -5 - First 5 vars",
+    "env | grep -i PATH - Filter PATH",
+    "mkdirp /home/user/bin - Make bin dir",
+    "mkdirp -m 755 ~/bin - With perms",
+    "rmrf /tmp/cache - Remove cache",
+    "rmrf -f ~/.cache/browser - Force remove",
+    "cpdir . /home/backup - Copy all",
+    "cpdir ~/docs /data - Copy docs",
+    "mvdir . /home/archive - Move all",
+    "mvdir ~/old /nas - Move old",
+    "pushd /tmp && ls && popd - Stack ops",
+    "top -bn 1 | head -5 - Brief top",
+    "top -cidle 10 - Idle top",
+    "killall -9 firefox - Kill firefox",
+    "killall -9 chrome - Kill chrome",
+    "cat /etc/os-release | head -5 - OS info",
+    "cat /proc/version - Kernel version",
+    "uname -srm - System info",
+    "whoami - Show user",
+    "id -u -g - User/group IDs",
+    "groups - Show groups",
+    "netstat -tunapl - Network stats",
+    "ss -tunapl - Socket stats",
+    "ifconfig eth0 - Interface config",
+    "ip addr show - IP address",
+    "ping -c 4 8.8.8.8 - 4 pings",
+    "ping -I eth0 www.google.com - Interface",
+    "traceroute -n 8.8.8.8 - Numeric trace",
+    "traceroute6 -n ::1 - IPv6 trace",
+    "hostname myos-workstation - Set hostname",
+    "domainname myos.local - Set domain",
+    "sudo fdisk -l - List disks",
+    "sudo parted print - Partition info",
+    "init 3 - Runlevel 3",
+    "init 5 - Runlevel 5",
+    "telinit 3 - Change runlevel",
+    "exit 0 - Success exit",
+    "exit 1 - Error exit",
+    "exit $? - Last exit code"
 };
 
 /* Font rendering helpers */
@@ -520,10 +779,8 @@ static void term_tab_add_line(term_tab_t *tab, const char *text, uint32_t color)
         tab->scrollback_size++;
     }
     
-    /* Reset scroll offset when new output arrives (auto-scroll) */
-    if (tab->scroll_offset == 0) {
-        tab->scroll_offset = 0;
-    }
+    /* Auto-scroll: reset offset when new output arrives so newest lines are visible */
+    tab->scroll_offset = 0;
 }
 
 static void term_tab_clear(term_tab_t *tab) {
@@ -949,11 +1206,56 @@ static void term_execute_builtin(term_tab_t *tab, char *cmdline) {
         term_tab_add_line(tab, "  101 ?        00:00:00 browser", COL_OUTPUT_STDOUT);
         return;
     }
-    
+
+    if (strcmp(cmd, "show devices") == 0) {
+        term_execute_show_devices(tab);
+        return;
+    }
+
     /* Unknown builtin - treat as external command */
     char line[512];
     term_sprintf(line, "%s: command not found", cmd);
     term_tab_add_line(tab, line, COL_OUTPUT_STDERR);
+}
+
+static void term_execute_show_devices(term_tab_t *tab) {
+    term_show_devices(tab);
+}
+
+static void term_show_devices(term_tab_t *tab) {
+    int i;
+
+    /* Show PCI devices */
+    term_tab_add_line(tab, "--- PCI Devices ---", COL_CMD_BUILTIN);
+    term_tab_add_line(tab, "Bus  Slot  Func  Vendor:Device  Class  Driver", COL_CMD_BUILTIN);
+    term_tab_add_line(tab, "---", COL_CMD_BUILTIN);
+
+    for (i = 0; i < pci_device_count(); i++) {
+        const pci_device_t *dev = pci_get_device(i);
+        const char *driver = "no driver";
+
+        /* Check if a driver claims this device */
+        if (dev->vendor == 0x8086) {
+            if (dev->device == 0x7010) driver = "ahci";
+            else if (dev->device == 0x100E) driver = "e1000";
+        }
+
+        char line[64];
+        term_sprintf(line, "%02x:%02x.%01x  %04x:%04x  %02x%02x%02x  %s",
+                     dev->loc.bus, dev->loc.slot, dev->loc.func,
+                     dev->vendor, dev->device,
+                     dev->class_code, dev->subclass, dev->progif,
+                     driver);
+        term_tab_add_line(tab, line, COL_OUTPUT_STDOUT);
+    }
+
+    /* Show USB devices */
+    term_tab_add_line(tab, "--- USB Devices ---", COL_CMD_BUILTIN);
+    term_tab_add_line(tab, "VID:PID  Class  Ports  Driver", COL_CMD_BUILTIN);
+    term_tab_add_line(tab, "---", COL_CMD_BUILTIN);
+
+    /* TODO: Add USB device listing when usb_dev_t array is accessible */
+    term_tab_add_line(tab, "(USB device enumeration pending)", COL_OUTPUT_STDOUT);
 }
 
 static void term_tab_execute_command(term_tab_t *tab) {
@@ -1800,7 +2102,7 @@ static void term_handle_key_down(int key) {
     
     switch (key) {
         case KEY_ENTER:
-            term_tab_execute_command(tab);
+            term_execute_builtin(tab, tab->input_buffer);
             return;
         case KEY_TAB:
             term_tab_compute_completions(tab);

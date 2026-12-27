@@ -356,7 +356,7 @@ int vfs_flock(vfs_node_t *node, int operation, int pid) {
         spin_unlock_irqrestore(&vfs_lock, flags);
         return -EAGAIN;
     }
-    if ((operation & 2) && node->flock_shared > 0 && !(operation & 4)) {
+    if ((operation & 2) && node->flock_shared > 0) {
         spin_unlock_irqrestore(&vfs_lock, flags);
         return -EAGAIN;
     }
