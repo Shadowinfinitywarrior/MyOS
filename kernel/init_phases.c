@@ -763,6 +763,19 @@ static void init_phase_userspace(vfs_node_t *root) {
             kprintf("[FIREWALL] self-test %s\n", fw_self_test() == 0 ? "OK" : "FAIL");
             kprintf("[USB_MSC] BOT self-test %s\n", usb_msc_self_test() == 0 ? "OK" : "FAIL");
             kprintf("[TLS] record self-test %s\n", tls_self_test() == 0 ? "OK" : "FAIL");
+            /* Ensure partitions on AHCI/NVMe/other whole disks are registered */
+            {
+                extern int blkdev_scan_partitions(block_device_t *disk);
+                int bn = blkdev_count();
+                for (int bi = 0; bi < bn; bi++) {
+                    block_device_t *bd = blkdev_at(bi);
+                    if (bd && bd->whole == NULL) (void)blkdev_scan_partitions(bd);
+                }
+            }
+#ifdef MYOS_BLKDEV_TEST
+            extern int blkdev_test_ro_protection(void);
+            (void)blkdev_test_ro_protection();
+#endif
         }
     }
 

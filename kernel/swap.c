@@ -1,4 +1,5 @@
 #include "swap.h"
+#include "../include/blkdev.h"
 #include "gpt.h"
 #include "pmm.h"
 #include "paging.h"
@@ -48,11 +49,15 @@ static inline void invlpg_va(uint64_t va) {
 }
 
 static int swap_disk_read(uint64_t lba, uint32_t count, void *buf) {
-    return virtio_blk_read((uint32_t)lba, count, buf) == 0 ? 0 : -1;
+    block_device_t *d = blkdev_get("vda");
+    if (!d) return -1;
+    return blkdev_read(d, lba, count, buf) == 0 ? 0 : -1;
 }
 
 static int swap_disk_write(uint64_t lba, uint32_t count, const void *buf) {
-    return virtio_blk_write((uint32_t)lba, count, buf) == 0 ? 0 : -1;
+    block_device_t *d = blkdev_get("vda");
+    if (!d) return -1;
+    return blkdev_write(d, lba, count, buf) == 0 ? 0 : -1;
 }
 
 /* Scan the GPT on the virtio disk for the Linux-swap partition. */

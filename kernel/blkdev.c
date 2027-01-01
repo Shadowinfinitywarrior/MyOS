@@ -52,6 +52,7 @@ block_device_t *blkdev_register(const char *name, uint64_t total_sectors, void *
     d->read = read;
     d->write = write;
     d->flush = flush;
+    d->read_only = true; /* Default safe read-only until verified as MyOS boot/config disk */
     for (int i = 0; i < BLKDEV_MAX_DEVICES; i++) {
         if (!devices[i]) { d->index = next_index++; devices[i] = d; break; }
     }
@@ -86,6 +87,7 @@ block_device_t *blkdev_register_partition(block_device_t *whole, const char *nam
     d->whole = whole;
     d->part_offset = offset_sectors;
     d->removable = removable || whole->removable;
+    d->read_only = true; /* Default safe read-only until explicitly unlocked */
     d->max_sectors_per_io = whole->max_sectors_per_io;
     d->read = part_read;
     d->write = part_write;
@@ -161,9 +163,65 @@ int blkdev_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buf) {
     return 0;
 }
 
+void blkdev_set_verified_boot_disk(block_device_t *dev) {
+    /* Whole disks are never unlocked directly; only verified partitions may be written. */
+    if (!dev) return;
+    kprintf("[BLKDEV] Whole disk %s kept read-only (partition-only write policy)\n", dev->name);
+}
+
+void blkdev_set_partition_writable(block_device_t *part, bool allow) {
+    if (!part || part->whole == NULL) return; /* refuse whole disks */
+    part->read_only = !allow;
+    kprintf("[BLKDEV] Partition %s write=%s (parent %s stays read-only)\n",
+            part->name, allow ? "enabled" : "blocked", part->whole->name);
+}
+
+bool blkdev_is_writable(const block_device_t *dev) {
+    if (!dev || !dev->write) return false;
+    if (dev->whole == NULL && !dev->installer_unlocked) return false;
+    return !dev->read_only;
+}
+
+#ifdef MYOS_BLKDEV_TEST
+static int g_fake_write_hits = 0;
+static int fake_write_spy(block_device_t *dev, uint64_t lba, uint32_t count, const void *buf) {
+    (void)dev; (void)lba; (void)count; (void)buf;
+    g_fake_write_hits++;
+    return 0; /* spy only — never writes to real media */
+}
+
+int blkdev_test_ro_protection(void) {
+    uint8_t dummy[512];
+    memset(dummy, 0xA5, sizeof(dummy));
+    int blocked = 0, unexpected_ok = 0;
+    g_fake_write_hits = 0;
+    for (int i = 0; i < BLKDEV_MAX_DEVICES; i++) {
+        block_device_t *d = devices[i];
+        if (!d || blkdev_is_writable(d)) continue;
+        int (*orig_write)(block_device_t *, uint64_t, uint32_t, const void *) = d->write;
+        d->write = fake_write_spy;
+        int rc = blkdev_write(d, 0, 1, dummy);
+        d->write = orig_write;
+        if (rc == 0) {
+            unexpected_ok++;
+            kprintf("[BLKDEV_TEST] ERROR: write to read-only %s succeeded!\n", d->name);
+        } else {
+            blocked++;
+        }
+    }
+    kprintf("[BLKDEV_TEST] blocked=%d unexpected_ok=%d spy_hits=%d\n",
+            blocked, unexpected_ok, g_fake_write_hits);
+    return (unexpected_ok == 0 && g_fake_write_hits == 0) ? 0 : -1;
+}
+#endif
+
 int blkdev_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buf) {
     if (!dev || !dev->read || !buf) return -1;
-    if (dev->read_only || !dev->write) return -1;
+    if (!blkdev_is_writable(dev)) {
+        kprintf("[BLKDEV] blocked write to read-only device %s (lba=%llu)\n",
+                dev->name, (unsigned long long)lba);
+        return -1;
+    }
     if (count == 0) return 0;
     if (lba + count > dev->total_sectors) return -1;
     uint32_t done = 0;

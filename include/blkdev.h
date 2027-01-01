@@ -31,6 +31,7 @@ typedef struct block_device {
     uint32_t max_sectors_per_io;
     bool removable;
     bool read_only;
+    bool installer_unlocked;
     bool present;
     int index;
     void *priv;                          /* backend private data */
@@ -62,6 +63,13 @@ block_device_t *blkdev_first_disk(void);   /* first whole (non-partition) disk *
 int blkdev_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buf);
 int blkdev_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buf);
 int blkdev_flush(block_device_t *dev);
+
+/* Central write policy: all whole disks remain permanently read-only.
+ * Only an explicitly verified MyOS partition device may be unlocked. */
+void blkdev_set_verified_boot_disk(block_device_t *dev);
+void blkdev_set_partition_writable(block_device_t *part, bool allow);
+bool blkdev_is_writable(const block_device_t *dev);
+int  blkdev_test_ro_protection(void);
 
 typedef struct {
     block_device_t *dev;

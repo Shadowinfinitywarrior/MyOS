@@ -4,7 +4,15 @@
 #include "../include/types.h"
 
 #define STORAGE_MAGIC 0x4D594F535F53544FULL /* "MYOS_STO" */
-#define STORAGE_SECTOR_START 20480          /* 10MB offset on disk */
+
+/* Dedicated MyOS Config GPT partition type GUID & unique GUID.
+ * storage_init() will refuse to read or write any disk unless a GPT partition
+ * matches BOTH GUIDs on a whole-disk block device (never falls back to LBA 20480
+ * or "first detected disk"). */
+#define MYOS_CFG_TYPE_GUID_INIT \
+    { 0x4D,0x59,0x4F,0x53, 0x43,0x46, 0x47,0x31, 0x9A,0xBC, 0x01,0x02,0x03,0x04,0x05,0x06 }
+#define MYOS_CFG_UNIQ_GUID_INIT \
+    { 0x55,0x4E,0x49,0x51, 0x4D,0x59, 0x4F,0x53, 0x80,0x01, 0x10,0x20,0x30,0x40,0x50,0x60 }
 
 typedef struct {
     char device_name[32];

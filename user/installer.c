@@ -357,6 +357,12 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (os_control(OS_CMD_INSTALLER_UNLOCK, (long)device, 0, 0) != 0) {
+        printf("[INSTALLER] Error: failed to unlock target %s for writing\n", device);
+        close(fd);
+        return 1;
+    }
+
     int ret = 0;
     if (do_uefi) {
         ret = install_uefi(fd);

@@ -1,7 +1,7 @@
 #include "storage.h"
 #include "blkdev.h"
-#include "../drivers/virtio_blk.h"
-#include "../drivers/ata.h"
+#include "gpt.h"
+#include "../include/boot_info.h"
 #include "../drivers/usb.h"
 #include "../gui/login.h"
 #include "../fs/vfs.h"
@@ -10,72 +10,107 @@
 #include "../lib/string.h"
 #include "../lib/printf.h"
 
-static bool has_virtio = false;
-static bool has_ata = false;
-static bool storage_initialized = false;
-static ata_device_t *ata_dev = NULL;
+static const uint8_t g_myos_cfg_type_guid[16] = MYOS_CFG_TYPE_GUID_INIT;
+static const uint8_t g_myos_cfg_uniq_guid[16] = MYOS_CFG_UNIQ_GUID_INIT;
 
-void storage_init(void) {
-    if (storage_initialized) return;
+static bool            storage_initialized = false;
+static bool            g_cfg_ready = false;
+static block_device_t *g_cfg_dev = NULL;
+static uint64_t        g_cfg_lba_start = 0;
+static uint64_t        g_cfg_lba_count = 0;
 
-    uint64_t vcap = virtio_blk_get_capacity();
-    if (vcap > 0) {
-        has_virtio = true;
-        kprintf("[STORAGE] VirtIO-Blk backend detected (%llu sectors)\n", (unsigned long long)vcap);
-    } else {
-        for (int i = 0; i < 4; i++) {
-            ata_device_t *d = ata_get_device(i);
-            if (d && d->present && !d->is_atapi) {
-                ata_dev = d;
-                has_ata = true;
-                kprintf("[STORAGE] ATA backend detected: %s (%u sectors)\n",
-                        d->model, d->sectors);
-                break;
+static bool probe_gpt_myos_cfg(block_device_t *dev, uint64_t *out_start, uint64_t *out_count) {
+    if (!dev || !dev->read || dev->whole != NULL || dev->total_sectors < 34) return false;
+    uint8_t sec[512];
+    if (blkdev_read(dev, GPT_HEADER_LBA, 1, sec) != 0) return false;
+
+    gpt_header_t hdr;
+    memcpy(&hdr, sec, sizeof(hdr));
+    if (hdr.signature != GPT_SIGNATURE) return false;
+    if (hdr.partition_entry_size < sizeof(gpt_entry_t) || hdr.partition_entry_size > 512) return false;
+    if (hdr.num_partitions == 0 || hdr.num_partitions > GPT_MAX_PARTITIONS) return false;
+
+    /* Require unambiguous UEFI boot-disk GPT disk_guid match */
+    boot_info_t *bi = boot_info_get();
+    if (!bi || bi->magic != BOOT_INFO_MAGIC || !bi->boot_disk_guid_valid) return false;
+    if (memcmp(hdr.disk_guid, bi->boot_disk_guid, 16) != 0) return false;
+
+    uint32_t per_sec = 512u / hdr.partition_entry_size;
+    if (per_sec == 0) return false;
+    uint32_t entry_secs = (hdr.num_partitions + per_sec - 1u) / per_sec;
+    if (hdr.partition_entry_lba + entry_secs >= dev->total_sectors) return false;
+
+    for (uint32_t s = 0; s < entry_secs; s++) {
+        if (blkdev_read(dev, hdr.partition_entry_lba + s, 1, sec) != 0) return false;
+        for (uint32_t i = 0; i < per_sec; i++) {
+            uint32_t idx = s * per_sec + i;
+            if (idx >= hdr.num_partitions) break;
+            const gpt_entry_t *e = (const gpt_entry_t *)(sec + (size_t)i * hdr.partition_entry_size);
+            if (memcmp(e->type_guid, g_myos_cfg_type_guid, 16) == 0 &&
+                memcmp(e->unique_guid, g_myos_cfg_uniq_guid, 16) == 0) {
+                if (e->last_lba >= e->first_lba && e->last_lba < dev->total_sectors) {
+                    *out_start = e->first_lba;
+                    *out_count = e->last_lba - e->first_lba + 1ULL;
+                    return true;
+                }
             }
         }
     }
+    return false;
+}
 
-    if (has_virtio || has_ata) {
-        storage_initialized = true;
-        kprintf("[STORAGE] Persistent storage engine online: %s\n", storage_get_backend_name());
+void storage_init(void) {
+    if (storage_initialized) return;
+    storage_initialized = true;
+    g_cfg_ready = false;
+    g_cfg_dev = NULL;
+    g_cfg_lba_start = 0;
+    g_cfg_lba_count = 0;
+
+    int n = blkdev_count();
+    for (int i = 0; i < n; i++) {
+        block_device_t *dev = blkdev_at(i);
+        if (!dev || dev->whole != NULL) continue;
+        uint64_t start = 0, count = 0;
+        if (probe_gpt_myos_cfg(dev, &start, &count)) {
+            block_device_t *part = blkdev_register_partition(dev, "myos_cfg", start, count, false);
+            if (part) {
+                g_cfg_dev = part;
+                g_cfg_lba_start = 0; /* relative to partition device */
+                g_cfg_lba_count = count;
+                g_cfg_ready = true;
+                blkdev_set_partition_writable(part, true);
+                kprintf("[STORAGE] Dedicated MyOS GPT config partition %s on %s (lba=%llu count=%llu)\n",
+                        part->name, dev->name, (unsigned long long)start, (unsigned long long)count);
+                return;
+            }
+        }
     }
+    kprintf("[STORAGE] No dedicated MyOS GPT config partition found; keeping settings in RAM (no disk R/W)\n");
 }
 
 bool storage_is_available(void) {
     if (!storage_initialized) storage_init();
-    return has_virtio || has_ata;
+    return g_cfg_ready && g_cfg_dev != NULL;
 }
 
 const char *storage_get_backend_name(void) {
-    if (has_virtio) return "VirtIO-Blk (High-Speed Block)";
-    if (has_ata) return "ATA IDE PIO (Direct Block)";
-    return "Emulated Volatile Cache";
+    if (g_cfg_ready && g_cfg_dev) return g_cfg_dev->name;
+    return "RAM Only (No MyOS GPT Config Partition)";
 }
 
 int storage_read_sectors(uint32_t sector_offset, uint32_t count, void *buf) {
     if (!storage_initialized) storage_init();
-    uint32_t lba = STORAGE_SECTOR_START + sector_offset;
-
-    if (has_virtio) {
-        return virtio_blk_read(lba, count, buf);
-    }
-    if (has_ata && ata_dev) {
-        return ata_read_sectors(ata_dev, lba, count, buf);
-    }
-    return -1;
+    if (!g_cfg_ready || !g_cfg_dev || !buf || count == 0) return -1;
+    if ((uint64_t)sector_offset + (uint64_t)count > g_cfg_lba_count) return -1;
+    return blkdev_read(g_cfg_dev, g_cfg_lba_start + sector_offset, count, buf);
 }
 
 int storage_write_sectors(uint32_t sector_offset, uint32_t count, const void *buf) {
     if (!storage_initialized) storage_init();
-    uint32_t lba = STORAGE_SECTOR_START + sector_offset;
-
-    if (has_virtio) {
-        return virtio_blk_write(lba, count, buf);
-    }
-    if (has_ata && ata_dev) {
-        return ata_write_sectors(ata_dev, lba, count, buf);
-    }
-    return -1;
+    if (!g_cfg_ready || !g_cfg_dev || !buf || count == 0) return -1;
+    if ((uint64_t)sector_offset + (uint64_t)count > g_cfg_lba_count) return -1;
+    return blkdev_write(g_cfg_dev, g_cfg_lba_start + sector_offset, count, buf);
 }
 
 /* User Database Persistence Layout */
@@ -435,7 +470,7 @@ int storage_get_devices(storage_device_info_t *out, int max_devs) {
         /* Fallback: check block devices only */
         block_device_t *blk = blkdev_first_disk();
         if (blk && count < max_devs) {
-            strncpy(out[count].device_name, has_virtio ? "vda" : "sda", 31);
+            strncpy(out[count].device_name, (g_cfg_dev && g_cfg_dev->name[0]) ? g_cfg_dev->name : "none", 31);
             strncpy(out[count].fs_type, "block", 15);
             out[count].total_bytes = (uint64_t)blk->total_sectors * BLKDEV_SECTOR_SIZE;
             out[count].free_bytes = out[count].total_bytes;
@@ -496,7 +531,7 @@ int storage_get_devices(storage_device_info_t *out, int max_devs) {
                 break;
             }
         }
-        if (home_bdev || has_virtio) {
+        if (home_bdev || g_cfg_ready) {
             uint64_t sec_sz = (home_bdev && home_bdev->sector_size)
                               ? (uint64_t)home_bdev->sector_size
                               : (uint64_t)BLKDEV_SECTOR_SIZE;

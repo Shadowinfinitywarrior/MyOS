@@ -1,4 +1,5 @@
 #include "syscall.h"
+#include "../include/blkdev.h"
 #include "process.h"
 #include "heap.h"
 #include "pmm.h"
@@ -1917,6 +1918,20 @@ static int32_t sys_os_control(uint64_t cmd, uint64_t a1, uint64_t a2, uint64_t a
             if (cols < 0) cols = 0;
             if (rows < 0) rows = 0;
             return (int32_t)(((uint32_t)rows << 16) | (uint32_t)cols);
+        }
+        case OS_CMD_INSTALLER_UNLOCK: {
+            char name[32];
+            if (copy_str_from_user(name, sizeof(name), (const char *)(uintptr_t)a1) != 0)
+                return -EFAULT;
+            const char *base = name;
+            if (strncmp(base, "/dev/", 5) == 0) base += 5;
+            extern block_device_t *blkdev_get(const char *n);
+            block_device_t *d = blkdev_get(base);
+            if (!d) return -ENOENT;
+            d->installer_unlocked = true;
+            d->read_only = false;
+            kprintf("[INSTALLER] Explicit one-target write unlock granted for %s\n", d->name);
+            return 0;
         }
         case OS_CMD_SYS_3DINFO: {
             extern void gpu_get_info(void *out);

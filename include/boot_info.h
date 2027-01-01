@@ -62,6 +62,11 @@ typedef struct {
 
     /* Measured boot SHA-256 digest of kernel + initrd */
     uint8_t pcr_boot_hash[32];
+
+    /* UEFI boot disk GPT disk_guid (valid=1 only when unambiguously identified) */
+    uint8_t boot_disk_guid[16];
+    uint8_t boot_disk_guid_valid;
+    uint8_t boot_disk_pad[7];
 } boot_info_t;
 
 extern boot_info_t *g_boot_info;
