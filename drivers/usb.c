@@ -58,14 +58,13 @@ int usb_init(void) {
     }
 
     if (!found) {
-        /* Last resort: try EHCI (USB 2.0) search */
-        if (pci_find_by_class_progif(0x0C, 0x03, 0x20, &pdev)) {  /* EHCI class */
-            bar0 = pci_get_bar64(pdev.loc.bus, pdev.loc.slot, pdev.loc.func, 0);
-            loc = pdev.loc;
-            irq = pdev.irq_line;
-            found = true;
-            kprintf("[EHCI] found USB 2.0 controller 0x%X:0x%X at %u:%u.%u IRQ line %u\n",
-                    pdev.vendor, pdev.device, loc.bus, loc.slot, loc.func, irq);
+        /* Detect EHCI (USB 2.0) for diagnostics, but do not pass its BAR to
+         * xhci_init_pci() — EHCI uses an incompatible register layout. */
+        if (pci_find_by_class_progif(0x0C, 0x03, 0x20, &pdev)) {
+            kprintf("[EHCI] found USB 2.0 controller 0x%X:0x%X at %u:%u.%u (no EHCI driver yet)\n",
+                    pdev.vendor, pdev.device, pdev.loc.bus, pdev.loc.slot, pdev.loc.func);
+            driver_register("xhci", "usb", "none", "USB 2.0 EHCI detected (xHCI not attached)");
+            return -1;
         }
     }
 

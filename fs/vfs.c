@@ -381,3 +381,12 @@ int vfs_sync_all(void) {
     }
     return rc;
 }
+
+/* Mount list iteration helpers */
+const mount_t *vfs_first_mount(void) {
+    return (const mount_t *)mount_head;
+}
+
+const mount_t *vfs_next_mount(const mount_t *m) {
+    return m ? m->next : NULL;
+}

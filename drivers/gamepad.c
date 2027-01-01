@@ -17,7 +17,15 @@ void gamepad_init(void) {
         g_gamepads[i].deadzone = 4096;
     }
 #ifndef MYOS_HOST_TEST
-    driver_register("gamepad", "input", "ready", "USB/XInput Game Controller Driver");
+    int connected = 0;
+    for (int i = 0; i < GAMEPAD_MAX_CONTROLLERS; i++) {
+        if (g_gamepads[i].connected) connected++;
+    }
+    if (connected > 0) {
+        driver_register("gamepad", "input", "ready", "USB/XInput Game Controller Driver");
+    } else {
+        driver_register("gamepad", "input", "none", "Game controller not attached");
+    }
 #endif
 }
 

@@ -46,16 +46,29 @@ int hda_init(void) {
     if (pci_find_by_class(0x04, 0x03, &dev)) {
         pci_enable_bus_master(dev.loc.bus, dev.loc.slot, dev.loc.func);
         uint64_t bar0_phys = pci_get_bar64(dev.loc.bus, dev.loc.slot, dev.loc.func, 0);
+        if (dev.bar_is_io[0] || !bar0_phys) {
+            driver_register("hda", "audio", "error", "Intel HDA BAR0 unassigned or invalid");
+            return -1;
+        }
         void *mapped = paging_map_mmio(bar0_phys, 16384);
         if (!mapped) {
             driver_register("hda", "audio", "error", "Intel HDA MMIO mapping failed");
             return -1;
         }
         g_hda.mmio_base = (uint64_t)(uintptr_t)mapped;
-        hda_w32(HDA_REG_GCTL, hda_r32(HDA_REG_GCTL) | 1U);
+        uint32_t gctl = hda_r32(HDA_REG_GCTL);
+        if (gctl == 0xFFFFFFFFU) {
+            g_hda.mmio_base = 0;
+            driver_register("hda", "audio", "error", "Intel HDA controller unresponsive");
+            return -1;
+        }
+        hda_w32(HDA_REG_GCTL, gctl | 1U);
+        barrier();
         for (volatile int i = 0; i < 10000 && !(hda_r32(HDA_REG_GCTL) & 1U); i++) {}
+        barrier();
 
         uint16_t statests = *(volatile uint16_t *)((uintptr_t)mapped + HDA_REG_STATESTS);
+        if (statests == 0xFFFFU) statests = 0;
         int codecs = 0;
         for (int c = 0; c < 15; c++) {
             if (statests & (1U << c)) codecs++;
@@ -70,12 +83,17 @@ int hda_init(void) {
         if (g_hda.corb_phys && g_hda.rirb_phys) {
             memset((void *)(uintptr_t)g_hda.corb_phys, 0, 4096);
             memset((void *)(uintptr_t)g_hda.rirb_phys, 0, 4096);
+            barrier();
             hda_w32(HDA_REG_CORBLBASE, (uint32_t)(g_hda.corb_phys & 0xFFFFFFFFULL));
             hda_w32(HDA_REG_CORBUBASE, (uint32_t)(g_hda.corb_phys >> 32));
             hda_w32(HDA_REG_RIRBLBASE, (uint32_t)(g_hda.rirb_phys & 0xFFFFFFFFULL));
             hda_w32(HDA_REG_RIRBUBASE, (uint32_t)(g_hda.rirb_phys >> 32));
+            barrier();
             hda_w8(HDA_REG_CORBCTL, 0x02U); /* Run CORB */
             hda_w8(HDA_REG_RIRBCTL, 0x02U); /* Run RIRB */
+        } else {
+            if (g_hda.corb_phys) { pmm_free_page(g_hda.corb_phys); g_hda.corb_phys = 0; }
+            if (g_hda.rirb_phys) { pmm_free_page(g_hda.rirb_phys); g_hda.rirb_phys = 0; }
         }
 
         kprintf("[HDA] Intel High Definition Audio at %02x:%02x.%x (codecs=%u)\n",
@@ -101,6 +119,7 @@ int hda_play_stream(int stream_id, const void *buf, size_t len) {
     bdl[1].addr = g_hda.dma_phys;
     bdl[1].length = (uint32_t)copy_len;
     bdl[1].ioc = 1;
+    barrier();
 
     uint32_t sd = HDA_SD0_BASE;
     hda_w32(sd + HDA_SD_CBL, (uint32_t)(copy_len * 2U));
@@ -108,6 +127,7 @@ int hda_play_stream(int stream_id, const void *buf, size_t len) {
     hda_w16(sd + HDA_SD_FMT, hda_encode_format(48000, 2, 16));
     hda_w32(sd + HDA_SD_BDPL, (uint32_t)(g_hda.bdl_phys & 0xFFFFFFFFULL));
     hda_w32(sd + HDA_SD_BDPU, (uint32_t)(g_hda.bdl_phys >> 32));
+    barrier();
     hda_w32(sd + HDA_SD_CTL, (1U << 20) | (1U << 1)); /* Stream=1 | RUN */
     return 0;
 }

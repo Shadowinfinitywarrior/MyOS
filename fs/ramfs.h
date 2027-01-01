@@ -32,5 +32,7 @@ vfs_node_t *ramfs_finddir(vfs_node_t *node, const char *name);
 int ramfs_stat(vfs_node_t *node, void *stat_buf);
 int ramfs_create(const char *path, uint32_t mode);
 vfs_node_t *ramfs_find(vfs_node_t *root, const char *path);
+vfs_node_t *ramfs_readdir(vfs_node_t *node, uint32_t index);
+int ramfs_mkdir(vfs_node_t *node, const char *name, uint32_t mode);
 
 #endif

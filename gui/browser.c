@@ -10,25 +10,26 @@
 #include "../lib/string.h"
 
 /* =========================================================================
- * MyOS Browser — a window on top of the NetSurf render core (gui/nscore.h).
+ * MyOS Browser — a tabbed window on top of the built-in render core.
  *
- * One window owns a tab strip; each tab owns its own ns_page_t, scroll offset,
- * url, title and back/forward history. The chrome (menu bar, tab strip,
- * toolbar, viewport, status line) is drawn from theme tokens and AA shapes,
- * the same way gui/apps.c and gui/term.c draw theirs.
- *
- * Fetching is delegated: http(s) URLs go through the fetch layer
- * (nsfetch_load), local paths through ns_page_parse_file, and the render core
- * does the layout and the painting. This file never touches the network.
+ * Features:
+ *   - Tab strip with active accent underline, close 'x', and '+' new tab
+ *   - Crisp integer vector icon toolbar (Back, Forward, Reload, Stop, Home)
+ *   - Rounded omnibox URL/search bar with focus ring and protocol pill
+ *   - Bookmarks bar with one-click local & HTTP bookmarks + DuckDuckGo
+ *   - Plain query detection routing directly to DuckDuckGo Lite HTTP search
+ *   - Interactive HTML GET <form>/<input> forwarding (for about:home & web)
+ *   - Status bar with hovered link/bookmark URL and integer scroll %
  * ====================================================================== */
 
 #define BR_MAX_TABS    4
-#define BR_URL_LEN     192
+#define BR_URL_LEN     256
 #define BR_TITLE_LEN   64
 #define BR_STATUS_LEN  160
 #define BR_HISTORY     12
 #define BR_TABS_H      28
 #define BR_TOOLBAR_H   36
+#define BR_BOOKMARK_H  26
 #define BR_STATUS_H    22
 #define BR_FIND_H      26
 #define BR_SCROLL_W    10
@@ -37,16 +38,45 @@
 #define BR_BTN         26
 #define BR_FETCH_CAP   65536
 #define BR_START_URL   "about:home"
+#define BR_BOOKMARK_N  8
 
-/* Fetch layer (gui/nsfetch.c): resolve a URL into a caller buffer. Returns true
- * and fills *out_len on success, false on failure. */
+/* Fetch layer (gui/nsfetch.c) */
 extern bool nsfetch_load(const char *url, char *buf, int cap, int *out_len);
 extern const char *nsfetch_last_error(void);
 extern int nsfetch_blocked_count(void);
 extern bool nsfetch_adblock_enabled(void);
 extern void nsfetch_set_adblock(bool enabled);
+extern bool nsfetch_proxy_enabled(void);
+extern void nsfetch_set_proxy_enabled(bool enabled);
+extern bool nsfetch_is_search_query(const char *input);
+extern int nsfetch_build_search_url(const char *query, char *out, int out_size);
+
+/* Interactive GET form helpers (gui/nscore.c) */
+extern bool ns_page_form_active(const ns_page_t *p);
+extern void ns_page_form_blur(ns_page_t *p);
+extern bool ns_page_form_click(ns_page_t *p, int x, int y, char *out_url, int out_size);
+extern bool ns_page_form_key(ns_page_t *p, uint16_t keycode, char ascii,
+                             char *out_url, int out_size);
 
 static void browser_paint(wm_window_t *w, surface_t *s, const rect_t *client);
+
+/* ---- bookmarks ---------------------------------------------------------- */
+
+typedef struct {
+    const char *label;
+    const char *url;
+} br_bookmark_t;
+
+static const br_bookmark_t g_bookmarks[BR_BOOKMARK_N] = {
+    { "Home",       "about:home" },
+    { "Local:8080", "http://127.0.0.1:8080" },
+    { "Host:8080",  "http://10.0.2.15:8080" },
+    { "Nova",       "file:///nova/index.html" },
+    { "Link",       "file:///nova/link.html" },
+    { "MemInfo",    "file:///proc/meminfo" },
+    { "Example",    "http://example.com/" },
+    { "DuckDuckGo", "http://lite.duckduckgo.com/lite/" }
+};
 
 /* ---- per-tab state ------------------------------------------------------ */
 
@@ -70,18 +100,16 @@ typedef struct {
     br_tab_t *tabs[BR_MAX_TABS];
     int       tab_count;
     int       active;
-    int       view_w, view_h;      /* viewport size the pages were laid out for */
+    int       view_w, view_h;
     int       hover;
     bool      sb_drag;
-    int       sb_grab;             /* pointer offset inside the scroll thumb   */
+    int       sb_grab;
     bool      find_on;
     int       find_count;
     wg_textfield_t addr;
     wg_textfield_t find;
 } br_win_t;
 
-/* The window state outlives the window: wm_destroy() runs no on_close hook,
- * so the tabs are reclaimed on the next open instead of being leaked. */
 static br_win_t *g_br;
 static wm_window_t *g_br_win;
 static wg_menubar_t g_br_bar;
@@ -105,21 +133,41 @@ static void br_copy(char *dst, int cap, const char *src) {
     dst[n] = '\0';
 }
 
-/* Copy at most `bytes` of src, which keeps a long label inside a control. */
 static void br_copy_n(char *dst, int cap, const char *src, int bytes) {
     if (!dst || cap <= 0) return;
+    if (bytes < 0) bytes = 0;
     if (bytes > cap - 1) bytes = cap - 1;
     int n = 0;
     if (src) for (; src[n] && n < bytes; n++) dst[n] = src[n];
     dst[n] = '\0';
 }
 
+static void br_html_escape(const char *src, char *dst, int dst_size) {
+    if (!dst || dst_size <= 0) return;
+    int pos = 0;
+    for (const char *p = src ? src : ""; *p; p++) {
+        const char *rep = NULL;
+        if (*p == '&') rep = "&amp;";
+        else if (*p == '<') rep = "&lt;";
+        else if (*p == '>') rep = "&gt;";
+        else if (*p == '"') rep = "&quot;";
+        if (rep) {
+            int rl = (int)strlen(rep);
+            if (pos + rl >= dst_size) break;
+            memcpy(dst + pos, rep, (size_t)rl);
+            pos += rl;
+        } else {
+            if (pos + 1 >= dst_size) break;
+            dst[pos++] = *p;
+        }
+    }
+    dst[pos] = '\0';
+}
+
 static bool br_alive(wm_window_t *w) {
     if (!w) return false;
     for (int i = 0; i < wm_window_count(); i++) {
         wm_window_t *cand = wm_window_at(i);
-        /* Match on the paint hook, not the pointer alone: freed window memory
-         * can be handed to a different window at the same address. */
         if (cand == w && cand->paint == browser_paint) return true;
     }
     return false;
@@ -130,7 +178,7 @@ static void br_invalidate(void) {
 }
 
 static int br_scroll_max(const br_tab_t *t, int vh) {
-    if (t->content_h <= vh) return 0;
+    if (!t || t->content_h <= vh) return 0;
     return t->content_h - vh;
 }
 
@@ -160,15 +208,6 @@ static bool br_hist_pop(char stack[BR_HISTORY][BR_URL_LEN], int *len, char *out)
     br_copy(out, BR_URL_LEN, stack[*len]);
     return true;
 }
-
-/* ---- url forms ---------------------------------------------------------- */
-
-static bool br_is_local(const char *url) {
-    if (!url || !url[0]) return false;
-    return url[0] == '/' || strncmp(url, "file://", 7) == 0 ||
-           strncmp(url, "file:", 5) == 0;
-}
-
 
 /* ---- tab lifecycle ------------------------------------------------------ */
 
@@ -200,7 +239,7 @@ static void br_tab_close(br_win_t *st, int idx) {
     st->tab_count--;
     st->tabs[st->tab_count] = NULL;
     if (st->active >= st->tab_count) st->active = st->tab_count - 1;
-    if (st->tab_count <= 0) br_tab_new(st);   /* a browser always has a tab */
+    if (st->tab_count <= 0) br_tab_new(st);
 }
 
 /* ---- navigation --------------------------------------------------------- */
@@ -212,19 +251,37 @@ static void br_refresh_title(wm_window_t *w, br_win_t *st) {
     else br_copy(w->title, WM_TITLE_MAX, "MyOS Browser");
 }
 
-/* The address field always shows the active tab's url. */
 static void br_addr_sync(br_win_t *st) {
     br_tab_t *t = br_tab(st);
     if (st && t) wg_textfield_set(&st->addr, t->url);
 }
 
-/* Fetch + parse one document into the tab. push_hist records the previous url
- * on the tab's back stack; back/forward manage their own stacks. */
+static ns_page_t *br_make_error_page(const char *url, const char *err, int view_w) {
+    char esc_url[BR_URL_LEN];
+    char esc_err[BR_STATUS_LEN];
+    char html[1024];
+    br_html_escape(url ? url : "", esc_url, (int)sizeof(esc_url));
+    br_html_escape(err ? err : "Request failed", esc_err, (int)sizeof(esc_err));
+    int n = snprintf(html, sizeof(html),
+        "<html><head><title>Page Load Error</title></head><body>"
+        "<h1>Could Not Open Page</h1>"
+        "<blockquote><b>%s</b></blockquote>"
+        "<p><b>Address:</b> <code>%s</code></p><hr>"
+        "<p><a href=\"about:home\">Back to Home</a> | "
+        "<a href=\"file:///nova/index.html\">Local Test Page</a> | "
+        "<a href=\"about:net\">Network Status</a></p>"
+        "</body></html>",
+        esc_err, esc_url);
+    if (n <= 0) return NULL;
+    if (n >= (int)sizeof(html)) n = (int)sizeof(html) - 1;
+    return ns_page_parse(html, (size_t)n, view_w);
+}
+
 static void br_load(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
                     bool push_hist) {
     if (!w || !st || !t || !url || !url[0]) return;
 
-    if (push_hist && t->url[0]) {
+    if (push_hist && t->url[0] && strcmp(t->url, url) != 0) {
         br_hist_push(t->back, &t->back_len, t->url);
         t->fwd_len = 0;
     }
@@ -241,43 +298,21 @@ static void br_load(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
     char err[BR_STATUS_LEN];
     err[0] = '\0';
 
-    if (br_is_local(t->url)) {
-        /* Local files go through the same fetch+parse path the debug console
-         * uses (ns_page_parse_file reserves a read buffer itself and fails
-         * once the desktop's surfaces have taken the kernel heap). */
-        char *fbuf = (char *)kmalloc(BR_FETCH_CAP);
-        if (!fbuf) {
-            br_copy(err, BR_STATUS_LEN, "Out of memory fetching the page");
-        } else {
-            int flen = 0;
-            if (!nsfetch_load(t->url, fbuf, BR_FETCH_CAP, &flen)) {
-                const char *e = nsfetch_last_error();
-                br_copy(err, BR_STATUS_LEN, (e && e[0]) ? e : "Cannot open that file");
-            } else if (flen <= 0 || flen > BR_FETCH_CAP) {
-                br_copy(err, BR_STATUS_LEN, "Empty response");
-            } else {
-                page = ns_page_parse(fbuf, (size_t)flen, st->view_w);
-                if (!page) br_copy(err, BR_STATUS_LEN, "Out of memory parsing the page");
-            }
-            kfree(fbuf);
-        }
+    char *buf = (char *)kmalloc(BR_FETCH_CAP);
+    if (!buf) {
+        br_copy(err, BR_STATUS_LEN, "Out of memory fetching the page");
     } else {
-        char *buf = (char *)kmalloc(BR_FETCH_CAP);
-        if (!buf) {
-            br_copy(err, BR_STATUS_LEN, "Out of memory fetching the page");
+        int len = 0;
+        if (!nsfetch_load(t->url, buf, BR_FETCH_CAP, &len)) {
+            const char *e = nsfetch_last_error();
+            br_copy(err, BR_STATUS_LEN, (e && e[0]) ? e : "Fetch failed");
+        } else if (len <= 0 || len > BR_FETCH_CAP) {
+            br_copy(err, BR_STATUS_LEN, "Empty response");
         } else {
-            int len = 0;
-            if (!nsfetch_load(t->url, buf, BR_FETCH_CAP, &len)) {
-                const char *e = nsfetch_last_error();
-                br_copy(err, BR_STATUS_LEN, (e && e[0]) ? e : "Fetch failed");
-            } else if (len <= 0 || len > BR_FETCH_CAP) {
-                br_copy(err, BR_STATUS_LEN, "Empty response");
-            } else {
-                page = ns_page_parse(buf, (size_t)len, st->view_w);
-                if (!page) br_copy(err, BR_STATUS_LEN, "Out of memory parsing the page");
-            }
-            kfree(buf);
+            page = ns_page_parse(buf, (size_t)len, st->view_w);
+            if (!page) br_copy(err, BR_STATUS_LEN, "Out of memory parsing the page");
         }
+        kfree(buf);
     }
 
     if (t->stop) {
@@ -292,6 +327,11 @@ static void br_load(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
     if (!page) {
         t->loading = false;
         t->error = true;
+        ns_page_t *ep = br_make_error_page(t->url, err, st->view_w);
+        if (t->page) ns_page_free(t->page);
+        t->page = ep;
+        t->content_h = ep ? ns_page_height(ep) : 0;
+        br_copy(t->title, BR_TITLE_LEN, "Load Error");
         br_set_status(t, err);
         desktop_show_notification("Browser", err, TH_BTN_CLOSE);
         br_refresh_title(w, st);
@@ -312,13 +352,22 @@ static void br_load(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
 
 static void br_resolve_url(const char *base, const char *href, char *out, int cap) {
     if (!href || !href[0]) { out[0] = '\0'; return; }
-    if (strncmp(href, "http://", 7) == 0 || strncmp(href, "https://", 8) == 0 ||
-        strncmp(href, "about:", 6) == 0 || strncmp(href, "file:", 5) == 0) {
+    while (*href == ' ' || *href == '\t') href++;
+    if (!href[0]) { out[0] = '\0'; return; }
+
+    /* Absolute URL or internal scheme */
+    if (strncasecmp(href, "http://", 7) == 0 || strncasecmp(href, "https://", 8) == 0 ||
+        strncasecmp(href, "about:", 6) == 0 || strncasecmp(href, "file:", 5) == 0) {
         br_copy(out, cap, href);
         return;
     }
+    /* Plain search queries go directly to DuckDuckGo Lite HTTP search */
+    if (nsfetch_is_search_query(href)) {
+        if (nsfetch_build_search_url(href, out, cap) > 0) return;
+    }
+    /* Root-relative URL */
     if (href[0] == '/') {
-        if (base && strncmp(base, "http://", 7) == 0) {
+        if (base && strncasecmp(base, "http://", 7) == 0) {
             const char *slash = base + 7;
             while (*slash && *slash != '/') slash++;
             int hlen = (int)(slash - base);
@@ -331,12 +380,16 @@ static void br_resolve_url(const char *base, const char *href, char *out, int ca
         br_copy(out, cap, href);
         return;
     }
-    if (base && (base[0] == '/' || strncmp(base, "http://", 7) == 0)) {
+    /* Relative to current page */
+    if (base && (base[0] == '/' || strncasecmp(base, "http://", 7) == 0 ||
+                 strncasecmp(base, "file:", 5) == 0)) {
         const char *last_slash = NULL;
         for (const char *p = base; *p; p++) {
             if (*p == '/') last_slash = p;
         }
-        if (last_slash && last_slash >= base + (strncmp(base, "http://", 7) == 0 ? 7 : 0)) {
+        int min_off = strncasecmp(base, "http://", 7) == 0 ? 7 :
+                      (strncasecmp(base, "file://", 7) == 0 ? 7 : 0);
+        if (last_slash && last_slash >= base + min_off) {
             int dlen = (int)(last_slash - base + 1);
             if (dlen < cap - 1) {
                 memcpy(out, base, (size_t)dlen);
@@ -357,7 +410,7 @@ static void br_go(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
         return;
     }
     char resolved[BR_URL_LEN];
-    br_resolve_url(t->url, url, resolved, sizeof(resolved));
+    br_resolve_url(t->url, url, resolved, (int)sizeof(resolved));
     br_load(w, st, t, resolved, push_hist);
 }
 
@@ -425,6 +478,8 @@ static void br_find_open(br_win_t *st) {
     st->find_count = 0;
     st->find.w.focused = true;
     st->addr.w.focused = false;
+    br_tab_t *t = br_tab(st);
+    if (t && t->page) ns_page_form_blur(t->page);
     br_invalidate();
 }
 
@@ -451,25 +506,27 @@ enum {
     BR_HIT_FWD,
     BR_HIT_RELOAD,
     BR_HIT_STOP,
+    BR_HIT_HOME,
     BR_HIT_ADDR,
     BR_HIT_NEWTAB,
     BR_HIT_FIND,
     BR_HIT_FINDX,
+    BR_HIT_PROXY,
     BR_HIT_SB,
     BR_HIT_PAGE,
-    BR_HIT_TAB,                 /* + tab index (0..BR_MAX_TABS-1) */
-    BR_HIT_TABX                 /* + tab index, so the ranges never collide */
+    BR_HIT_BM = 20,             /* + bookmark index (0..BR_BOOKMARK_N-1) */
+    BR_HIT_TAB = 40,            /* + tab index (0..BR_MAX_TABS-1) */
+    BR_HIT_TABX = 60            /* + tab index */
 };
 
 typedef struct {
-    rect_t band, tabs, toolbar, find, viewport, status;
-    rect_t b_back, b_fwd, b_reload, b_stop, b_addr;
+    rect_t band, tabs, toolbar, bookmarks, find, viewport, status;
+    rect_t b_back, b_fwd, b_reload, b_stop, b_home, b_addr;
     rect_t b_newtab, tab[BR_MAX_TABS], tabx[BR_MAX_TABS];
-    rect_t b_find, b_findx, sb;
+    rect_t bm[BR_BOOKMARK_N];
+    rect_t b_find, b_findx, b_proxy, sb;
 } br_geom_t;
 
-/* Every rect is derived from the client rect, so a small window can only
- * shrink the chrome; nothing is ever drawn outside the client surface. */
 static rect_t br_fit(const rect_t *r, const rect_t *c) {
     rect_t o = *r;
     if (o.x < c->x) { o.w -= c->x - o.x; o.x = c->x; }
@@ -492,6 +549,8 @@ static void br_geom(br_geom_t *G, const rect_t *c, bool find_on) {
     y += BR_TABS_H;
     G->toolbar = rect_make(c->x, y, c->w, BR_TOOLBAR_H);
     y += BR_TOOLBAR_H;
+    G->bookmarks = rect_make(c->x, y, c->w, BR_BOOKMARK_H);
+    y += BR_BOOKMARK_H;
     G->status = rect_make(c->x, c->y + c->h - BR_STATUS_H, c->w, BR_STATUS_H);
     if (find_on) G->find = rect_make(c->x, G->status.y - BR_FIND_H, c->w, BR_FIND_H);
     else G->find = rect_make(c->x, G->status.y, c->w, 0);
@@ -499,7 +558,7 @@ static void br_geom(br_geom_t *G, const rect_t *c, bool find_on) {
     int vh = G->find.y - y;
     G->viewport = rect_make(c->x, y, c->w, vh > 8 ? vh : 8);
 
-    /* Toolbar: back, forward, reload, stop, then the address field. */
+    /* Toolbar: back, forward, reload, stop, home, then rounded omnibox. */
     int by = G->toolbar.y + (BR_TOOLBAR_H - BR_BTN) / 2;
     int bx = G->toolbar.x + 8;
     G->b_back = rect_make(bx, by, BR_BTN, BR_BTN);
@@ -509,23 +568,43 @@ static void br_geom(br_geom_t *G, const rect_t *c, bool find_on) {
     G->b_reload = rect_make(bx, by, BR_BTN, BR_BTN);
     bx += BR_BTN + 4;
     G->b_stop = rect_make(bx, by, BR_BTN, BR_BTN);
+    bx += BR_BTN + 4;
+    G->b_home = rect_make(bx, by, BR_BTN, BR_BTN);
     bx += BR_BTN + 8;
     int aw = G->toolbar.x + G->toolbar.w - 10 - bx;
     G->b_addr = rect_make(bx, G->toolbar.y + 4, aw > 60 ? aw : 60, 28);
 
-    /* Tab strip: fixed slots plus the [+] button at the right edge. */
+    /* Right-aligned Proxy toggle pill on the bookmarks bar. */
+    int prx_w = 84;
+    G->b_proxy = rect_make(G->bookmarks.x + G->bookmarks.w - prx_w - 8,
+                           G->bookmarks.y + 3, prx_w, BR_BOOKMARK_H - 6);
+
+    /* Bookmarks bar pills. */
+    int bmx = G->bookmarks.x + 8;
+    int bmy = G->bookmarks.y + 3;
+    for (int i = 0; i < BR_BOOKMARK_N; i++) {
+        int bw = text_width(font_ui(), g_bookmarks[i].label) + 18;
+        if (bmx + bw > G->b_proxy.x - 8) {
+            G->bm[i] = rect_make(0, 0, 0, 0);
+        } else {
+            G->bm[i] = rect_make(bmx, bmy, bw, BR_BOOKMARK_H - 6);
+            bmx += bw + 6;
+        }
+    }
+
+    /* Tab strip + new tab button. */
     int slot = (G->tabs.w - 38) / BR_MAX_TABS;
     if (slot < 44) slot = 44;
     for (int i = 0; i < BR_MAX_TABS; i++) {
         rect_t tr = rect_make(G->tabs.x + 6 + i * slot, G->tabs.y + 3,
-                              slot - 4, BR_TABS_H - 7);
+                              slot - 4, BR_TABS_H - 6);
         G->tab[i] = tr;
-        G->tabx[i] = rect_make(tr.x + tr.w - 17, tr.y + 4, 14, 14);
+        G->tabx[i] = rect_make(tr.x + tr.w - 18, tr.y + 4, 14, 14);
     }
     G->b_newtab = rect_make(G->tabs.x + G->tabs.w - 30, G->tabs.y + 3, 24,
-                            BR_TABS_H - 7);
+                            BR_TABS_H - 6);
 
-    /* Find row: field, match count, close button. */
+    /* Find row. */
     int fw = G->find.w - 16 - 84;
     G->b_find = rect_make(c->x + 8, G->find.y + 3, fw > 60 ? fw : 60, BR_FIND_H - 6);
     G->b_findx = rect_make(c->x + c->w - 30, G->find.y + 3, 22, BR_FIND_H - 6);
@@ -533,10 +612,9 @@ static void br_geom(br_geom_t *G, const rect_t *c, bool find_on) {
     G->sb = rect_make(c->x + c->w - BR_SCROLL_W - 3, G->viewport.y + 2,
                       BR_SCROLL_W, G->viewport.h - 4);
 
-    /* blit_fill() does not clip, so keep every rect inside the client. */
     rect_t *all[] = {
-        &G->band, &G->tabs, &G->toolbar, &G->find, &G->viewport, &G->status,
-        &G->b_back, &G->b_fwd, &G->b_reload, &G->b_stop, &G->b_addr,
+        &G->band, &G->tabs, &G->toolbar, &G->bookmarks, &G->find, &G->viewport, &G->status,
+        &G->b_back, &G->b_fwd, &G->b_reload, &G->b_stop, &G->b_home, &G->b_addr,
         &G->b_newtab, &G->b_find, &G->b_findx, &G->sb,
         &G->tab[0], &G->tab[1], &G->tab[2], &G->tab[3],
         &G->tabx[0], &G->tabx[1], &G->tabx[2], &G->tabx[3]
@@ -552,8 +630,13 @@ static int br_hit(const br_geom_t *G, int x, int y) {
     if (rect_contains_point(&G->b_fwd, x, y)) return BR_HIT_FWD;
     if (rect_contains_point(&G->b_reload, x, y)) return BR_HIT_RELOAD;
     if (rect_contains_point(&G->b_stop, x, y)) return BR_HIT_STOP;
+    if (rect_contains_point(&G->b_proxy, x, y)) return BR_HIT_PROXY;
+    if (rect_contains_point(&G->b_home, x, y)) return BR_HIT_HOME;
     if (rect_contains_point(&G->b_addr, x, y)) return BR_HIT_ADDR;
     if (rect_contains_point(&G->b_newtab, x, y)) return BR_HIT_NEWTAB;
+    for (int i = 0; i < BR_BOOKMARK_N; i++) {
+        if (G->bm[i].w > 0 && rect_contains_point(&G->bm[i], x, y)) return BR_HIT_BM + i;
+    }
     for (int i = 0; i < BR_MAX_TABS; i++) {
         if (rect_contains_point(&G->tabx[i], x, y)) return BR_HIT_TABX + i;
         if (rect_contains_point(&G->tab[i], x, y)) return BR_HIT_TAB + i;
@@ -563,7 +646,6 @@ static int br_hit(const br_geom_t *G, int x, int y) {
     return BR_HIT_NONE;
 }
 
-/* Scroll thumb for the current tab; only meaningful when it overflows. */
 static rect_t br_thumb(const br_geom_t *G, const br_tab_t *t) {
     int th = G->sb.h * G->viewport.h / t->content_h;
     if (th < BR_THUMB_MIN) th = BR_THUMB_MIN;
@@ -575,34 +657,113 @@ static rect_t br_thumb(const br_geom_t *G, const br_tab_t *t) {
     return rect_make(G->sb.x, G->sb.y + pos, G->sb.w, th);
 }
 
-/* ---- chrome drawing ----------------------------------------------------- */
+/* ---- chrome drawing (integer math only) --------------------------------- */
 
-static void br_btn(surface_t *s, const rect_t *r, bool hover, const char *label,
-                   color_t col) {
-    surface_rounded_fill(s, r, RADIUS_BUTTON, hover ? TH_BTN_HOVER : TH_SURFACE_ALT);
-    surface_rounded_outline(s, r, RADIUS_BUTTON, TH_BORDER, 1);
-    if (label && label[0]) {
-        int tw = text_width(font_bold(), label);
-        text_draw(s, font_bold(), r->x + (r->w - tw) / 2, r->y + (r->h - 15) / 2,
-                  label, col);
+static void br_seg(surface_t *s, int x0, int y0, int x1, int y1, color_t c) {
+    int dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
+    int sx = (x0 < x1) ? 1 : -1;
+    int dy = (y1 > y0) ? (y0 - y1) : (y1 - y0);
+    int sy = (y0 < y1) ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        surface_pixel(s, x0, y0, c);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = err * 2;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
     }
 }
 
+static color_t br_mix(color_t a, color_t b, int pct) {
+    if (pct <= 0) return a;
+    if (pct >= 100) return b;
+    int inv = 100 - pct;
+    int r = (int)(((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * pct) / 100;
+    int g = (int)(((a >> 8)  & 0xFF) * inv + ((b >> 8)  & 0xFF) * pct) / 100;
+    int bl = (int)((a & 0xFF) * inv + (b & 0xFF) * pct) / 100;
+    return RGB(r, g, bl);
+}
+
+static void br_btn(surface_t *s, const rect_t *r, bool hover, bool enabled) {
+    if (hover && enabled) {
+        surface_rounded_fill(s, r, RADIUS_BUTTON, br_mix(TH_SURFACE, TH_TEXT_PRIMARY, 10));
+    }
+}
+
+static void br_icon_back(surface_t *s, const rect_t *r, color_t col) {
+    int cx = r->x + r->w / 2;
+    int cy = r->y + r->h / 2;
+    br_seg(s, cx + 5, cy, cx - 4, cy, col);
+    br_seg(s, cx + 5, cy + 1, cx - 4, cy + 1, col);
+    br_seg(s, cx - 4, cy, cx + 1, cy - 5, col);
+    br_seg(s, cx - 4, cy + 1, cx + 1, cy + 6, col);
+}
+
+static void br_icon_fwd(surface_t *s, const rect_t *r, color_t col) {
+    int cx = r->x + r->w / 2;
+    int cy = r->y + r->h / 2;
+    br_seg(s, cx - 5, cy, cx + 4, cy, col);
+    br_seg(s, cx - 5, cy + 1, cx + 4, cy + 1, col);
+    br_seg(s, cx + 4, cy, cx - 1, cy - 5, col);
+    br_seg(s, cx + 4, cy + 1, cx - 1, cy + 6, col);
+}
+
 static void br_icon_reload(surface_t *s, const rect_t *r, color_t col, color_t bg) {
-    int side = 16;
+    int side = 14;
     rect_t ring = rect_make(r->x + (r->w - side) / 2, r->y + (r->h - side) / 2,
                             side, side);
     surface_rounded_outline(s, &ring, side / 2, col, 2);
-    /* Break the ring above its top and drop a dot there: reads as "fetch again". */
-    rect_t gap = rect_make(ring.x + ring.w - 6, ring.y - 2, 8, 5);
+    rect_t gap = rect_make(ring.x + ring.w - 6, ring.y - 1, 7, 6);
     surface_fill_rect(s, &gap, bg);
-    rect_t dot = rect_make(ring.x + ring.w - 5, ring.y - 1, 4, 4);
-    surface_rounded_fill(s, &dot, 2, col);
+    int ax = ring.x + ring.w - 2;
+    int ay = ring.y + 4;
+    br_seg(s, ax, ay, ax - 4, ay - 2, col);
+    br_seg(s, ax, ay, ax, ay - 4, col);
+    br_seg(s, ax - 1, ay, ax - 4, ay, col);
 }
 
 static void br_icon_stop(surface_t *s, const rect_t *r, color_t col) {
     rect_t sq = rect_make(r->x + (r->w - 10) / 2, r->y + (r->h - 10) / 2, 10, 10);
     surface_rounded_fill(s, &sq, 2, col);
+}
+
+static void br_icon_home(surface_t *s, const rect_t *r, color_t col) {
+    int cx = r->x + r->w / 2;
+    int cy = r->y + r->h / 2;
+    br_seg(s, cx, cy - 6, cx - 6, cy, col);
+    br_seg(s, cx, cy - 5, cx - 5, cy, col);
+    br_seg(s, cx, cy - 6, cx + 6, cy, col);
+    br_seg(s, cx, cy - 5, cx + 5, cy, col);
+    surface_rect_outline(s, &(rect_t){ cx - 4, cy, 9, 6 }, col, 1);
+    surface_fill_rect(s, &(rect_t){ cx - 1, cy + 3, 3, 3 }, col);
+}
+
+static void br_icon_plus(surface_t *s, const rect_t *r, color_t col) {
+    int cx = r->x + r->w / 2;
+    int cy = r->y + r->h / 2;
+    surface_fill_rect(s, &(rect_t){ cx - 4, cy, 9, 1 }, col);
+    surface_fill_rect(s, &(rect_t){ cx, cy - 4, 1, 9 }, col);
+}
+
+static void br_icon_close(surface_t *s, const rect_t *r, color_t col) {
+    int cx = r->x + r->w / 2;
+    int cy = r->y + r->h / 2;
+    br_seg(s, cx - 3, cy - 3, cx + 3, cy + 3, col);
+    br_seg(s, cx + 3, cy - 3, cx - 3, cy + 3, col);
+}
+
+static const char *br_proto_label(const char *url, color_t *col_out) {
+    if (!url || !url[0] || strncasecmp(url, "about:", 6) == 0 ||
+        strncasecmp(url, "file:", 5) == 0 || url[0] == '/') {
+        if (col_out) *col_out = TH_BTN_MAX;
+        return "local";
+    }
+    if (strncasecmp(url, "https://", 8) == 0) {
+        if (col_out) *col_out = TH_BTN_CLOSE;
+        return "https";
+    }
+    if (col_out) *col_out = TH_TEXT_MUTED;
+    return "http";
 }
 
 static void br_sync_menus(br_win_t *st) {
@@ -623,7 +784,6 @@ static void browser_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
     br_geom_t G;
     br_geom(&G, c, st->find_on);
 
-    /* Re-flow every page when the viewport changes shape (window resize). */
     int vw = G.viewport.w - (BR_SCROLL_W + 6);
     if (vw < 40) vw = 40;
     if (st->view_w != vw || st->view_h != G.viewport.h) {
@@ -641,70 +801,152 @@ static void browser_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
 
     surface_fill_rect(s, c, TH_SURFACE);
 
-    /* Menu bar strip: the desktop paints the live bar over this band. */
+    /* Menu bar strip. */
     surface_fill_rect(s, &G.band, TH_SURFACE_ALT);
     surface_fill_rect(s, &(rect_t){ c->x, G.band.y + G.band.h - 1, c->w, 1 }, TH_BORDER);
 
-    /* Tab strip. */
+    /* Tab strip with active accent underline and hoverable close x. */
     surface_fill_rect(s, &G.tabs, TH_SURFACE_ALT);
     surface_fill_rect(s, &(rect_t){ c->x, G.tabs.y + G.tabs.h - 1, c->w, 1 }, TH_BORDER);
     for (int i = 0; i < st->tab_count && i < BR_MAX_TABS; i++) {
         br_tab_t *tb = st->tabs[i];
         if (!tb) continue;
         bool act = (i == st->active);
-        surface_rounded_fill(s, &G.tab[i], 5, act ? TH_BG_DEEP : TH_SURFACE);
-        surface_rounded_outline(s, &G.tab[i], 5,
-                                act ? TH_ACCENT_PRIMARY : TH_BORDER, 1);
+        bool tab_hov = (st->hover == BR_HIT_TAB + i);
+        color_t tbg = act ? TH_SURFACE : (tab_hov ? br_mix(TH_SURFACE, TH_SURFACE_ALT, 65) : TH_SURFACE_ALT);
+        surface_rounded_fill(s, &G.tab[i], 6, tbg);
+        if (act) {
+            surface_rounded_outline(s, &G.tab[i], 6, TH_BORDER, 1);
+            surface_rounded_fill(s, &(rect_t){ G.tab[i].x + 8, G.tab[i].y + G.tab[i].h - 2,
+                                               G.tab[i].w - 16, 2 }, 1, TH_ACCENT_PRIMARY);
+        }
         char label[BR_TITLE_LEN + 4];
         if (tb->title[0])
-            br_copy_n(label, sizeof(label), tb->title, (G.tab[i].w - 26) / 7);
+            br_copy_n(label, (int)sizeof(label), tb->title, (G.tab[i].w - 28) / 7);
         else
-            br_copy(label, sizeof(label), "New Tab");
-        text_draw(s, act ? font_bold() : font_ui(), G.tab[i].x + 8, G.tab[i].y + 5,
-                  label, act ? TH_TEXT_PRIMARY : TH_TEXT_SECONDARY);
-        if (st->hover == BR_HIT_TABX + i)
-            surface_rounded_fill(s, &G.tabx[i], 4, TH_BTN_HOVER);
-        text_draw(s, font_ui(), G.tabx[i].x + 3, G.tabx[i].y - 1, "x", TH_TEXT_MUTED);
+            br_copy(label, (int)sizeof(label), "New Tab");
+        text_draw_fit(s, act ? font_bold() : font_ui(), G.tab[i].x + 9, G.tab[i].y + 4,
+                      label, G.tab[i].w - 30, act ? TH_TEXT_PRIMARY : TH_TEXT_SECONDARY);
+        bool x_hov = (st->hover == BR_HIT_TABX + i);
+        if (x_hov)
+            surface_rounded_fill(s, &G.tabx[i], 4, br_mix(TH_SURFACE_ALT, TH_BTN_CLOSE, 26));
+        br_icon_close(s, &G.tabx[i], x_hov ? TH_BTN_CLOSE : TH_TEXT_MUTED);
     }
-    surface_rounded_fill(s, &G.b_newtab, 5,
-                         st->tab_count >= BR_MAX_TABS ? TH_SURFACE : TH_SURFACE_ALT);
-    text_draw(s, font_bold(), G.b_newtab.x + 7, G.b_newtab.y + 3, "+",
-              TH_ACCENT_PRIMARY);
+    bool nt_hov = (st->hover == BR_HIT_NEWTAB && st->tab_count < BR_MAX_TABS);
+    if (nt_hov)
+        surface_rounded_fill(s, &G.b_newtab, 6, br_mix(TH_SURFACE, TH_TEXT_PRIMARY, 10));
+    br_icon_plus(s, &G.b_newtab,
+                 st->tab_count >= BR_MAX_TABS ? TH_TEXT_MUTED : TH_TEXT_PRIMARY);
 
-    /* Toolbar row. */
+    /* Toolbar row with crisp integer vector icons. */
     surface_fill_rect(s, &G.toolbar, TH_SURFACE_ALT);
-    surface_fill_rect(s, &(rect_t){ c->x, G.toolbar.y + G.toolbar.h - 1, c->w, 1 },
+    surface_fill_rect(s, &(rect_t){ c->x, G.toolbar.y + G.toolbar.h - 1, c->w, 1 }, TH_BORDER);
+    bool can_back = (t && t->back_len > 0);
+    bool can_fwd  = (t && t->fwd_len > 0);
+    bool back_hov = (st->hover == BR_HIT_BACK);
+    bool fwd_hov  = (st->hover == BR_HIT_FWD);
+    bool rel_hov  = (st->hover == BR_HIT_RELOAD);
+    bool stop_hov = (st->hover == BR_HIT_STOP);
+    bool home_hov = (st->hover == BR_HIT_HOME);
+
+    br_btn(s, &G.b_back, back_hov, can_back);
+    br_icon_back(s, &G.b_back, can_back ? TH_TEXT_PRIMARY : TH_TEXT_MUTED);
+
+    br_btn(s, &G.b_fwd, fwd_hov, can_fwd);
+    br_icon_fwd(s, &G.b_fwd, can_fwd ? TH_TEXT_PRIMARY : TH_TEXT_MUTED);
+
+    br_btn(s, &G.b_reload, rel_hov, true);
+    color_t rel_bg = rel_hov ? br_mix(TH_SURFACE, TH_TEXT_PRIMARY, 10) : TH_SURFACE_ALT;
+    br_icon_reload(s, &G.b_reload, TH_TEXT_PRIMARY, rel_bg);
+
+    br_btn(s, &G.b_stop, stop_hov, true);
+    br_icon_stop(s, &G.b_stop, (t && t->loading) ? TH_BTN_CLOSE : TH_TEXT_MUTED);
+
+    br_btn(s, &G.b_home, home_hov, true);
+    br_icon_home(s, &G.b_home, home_hov ? TH_TEXT_PRIMARY : TH_TEXT_SECONDARY);
+
+    /* Calm omnibox URL/search bar with single 1px hairline border. */
+    bool addr_foc = st->addr.w.focused;
+    surface_rounded_fill(s, &G.b_addr, 8, TH_BG_DEEP);
+    surface_rounded_outline(s, &G.b_addr, 8,
+                            addr_foc ? TH_ACCENT_PRIMARY : TH_BORDER, 1);
+    color_t proto_col = TH_TEXT_MUTED;
+    const char *proto = br_proto_label(t ? t->url : "", &proto_col);
+    int pw = text_width(font_ui(), proto) + 12;
+    rect_t pill = rect_make(G.b_addr.x + 4, G.b_addr.y + 4, pw, G.b_addr.h - 8);
+    surface_rounded_fill(s, &pill, 5, TH_SURFACE_ALT);
+    text_draw(s, font_ui(), pill.x + 6, pill.y + (pill.h - 13) / 2, proto, proto_col);
+
+    rect_t inner_addr = rect_make(pill.x + pill.w + 4, G.b_addr.y + 3,
+                                  G.b_addr.w - (pill.w + 16), G.b_addr.h - 6);
+    if (inner_addr.w < 20) inner_addr.w = 20;
+    st->addr.w.r = inner_addr;
+    const char *u = wg_textfield_text(&st->addr);
+    text_draw_fit(s, font_mono(), inner_addr.x + 4,
+                  inner_addr.y + (inner_addr.h - 13) / 2,
+                  (u && u[0]) ? u : "Search DuckDuckGo or enter URL",
+                  inner_addr.w - 10,
+                  (u && u[0]) ? TH_TEXT_PRIMARY : TH_TEXT_MUTED);
+    if (addr_foc) {
+        int cw = text_width(font_mono(), u ? u : "");
+        int cx = inner_addr.x + 4 + cw;
+        if (cx > inner_addr.x + inner_addr.w - 4) cx = inner_addr.x + inner_addr.w - 4;
+        surface_fill_rect(s, &(rect_t){ cx, inner_addr.y + 3, 1, inner_addr.h - 6 },
+                          TH_ACCENT_PRIMARY);
+    }
+
+    /* Bookmarks bar/strip — calm flat items without nested borders. */
+    surface_fill_rect(s, &G.bookmarks, TH_SURFACE);
+    surface_fill_rect(s, &(rect_t){ c->x, G.bookmarks.y + G.bookmarks.h - 1, c->w, 1 },
                       TH_BORDER);
-    br_btn(s, &G.b_back, st->hover == BR_HIT_BACK, "<",
-           t && t->back_len > 0 ? TH_TEXT_PRIMARY : TH_TEXT_MUTED);
-    br_btn(s, &G.b_fwd, st->hover == BR_HIT_FWD, ">",
-           t && t->fwd_len > 0 ? TH_TEXT_PRIMARY : TH_TEXT_MUTED);
-    br_btn(s, &G.b_reload, st->hover == BR_HIT_RELOAD, NULL, TH_ACCENT_PRIMARY);
-    br_btn(s, &G.b_stop, st->hover == BR_HIT_STOP, NULL, TH_BTN_CLOSE);
-    br_icon_reload(s, &G.b_reload, TH_ACCENT_PRIMARY, TH_SURFACE_ALT);
-    br_icon_stop(s, &G.b_stop, TH_BTN_CLOSE);
+    for (int i = 0; i < BR_BOOKMARK_N; i++) {
+        if (G.bm[i].w <= 0) continue;
+        bool bm_hov = (st->hover == BR_HIT_BM + i);
+        bool bm_act = (t && strcmp(t->url, g_bookmarks[i].url) == 0);
+        if (bm_hov || bm_act) {
+            surface_rounded_fill(s, &G.bm[i], 6,
+                                 bm_act ? br_mix(TH_SURFACE, TH_ACCENT_PRIMARY, 16)
+                                        : TH_SURFACE_ALT);
+        }
+        text_draw(s, bm_act ? font_bold() : font_ui(),
+                  G.bm[i].x + 9, G.bm[i].y + (G.bm[i].h - 13) / 2,
+                  g_bookmarks[i].label,
+                  bm_act ? TH_TEXT_PRIMARY : (bm_hov ? TH_TEXT_PRIMARY : TH_TEXT_MUTED));
+    }
+    /* Proxy ON/OFF toggle pill (10.0.2.2:8088 HTTP-to-HTTPS proxy). */
+    {
+        bool prx_on = nsfetch_proxy_enabled();
+        bool prx_hov = (st->hover == BR_HIT_PROXY);
+        const char *plbl = prx_on ? "Proxy: ON" : "Proxy: OFF";
+        surface_rounded_fill(s, &G.b_proxy, 4,
+                             prx_on ? br_mix(TH_SURFACE, TH_ACCENT_PRIMARY, 28)
+                                    : (prx_hov ? TH_SURFACE_ALT : TH_SURFACE));
+        surface_rounded_outline(s, &G.b_proxy, 4,
+                                prx_on ? TH_ACCENT_PRIMARY : TH_BORDER, 1);
+        int plw = text_width(font_ui(), plbl);
+        text_draw(s, font_ui(),
+                  G.b_proxy.x + (G.b_proxy.w - plw) / 2,
+                  G.b_proxy.y + (G.b_proxy.h - 13) / 2,
+                  plbl, prx_on ? TH_TEXT_PRIMARY : TH_TEXT_MUTED);
+    }
 
-    st->addr.w.r = G.b_addr;
-    wg_paint(&st->addr.w, s);
-
-    /* Find row (View > Find in Page / Ctrl+F). */
+    /* Find row (Ctrl+F). */
     if (st->find_on) {
         surface_fill_rect(s, &G.find, TH_SURFACE_ALT);
-        surface_fill_rect(s, &(rect_t){ c->x, G.find.y + G.find.h - 1, c->w, 1 },
-                          TH_BORDER);
+        surface_fill_rect(s, &(rect_t){ c->x, G.find.y + G.find.h - 1, c->w, 1 }, TH_BORDER);
         st->find.w.r = G.b_find;
         wg_paint(&st->find.w, s);
         char cnt[32];
         if (st->find_count > 0)
             snprintf(cnt, sizeof(cnt), "%d matches", st->find_count);
         else
-            br_copy(cnt, sizeof(cnt), "no match");
+            br_copy(cnt, (int)sizeof(cnt), "no match");
         int cw = text_width(font_ui(), cnt);
         text_draw(s, font_ui(), G.b_findx.x - cw - 10, G.find.y + 8, cnt,
                   st->find_count > 0 ? TH_ACCENT_PRIMARY : TH_TEXT_MUTED);
         if (st->hover == BR_HIT_FINDX)
             surface_rounded_fill(s, &G.b_findx, 4, TH_BTN_HOVER);
-        text_draw(s, font_ui(), G.b_findx.x + 6, G.b_findx.y - 1, "x", TH_TEXT_MUTED);
+        text_draw(s, font_ui(), G.b_findx.x + 6, G.find.y + 5, "x", TH_TEXT_MUTED);
     }
 
     /* Viewport. */
@@ -713,14 +955,14 @@ static void browser_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
         ns_page_paint(t->page, s, &G.viewport, t->scroll_y);
     } else if (t) {
         const char *hint = (t->error && t->status[0]) ? t->status
-                          : "No page loaded - type a URL or a local path above";
+                          : "No page loaded - type a search query or URL above";
         int n = (G.viewport.w - 28) / 7;
         if (n < 8) n = 8;
         text_draw_n(s, font_ui(), G.viewport.x + 14, G.viewport.y + 14, hint, n,
                     TH_TEXT_MUTED);
     }
 
-    /* Scrollbar: size and position come from the page height. */
+    /* Scrollbar. */
     if (t && t->page && t->content_h > G.viewport.h) {
         surface_rounded_fill(s, &G.sb, BR_SCROLL_W / 2, TH_SURFACE_ALT);
         rect_t th = br_thumb(&G, t);
@@ -728,28 +970,32 @@ static void browser_paint(wm_window_t *w, surface_t *s, const rect_t *c) {
                              st->hover == BR_HIT_SB ? TH_ACCENT_PRIMARY : TH_BORDER);
     }
 
-    /* Status line. */
+    /* Status bar: hovered URL on left, integer scroll % and tab count on right. */
     surface_fill_rect(s, &G.status, TH_SURFACE_ALT);
     surface_fill_rect(s, &(rect_t){ c->x, G.status.y, c->w, 1 }, TH_BORDER);
     if (t) {
+        char right[64];
+        int smax = br_scroll_max(t, G.viewport.h);
+        int spct = (smax > 0) ? ((t->scroll_y * 100) / smax) : 0;
+        if (spct < 0) spct = 0;
+        if (spct > 100) spct = 100;
+        if (st->find_on && st->find_count > 0) {
+            snprintf(right, sizeof(right), "%d%% | %d matches | tab %d/%d",
+                     spct, st->find_count, st->active + 1, st->tab_count);
+        } else {
+            snprintf(right, sizeof(right), "%d%% | tab %d/%d",
+                     spct, st->active + 1, st->tab_count);
+        }
+        int rw = text_width(font_mono(), right);
+        text_draw(s, font_mono(), G.status.x + G.status.w - 10 - rw, G.status.y + 4,
+                  right, TH_TEXT_MUTED);
+
         const char *msg = t->loading ? "Loading..."
                         : (t->status[0] ? t->status : t->url);
-        color_t col = t->error ? TH_BTN_CLOSE
-                     : t->loading ? TH_TEXT_SECONDARY : TH_ACCENT_PRIMARY;
-        int n = (G.status.w - 20) / 7;
-        if (n < 8) n = 8;
-        text_draw_n(s, font_ui(), G.status.x + 10, G.status.y + 4, msg, n, col);
-
-        char right[48];
-        if (st->find_on && st->find_count > 0)
-            snprintf(right, sizeof(right), "%d matches - tab %d of %d",
-                     st->find_count, st->active + 1, st->tab_count);
-        else
-            snprintf(right, sizeof(right), "tab %d of %d", st->active + 1,
-                     st->tab_count);
-        text_draw(s, font_ui(), G.status.x + G.status.w - 10 -
-                  text_width(font_ui(), right), G.status.y + 4, right,
-                  TH_TEXT_MUTED);
+        color_t col = t->error ? TH_BTN_CLOSE : TH_TEXT_MUTED;
+        int max_lw = G.status.w - rw - 32;
+        if (max_lw > 24)
+            text_draw_fit(s, font_ui(), G.status.x + 10, G.status.y + 4, msg, max_lw, col);
     }
 }
 
@@ -767,7 +1013,7 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
     st->addr.w.r = G.b_addr;
     st->find.w.r = G.b_find;
 
-    /* Dragging the scroll thumb keeps working across moves and the release. */
+    /* Dragging the scroll thumb. */
     if (st->sb_drag && (e->type == EV_MOUSE_MOVE || e->type == EV_MOUSE_UP)) {
         if (t && t->page && t->content_h > G.viewport.h) {
             rect_t th = br_thumb(&G, t);
@@ -790,7 +1036,13 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
         int hit = br_hit(&G, e->x, e->y);
         bool dirty = (hit != st->hover);
         st->hover = hit;
-        if (hit == BR_HIT_PAGE && t && t->page) {
+        if (hit >= BR_HIT_BM && hit < BR_HIT_BM + BR_BOOKMARK_N && t) {
+            const char *want = g_bookmarks[hit - BR_HIT_BM].url;
+            if (strcmp(t->status, want) != 0) {
+                br_set_status(t, want);
+                dirty = true;
+            }
+        } else if (hit == BR_HIT_PAGE && t && t->page) {
             const char *href = ns_page_link_at(t->page, e->x - G.viewport.x,
                                                e->y - G.viewport.y + t->scroll_y);
             const char *want = (href && href[0]) ? href : t->url;
@@ -810,8 +1062,7 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
         if (!t || !t->page || !rect_contains_point(&G.viewport, e->x, e->y))
             return false;
         int delta = (e->scroll > 0) ? -BR_WHEEL_STEP : BR_WHEEL_STEP;
-        t->scroll_y = ns_page_scroll(t->page, delta);
-        if (t->scroll_y < 0) t->scroll_y = 0;
+        t->scroll_y += delta;
         br_tab_clamp(t, G.viewport.h);
         wm_invalidate(w);
         return true;
@@ -821,6 +1072,7 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
         int hit = br_hit(&G, e->x, e->y);
         st->addr.w.focused = false;
         st->find.w.focused = false;
+        if (t && t->page && hit != BR_HIT_PAGE) ns_page_form_blur(t->page);
 
         switch (hit) {
         case BR_HIT_BACK:
@@ -836,6 +1088,17 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
             return true;
         case BR_HIT_STOP:
             br_stop_load(t);
+            return true;
+        case BR_HIT_PROXY: {
+            bool on = !nsfetch_proxy_enabled();
+            nsfetch_set_proxy_enabled(on);
+            if (t) br_set_status(t, on ? "HTTPS proxy enabled (10.0.2.2:8088)"
+                                       : "HTTPS proxy disabled (direct HTTP only)");
+            wm_invalidate(w);
+            return true;
+        }
+        case BR_HIT_HOME:
+            br_go(w, st, t, BR_START_URL, true);
             return true;
         case BR_HIT_ADDR:
             st->addr.w.focused = true;
@@ -864,9 +1127,14 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
             break;
         }
 
+        if (hit >= BR_HIT_BM && hit < BR_HIT_BM + BR_BOOKMARK_N) {
+            br_go(w, st, t, g_bookmarks[hit - BR_HIT_BM].url, true);
+            return true;
+        }
         if (hit >= BR_HIT_TABX && hit < BR_HIT_TABX + BR_MAX_TABS) {
             br_tab_close(st, hit - BR_HIT_TABX);
             br_refresh_title(w, st);
+            br_addr_sync(st);
             wm_invalidate(w);
             return true;
         }
@@ -874,7 +1142,6 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
             int idx = hit - BR_HIT_TAB;
             if (idx < st->tab_count) {
                 st->active = idx;
-                if (t) t->scroll_y = 0;
                 br_refresh_title(w, st);
                 br_addr_sync(st);
             }
@@ -882,10 +1149,18 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
             return true;
         }
         if (hit == BR_HIT_PAGE && t && t->page) {
-            /* Link click: the render core hit-tests in page coordinates, so
-             * add the current scroll offset. */
-            const char *href = ns_page_link_at(t->page, e->x - G.viewport.x,
-                                               e->y - G.viewport.y + t->scroll_y);
+            int px = e->x - G.viewport.x;
+            int py = e->y - G.viewport.y + t->scroll_y;
+            char form_url[BR_URL_LEN];
+            if (ns_page_form_click(t->page, px, py, form_url, (int)sizeof(form_url))) {
+                if (form_url[0]) {
+                    br_go(w, st, t, form_url, true);
+                } else {
+                    wm_invalidate(w);
+                }
+                return true;
+            }
+            const char *href = ns_page_link_at(t->page, px, py);
             if (href && href[0]) {
                 br_go(w, st, t, href, true);
                 return true;
@@ -903,6 +1178,7 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
             case KEY_L:
                 st->addr.w.focused = true;
                 st->find.w.focused = false;
+                if (t && t->page) ns_page_form_blur(t->page);
                 wm_invalidate(w);
                 return true;
             case KEY_T:
@@ -930,6 +1206,7 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
                 return true;
             }
             if (e->ascii == '\r' || e->keycode == GUIKEY_ENTER) {
+                st->addr.w.focused = false;
                 br_go(w, st, t, wg_textfield_text(&st->addr), true);
                 return true;
             }
@@ -950,6 +1227,35 @@ static bool browser_event(wm_window_t *w, const gui_event_t *e) {
             }
             if (wg_event(&st->find.w, e)) {
                 br_find_run(st);
+                return true;
+            }
+        }
+
+        if (t && t->page && ns_page_form_active(t->page)) {
+            char form_url[BR_URL_LEN];
+            if (ns_page_form_key(t->page, e->keycode, e->ascii,
+                                 form_url, (int)sizeof(form_url))) {
+                if (form_url[0]) {
+                    br_go(w, st, t, form_url, true);
+                } else {
+                    wm_invalidate(w);
+                }
+                return true;
+            }
+        }
+
+        if (t && t->page && !st->addr.w.focused && !(st->find_on && st->find.w.focused)) {
+            int step = 0;
+            if (e->keycode == GUIKEY_DOWN) step = BR_WHEEL_STEP;
+            else if (e->keycode == GUIKEY_UP) step = -BR_WHEEL_STEP;
+            else if (e->keycode == GUIKEY_PGDN) step = G.viewport.h - 24;
+            else if (e->keycode == GUIKEY_PGUP) step = -(G.viewport.h - 24);
+            else if (e->keycode == GUIKEY_HOME) { t->scroll_y = 0; wm_invalidate(w); return true; }
+            else if (e->keycode == GUIKEY_END) { t->scroll_y = br_scroll_max(t, G.viewport.h); wm_invalidate(w); return true; }
+            if (step != 0) {
+                t->scroll_y += step;
+                br_tab_clamp(t, G.viewport.h);
+                wm_invalidate(w);
                 return true;
             }
         }
@@ -1075,8 +1381,6 @@ void app_open_browser(void) {
         return;
     }
 
-    /* The previous window is gone (the WM's close button runs no hook), so
-     * reclaim its tabs before taking a new state. */
     if (g_br) {
         br_state_free(g_br);
         g_br = NULL;
@@ -1084,19 +1388,17 @@ void app_open_browser(void) {
 
     br_win_t *st = kzalloc(sizeof(br_win_t));
     if (!st) return;
-    wm_window_t *w = wm_create("MyOS Browser", 120, 48, 640, 420);
+    wm_window_t *w = wm_create("MyOS Browser", 100, 42, 720, 480);
     if (!w) {
         kfree(st);
         return;
     }
 
-    /* The first parse happens before the first paint, so give the layout a
-     * sane width; the first paint re-flows when it differs. */
-    st->view_w = 560;
-    st->view_h = 420;
+    st->view_w = 680;
+    st->view_h = 340;
     st->hover = BR_HIT_NONE;
     wg_textfield_init(&st->addr, rect_make(0, 0, 1, 1),
-                      "Enter a URL or a local path", NULL, NULL);
+                      "Search DuckDuckGo or enter URL", NULL, NULL);
     wg_textfield_init(&st->find, rect_make(0, 0, 1, 1), "Find in page", NULL, NULL);
 
     g_br = st;
@@ -1124,7 +1426,8 @@ void app_open_browser_url(const char *url) {
 void app_browser_tick(void) {
     if (!br_alive(g_br_win) || !g_br) return;
     br_tab_t *t = br_tab(g_br);
-    if (!t || t->loading || strncmp(t->url, "about:", 6) != 0) return;
+    if (!t || t->loading || strncasecmp(t->url, "about:", 6) != 0) return;
+    if (t->page && ns_page_form_active(t->page)) return;
 
     char *buf = (char *)kmalloc(BR_FETCH_CAP);
     if (!buf) return;

@@ -63,6 +63,20 @@ enum {
     RLIMIT_TASKS,        /* concurrent processes */
     RLIMIT_NLIMITS
 };
+
+/* Real-time scheduling policies (POSIX) */
+#define SCHED_OTHER    0   /* Traditional time-sharing (MLFQ based) */
+#define SCHED_FIFO     1   /* First In First Out (real-time, no time slicing) */
+#define SCHED_RR       2   /* Round Robin (real-time, time-sliced) */
+#define SCHED_DEADLINE 6   /* Earliest Deadline First (hard real-time) */
+
+/* RT priority range: 1-99 (0 = invalid, 100+ = SCHED_OTHER) */
+#define RT_PRIORITY_MIN   1
+#define RT_PRIORITY_MAX   99
+
+/* Futex operations for consistency */
+#define FUTEX_WAIT   0
+#define FUTEX_WAKE   1
 #define SIGHUP     1
 #define SIGINT     2
 #define SIGQUIT    3

@@ -101,6 +101,31 @@
 #define OS_CMD_NOVAFS_STATUS  47
 #define OS_CMD_NOVAFS_FSCK    48
 #define OS_CMD_TTY_SIZE       49
+#define OS_CMD_DNS_SERVER     50
+#define OS_CMD_ARCHIVE_LIST   51
+#define OS_CMD_ARCHIVE_EXTRACT 52
+#define OS_CMD_ARCHIVE_CREATE 53
+#define OS_CMD_ARCHIVE_GZIP   54
+#define OS_CMD_ARCHIVE_GUNZIP 55
+#define OS_CMD_ARCHIVE_RLE    56
+#define OS_CMD_SERVER_STATUS   60  /* a1=char* out_buf, a2=len -> formats server/svc/httpd status */
+#define OS_CMD_SERVER_SVC_CTL  61  /* a1=const char* name, a2=op (0=status,1=start,2=stop,3=restart), a3=char* out_buf */
+#define OS_CMD_SERVER_MODE     62  /* a1=-1 get / 0 off / 1 on -> returns 0/1 */
+#define OS_CMD_HTTPD_CTL       63  /* a1=op (0=status,1=start,2=stop,3=port), a2=port, a3=char* out_buf */
+#define OS_CMD_NET_LISTENERS   64  /* a1=char* out_buf, a2=len -> ss/netstat output */
+#define OS_CMD_NET_PING        65  /* a1=uint32_t ip_be, a2=uint32_t* rtt_ms_out -> 0 ok, <0 err */
+#define OS_CMD_NET_HTTP_GET    66  /* a1=const char* url, a2=char* out_buf, a3=len -> bytes or <0 */
+#define OS_CMD_SYS_TOP         67  /* a1=char* out_buf, a2=len -> top snapshot */
+#define OS_CMD_SYS_STAT        68  /* a1=const char* path, a2=char* out_buf, a3=len -> stat output */
+#define OS_CMD_SYS_DF          69  /* a1=char* out_buf, a2=len -> df output */
+#define OS_CMD_SYS_MEMINFO_STR 70  /* a1=char* out_buf, a2=len -> free output */
+#define OS_CMD_SYS_3DINFO      71  /* a1=char* out_buf, a2=len -> 3dinfo output */
+
+typedef struct {
+    char    src[128];
+    char    dst[128];
+    int32_t format; /* ARCHIVE_FMT_* or 0=compress, 1=decompress for RLE */
+} os_archive_req_t;
 
 /* IPC/MYDP syscalls for cross-language integration */
 #define SYS_IPC_PORT_CREATE       70
@@ -197,6 +222,20 @@
 #define SYS_ELEVATE        184
 #define SYS_SANDBOX        185
 #define SYS_PERM_REQUEST   186
+
+/* Real-time scheduling syscalls (187-200) */
+#define SYS_SCHED_SETSCHEDULER  187
+#define SYS_SCHED_GETHSCHEDULER 188
+#define SYS_SCHED_SETATTRIBUTES 189
+#define SYS_SCHED_GETATTRIBUTES 190
+#define SYS_TIMER_CREATE        191
+#define SYS_TIMER_SETTIME       192
+#define SYS_TIMER_GETTIME       193
+#define SYS_TIMER_DELETE        194
+#define SYS_RT_PRIORITY_SET     195
+#define SYS_RT_PRIORITY_GET     196
+#define SYS_DEADLINE_INIT       197
+#define SYS_DEADLINE_CHECK      198
 
 #define SANDBOX_CAP_FS     (1U << 0)
 #define SANDBOX_CAP_NET    (1U << 1)

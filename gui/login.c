@@ -1,4 +1,5 @@
 #include "login.h"
+#include "myos_wallpaper_baked.h"
 #include "theme.h"
 #include "logo.h"
 #include "util.h"
@@ -14,6 +15,7 @@
 #include "../kernel/timer.h"
 #include "../kernel/storage.h"
 #include "../drivers/framebuffer.h"
+#include "../graphics/graphics.h"
 
 static auth_user_t users[AUTH_MAX_USERS];
 static int user_count = 0;
@@ -109,7 +111,7 @@ static uint32_t fade_start = 0;   /* ms timestamp of the fade-in         */
 
 /* (Re)entering the lock screen fades the card in over the wallpaper. */
 #define LOGIN_FADE_MS  220
-#define LOGIN_TINT     RGB(0x06, 0x09, 0x12)
+#define LOGIN_TINT     RGB(0x14, 0x14, 0x14)
 
 static char login_users[AUTH_MAX_USERS][AUTH_NAME_MAX];
 static int  login_user_count;
@@ -609,29 +611,42 @@ static void login_draw_static(uint32_t *dst, int dstride, int w, int h) {
     login_layout_t L;
     login_layout(&L, w, h);
 
-    rect_t card = L.card;
-    ui_render_panel(dst, dstride, &card);
+    /* Baked wallpaper.png background with a 48% dark scrim so the neutral
+     * login card and MYOS_LOGO_MD stay crisp and readable. */
+    myos_wp_render(dst, dstride, w, h, 48);
 
+    /* Crisp flat neutral login card (#161618 with 1px #2A2A2E border). */
+    rect_t card = L.card;
+    for (int y = card.y; y < card.y + card.h; y++) {
+        if (y < 0 || y >= h) continue;
+        uint32_t *row = dst + (size_t)y * (size_t)dstride;
+        for (int x = card.x; x < card.x + card.w; x++) {
+            if (x < 0 || x >= w) continue;
+            bool border = (y == card.y || y == card.y + card.h - 1 ||
+                           x == card.x || x == card.x + card.w - 1);
+            row[x] = border ? 0x2A2A2Eu : 0x161618u;
+        }
+    }
 
     int card_x = card.x, card_w = card.w, card_y = card.y;
     int logo_cx = card_x + card_w / 2;
     int logo_cy = card_y + 50;
-    logo_draw_buffer(dst, dstride, w, h, logo_cx, logo_cy, 58);
+    gfx_draw_app_icon(dst, dstride, w, h, logo_cx - 28, logo_cy - 28, 56, GFX_ICON_MYOS);
 
     const char *title = "Welcome to MyOS";
     int tw = text_width(font_bold(), title);
     draw_bb_text(dst, dstride, font_bold(), card_x + (card_w - tw) / 2, card_y + 86,
-                 w, h, title, RGB(0xF2, 0xF8, 0xFF));
+                 w, h, title, TH_TEXT_PRIMARY);
 
     const char *sub = "SYSTEM READY";
     int sw = text_width(font_ui(), sub);
     draw_bb_text(dst, dstride, font_ui(), card_x + (card_w - sw) / 2, card_y + 108,
-                 w, h, sub, RGB(0x9E, 0xC4, 0xFA));
+                 w, h, sub, TH_TEXT_SECONDARY);
 
     const char *sub2 = "Sign in to continue";
     int s2w = text_width(font_ui(), sub2);
     draw_bb_text(dst, dstride, font_ui(), card_x + (card_w - s2w) / 2, card_y + 126,
-                 w, h, sub2, RGB(0x76, 0x8E, 0xB0));
+                 w, h, sub2, TH_TEXT_DIM);
 }
 
 /* Composite the cached static screen onto the back buffer: straight per-row
@@ -728,7 +743,8 @@ void login_render(uint32_t *bb, int stride, int scr_w, int scr_h) {
          * already-composited frame, and the login scrim compounded until the
          * wallpaper went pure black on some boots. */
         uint32_t sig = desktop_wallpaper_epoch ^
-                       ((uint32_t)login_user_count * 2654435761u);
+                       ((uint32_t)login_user_count * 2654435761u) ^
+                       ((uint32_t)ui_theme_get_preset() * 0x9E3779B1u);
         if (!login_bg_valid || sig != login_bg_sig) {
             /* Start the cache from the pristine wallpaper, not from the back
              * buffer (which already carries last frame's composite, tint

@@ -19,6 +19,16 @@ static void copy_field(char *dst, size_t cap, const char *src) {
 
 void driver_register(const char *name, const char *category,
                      const char *status, const char *description) {
+    if (!name || !name[0]) return;
+    /* Update existing entry in place to avoid duplicate registrations */
+    for (int i = 0; i < g_driver_count; i++) {
+        if (strcmp(g_drivers[i].name, name) == 0) {
+            copy_field(g_drivers[i].category, sizeof(g_drivers[i].category), category);
+            copy_field(g_drivers[i].status, sizeof(g_drivers[i].status), status);
+            copy_field(g_drivers[i].description, sizeof(g_drivers[i].description), description);
+            return;
+        }
+    }
     if (g_driver_count >= DRIVER_MAX) return;
     myos_driver_info_t *d = &g_drivers[g_driver_count++];
     copy_field(d->name, sizeof(d->name), name);

@@ -1,6 +1,7 @@
 #include "ramfs.h"
 #include "vfs.h"
 #include "../kernel/heap.h"
+#include "../include/errno.h"
 #include "../lib/string.h"
 #include "../lib/printf.h"
 
@@ -78,6 +79,8 @@ vfs_node_t *ramfs_create_dir(vfs_node_t *parent, const char *name) {
     strcpy(rn->vfs.name, name);
     rn->vfs.flags = VFS_DIRECTORY;
     rn->vfs.finddir = ramfs_finddir;
+    rn->vfs.readdir = ramfs_readdir;
+    rn->vfs.mkdir = ramfs_mkdir;
     ramfs_add_child(parent, &rn->vfs);
     return &rn->vfs;
 }
@@ -87,6 +90,7 @@ vfs_node_t *ramfs_init(void) {
     strcpy(root->vfs.name, "/");
     root->vfs.flags = VFS_DIRECTORY;
     root->vfs.finddir = ramfs_finddir;
+    root->vfs.readdir = ramfs_readdir;
     root->children = NULL;
     root->next = NULL;
     root->parent = NULL;
@@ -106,4 +110,33 @@ int ramfs_create(const char *path, uint32_t mode) {
 vfs_node_t *ramfs_find(vfs_node_t *root, const char *path) {
     (void)root;
     return vfs_resolve_path(path);
+}
+
+vfs_node_t *ramfs_readdir(vfs_node_t *node, uint32_t index) {
+    ramfs_node_t *rn = (ramfs_node_t *)node;
+    if (!rn || !(rn->vfs.flags & VFS_DIRECTORY)) return NULL;
+    
+    ramfs_node_t *child = rn->children;
+    for (uint32_t i = 0; i < index && child; i++) {
+        child = child->next;
+    }
+    if (!child) return NULL;
+    
+    /* Return a copy of the vfs_node for reading child entry.
+     * We need to return a vfs_node_t* that can be used by VFS layer.
+     * The child's vfs structure contains the name and flags needed. */
+    return &child->vfs;
+}
+
+int ramfs_mkdir(vfs_node_t *node, const char *name, uint32_t mode) {
+    (void)mode;
+    if (!node || !(node->flags & VFS_DIRECTORY)) return -ENOTDIR;
+    
+    /* Check if entry already exists */
+    if (ramfs_finddir(node, name)) return -EEXIST;
+    
+    /* Create the directory node */
+    ramfs_node_t *child = (ramfs_node_t *)ramfs_create_dir(node, name);
+    if (!child) return -ENOMEM;
+    return 0;
 }

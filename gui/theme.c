@@ -1,77 +1,173 @@
 #include "theme.h"
+#include "input.h"
 #include "../drivers/framebuffer.h"
 #include "../lib/string.h"
 #include "../lib/printf.h"
 
 /* =========================================================================
- * Flat surface design system
+ * MyOS Flat Surface Design System
+ *
+ * Neutral Dark palette (default, preset 0) - restrained neutral OS tokens.
+ *   bg          #1E1E1E   surface    #242424   surface_alt #2E2E2E
+ *   hover       #353535   border     #3D3D3D
+ *   text        #ECECEC   text_muted #A0A0A0   text_dim    #707070
+ *   accent      #3584E4   (runtime overridable via ui_theme_set_accent)
+ *
+ * Clean Light palette (preset 1) - calm neutral warm gray + crisp white.
+ *   bg          #F6F5F4   surface    #FFFFFF  elevated #EBEAE8
+ *   border      #D3D2CF   text       #1E1E1E   #5E5C64
+ *
+ * Graphite Dark palette (preset 2) - monochrome neutral with graphite accent.
+ *   bg          #181818   surface    #202020  surface_alt #282828
+ *   hover       #323232   border     #3A3A3A
+ *   text        #EBEBEB   text_muted #9E9E9E   text_dim  #6E6E6E
+ *
+ * Slate Dark palette (preset 3) - quiet muted slate with desaturated accent.
+ *   bg          #1B1E23   surface    #22262C  surface_alt #2B3038
+ *   hover       #343A43   border     #3E4550
+ *   text        #EAEDF2   text_muted #9B9B9E   text_dim  #6D7480
  * ========================================================================= */
 
-/* Dark palette (default).
- *
- * Contrast against the darkest surface each token is drawn on:
- *   text/surface       14.2:1   text/alt          12.8:1
- *   text_muted/alt      6.1:1   accent/alt        4.6:1
- *   accent/bg           5.8:1   border/surface    1.7:1
- * Muted ink stays above 6:1 so secondary text never reads as a wash, the
- * border sits just under 1.7:1 so a 1px outline shows without biting into the
- * surface, and selection is the accent pulled toward the surface so selected
- * text keeps 4.6:1 on top of it. */
+/* Neutral Dark palette (default, preset 0) - restrained neutral OS tokens. */
 static const ui_theme_t theme_dark = {
-    .bg            = RGB(0x10, 0x14, 0x18),
-    .surface       = RGB(0x17, 0x1B, 0x22),
-    .surface_alt   = RGB(0x1F, 0x24, 0x2D),
-    .border        = RGB(0x38, 0x41, 0x4E),
-    .text          = RGB(0xE6, 0xE9, 0xEF),
-    .text_muted    = RGB(0x9A, 0xA3, 0xB2),
-    .accent        = RGB(0x4C, 0x8D, 0xFF),
-    .accent_hover  = RGB(0x6B, 0xA1, 0xFF),
-    .danger        = RGB(0xE5, 0x53, 0x4B),
-    .success       = RGB(0x3F, 0xB9, 0x50),
-    .warning       = RGB(0xD2, 0x99, 0x22),
-    .selection     = RGB(0x3A, 0x66, 0xB4),
-    .radius_window = 8,
-    .radius_control = 6,
-    .radius_pill   = 12
+    .bg             = RGB(0x1E, 0x1E, 0x1E),     /* Window/canvas bg: #1E1E1E */
+    .surface        = RGB(0x24, 0x24, 0x24),     /* Card/panel/window: #242424 */
+    .surface_alt    = RGB(0x2E, 0x2E, 0x2E),     /* Elevated/input: #2E2E2E */
+    .hover          = RGB(0x35, 0x35, 0x35),     /* Neutral hover: #353535 */
+    .border         = RGB(0x3D, 0x3D, 0x3D),     /* Hairline border: #3D3D3D */
+    .text           = RGB(0xEC, 0xEC, 0xEC),     /* Primary text: #ECECEC */
+    .text_muted     = RGB(0xA0, 0xA0, 0xA0),     /* Secondary text: #A0A0A0 */
+    .text_dim       = RGB(0x70, 0x70, 0x70),     /* Tertiary text: #707070 */
+    .accent         = RGB(0x35, 0x84, 0xE4),     /* Restrained accent: #3584E4 */
+    .accent_hover   = RGB(0x2A, 0x6E, 0xC2),     /* Accent hover: #2A6EC2 */
+    .danger         = RGB(0xC0, 0x1C, 0x28),     /* Semantic red */
+    .success        = RGB(0x2E, 0xC2, 0x7E),     /* Semantic green */
+    .warning        = RGB(0xE5, 0xA5, 0x0A),     /* Semantic amber */
+    .selection      = RGB(0x35, 0x84, 0xE4),     /* Selection matches accent */
+    .radius_window  = 8,
+    .radius_control = 4,
+    .radius_pill    = 6
 };
 
-/* Light palette.
- *
- *   text/surface      16.6:1   text/alt       15.3:1
- *   text_muted/alt     5.6:1   accent/surface  5.1:1
- *   accent/bg          4.5:1   border/surface  1.6:1
- * The border is darker than the dark palette's because a light surface has to
- * hold its 1px outline against the canvas, and selection is the accent pulled
- * toward white at a smaller weight so selected text keeps 4.6:1. */
+/* Clean Light palette (preset 1) - calm neutral warm gray + crisp white. */
 static const ui_theme_t theme_light = {
-    .bg            = RGB(0xED, 0xEF, 0xF3),
-    .surface       = RGB(0xFF, 0xFF, 0xFF),
-    .surface_alt   = RGB(0xF4, 0xF6, 0xF9),
-    .border        = RGB(0xC8, 0xD0, 0xDA),
-    .text          = RGB(0x1B, 0x1F, 0x24),
-    .text_muted    = RGB(0x5A, 0x64, 0x70),
-    .accent        = RGB(0x0B, 0x5F, 0xFF),
-    .accent_hover  = RGB(0x2E, 0x77, 0xFF),
-    .danger        = RGB(0xC6, 0x36, 0x2E),
-    .success       = RGB(0x15, 0x7F, 0x3D),
-    .warning       = RGB(0x9A, 0x67, 0x00),
-    .selection     = RGB(0x41, 0x82, 0xFF),
-    .radius_window = 8,
-    .radius_control = 6,
-    .radius_pill   = 12
+    .bg             = RGB(0xF6, 0xF5, 0xF4),     /* Canvas: #F6F5F4 */
+    .surface        = RGB(0xFF, 0xFF, 0xFF),     /* Surface: #FFFFFF */
+    .surface_alt    = RGB(0xEB, 0xEA, 0xE8),     /* Elevated/input: #EBEAE8 */
+    .hover          = RGB(0xE1, 0xDF, 0xDD),     /* Hover: #E1DFDD */
+    .border         = RGB(0xD3, 0xD2, 0xCF),     /* Hairline border: #D3D2CF */
+    .text           = RGB(0x1E, 0x1E, 0x1E),     /* Primary text: #1E1E1E */
+    .text_muted     = RGB(0x5E, 0x5C, 0x64),     /* Secondary text: #5E5C64 */
+    .text_dim       = RGB(0x88, 0x86, 0x8C),     /* Tertiary text: #88868C */
+    .accent         = RGB(0x35, 0x84, 0xE4),     /* Accent: #3584E4 */
+    .accent_hover   = RGB(0x26, 0x6F, 0xC8),     /* Accent hover: #266FC8 */
+    .danger         = RGB(0xC0, 0x1C, 0x28),
+    .success        = RGB(0x26, 0xA2, 0x69),
+    .warning        = RGB(0xE5, 0xA5, 0x0A),
+    .selection      = RGB(0x35, 0x84, 0xE4),
+    .radius_window  = 8,
+    .radius_control = 4,
+    .radius_pill    = 6
+};
+
+/* Graphite Dark palette (preset 2) - monochrome neutral with graphite accent. */
+static const ui_theme_t theme_graphite = {
+    .bg             = RGB(0x18, 0x18, 0x18),
+    .surface        = RGB(0x20, 0x20, 0x20),
+    .surface_alt    = RGB(0x28, 0x28, 0x28),
+    .hover          = RGB(0x32, 0x32, 0x32),
+    .border         = RGB(0x3A, 0x3A, 0x3A),
+    .text           = RGB(0xEB, 0xEB, 0xEB),
+    .text_muted     = RGB(0x9E, 0x9E, 0x9E),
+    .text_dim       = RGB(0x6E, 0x6E, 0x6E),
+    .accent         = RGB(0x6E, 0x76, 0x81),
+    .accent_hover   = RGB(0x5A, 0x62, 0x6C),
+    .danger         = RGB(0xC0, 0x1C, 0x28),
+    .success        = RGB(0x2E, 0xC2, 0x7E),
+    .warning        = RGB(0xE5, 0xA5, 0x0A),
+    .selection      = RGB(0x6E, 0x76, 0x81),
+    .radius_window  = 8,
+    .radius_control = 4,
+    .radius_pill    = 6
+};
+
+/* Slate Dark palette (preset 3) - quiet muted slate with desaturated accent. */
+static const ui_theme_t theme_slate = {
+    .bg             = RGB(0x1B, 0x1E, 0x23),
+    .surface        = RGB(0x22, 0x26, 0x2C),
+    .surface_alt    = RGB(0x2B, 0x30, 0x38),
+    .hover          = RGB(0x34, 0x3A, 0x43),
+    .border         = RGB(0x3E, 0x45, 0x50),
+    .text           = RGB(0xEA, 0xED, 0xF2),
+    .text_muted     = RGB(0x9B, 0xA2, 0xAE),
+    .text_dim       = RGB(0x6D, 0x74, 0x80),
+    .accent         = RGB(0x5A, 0x82, 0xB0),
+    .accent_hover   = RGB(0x4B, 0x6F, 0x98),
+    .danger         = RGB(0xC0, 0x1C, 0x28),
+    .success        = RGB(0x2E, 0xC2, 0x7E),
+    .warning        = RGB(0xE5, 0xA5, 0x0A),
+    .selection      = RGB(0x5A, 0x82, 0xB0),
+    .radius_window  = 8,
+    .radius_control = 4,
+    .radius_pill    = 6
 };
 
 ui_theme_t ui_theme;
 bool       ui_theme_dark = true;
+static int     g_theme_preset = 0;
+static bool    g_accent_custom = false;
+static color_t g_accent_col;
+static color_t g_accent_hover;
 
 void ui_theme_init(void) {
     ui_theme = theme_dark;
     ui_theme_dark = true;
+    g_theme_preset = 0;
+    g_accent_custom = false;
+}
+
+void ui_theme_set_preset(int preset) {
+    if (preset < 0 || preset > 3) preset = 0;
+    g_theme_preset = preset;
+    if (preset == 1) {
+        ui_theme = theme_light;
+        ui_theme_dark = false;
+    } else if (preset == 2) {
+        ui_theme = theme_graphite;
+        ui_theme_dark = true;
+    } else if (preset == 3) {
+        ui_theme = theme_slate;
+        ui_theme_dark = true;
+    } else {
+        ui_theme = theme_dark;
+        ui_theme_dark = true;
+    }
+    if (g_accent_custom) {
+        ui_theme.accent = g_accent_col;
+        ui_theme.accent_hover = g_accent_hover;
+        ui_theme.selection = g_accent_col;
+    }
+}
+
+int ui_theme_get_preset(void) {
+    return g_theme_preset;
 }
 
 void ui_theme_set_dark(bool dark) {
-    ui_theme = dark ? theme_dark : theme_light;
-    ui_theme_dark = dark;
+    ui_theme_set_preset(dark ? 0 : 1);
+}
+
+void ui_theme_set_accent(color_t accent, color_t hover) {
+    g_accent_custom = true;
+    g_accent_col = accent;
+    g_accent_hover = hover;
+    ui_theme.accent = accent;
+    ui_theme.accent_hover = hover;
+    ui_theme.selection = accent;
+}
+
+color_t ui_theme_get_accent(void) {
+    return ui_theme.accent;
 }
 
 bool ui_theme_is_dark(void) {
@@ -109,22 +205,20 @@ static color_t th_on(color_t bg) {
     return y < 138 ? RGB(0xF4, 0xF7, 0xFB) : RGB(0x11, 0x15, 0x1A);
 }
 
-/* Control fills. Hover steps the surface toward the palette's ink, which reads
- * as a lift on the dark theme and as a shade on the light one; active wears
- * the accent, as the flat language prescribes. */
+/* Control fills: neutral hover token (#353535 dark / #E1DFDD light);
+ * active wears the accent, as the flat language prescribes. */
 static color_t th_control_fill(bool hover, bool active) {
     if (active) return ui_theme.accent;
-    if (hover) return th_mix(ui_theme.surface, ui_theme.text,
-                             ui_theme_dark ? 14 : 8);
-    return ui_theme.surface;
+    if (hover) return ui_theme.hover;
+    return ui_theme.surface_alt;
 }
 
-/* Control borders: a plain outline at rest, one step closer to the ink on
+/* Control borders: a plain hairline outline at rest, slightly lifted on
  * hover, the accent's darker rim under an accent fill. */
 static color_t th_control_edge(bool hover, bool active) {
     if (active) return ui_theme.accent_hover;
     if (hover) return th_mix(ui_theme.border, ui_theme.text,
-                             ui_theme_dark ? 18 : 22);
+                             ui_theme_dark ? 22 : 28);
     return ui_theme.border;
 }
 
@@ -143,11 +237,7 @@ static color_t th_disabled_ink(void) {
                   ui_theme_dark ? 160 : 110);
 }
 
-/* Inner edge of a focus ring on the accent: the accent pulled toward the
- * palette ink, so the ring keeps its 1px edge on both themes. */
-static color_t th_accent_rim(color_t accent) {
-    return th_mix(accent, ui_theme.text, 48);
-}
+/* Inner edge of a focus ring helper removed if unused. */
 
 /* =========================================================================
  * Anti-aliased primitives on the back buffer
@@ -161,7 +251,9 @@ static void scr_bounds(int *w, int *h) {
 
 static void ui_blend(uint32_t *bb, int stride, int x, int y, color_t c,
                      int alpha, int scr_w, int scr_h) {
+    if (!bb || stride <= 0 || scr_w <= 0 || scr_h <= 0) return;
     if (x < 0 || y < 0 || x >= scr_w || y >= scr_h || alpha <= 0) return;
+    if (x >= stride) return;
     if (alpha >= 255) {
         bb[(size_t)y * (size_t)stride + x] = c;
         return;
@@ -179,27 +271,18 @@ static void ui_blend(uint32_t *bb, int stride, int x, int y, color_t c,
 static void ui_fill_rect_aa(uint32_t *bb, int stride, const rect_t *r_orig,
                             color_t c, int alpha, int scr_w, int scr_h) {
     if (!bb || !r_orig || r_orig->w <= 0 || r_orig->h <= 0) return;
-    /* Copy rect so we can safely clip without modifying the caller's data. */
-    rect_t r = *r_orig;
-    /* Validate that the rectangle stays within the visible surface bounds.
-     * Without this, x1/y1 can exceed scr_w/scr_h, causing y*stride to overflow
-     * the backbuffer and trigger a kernel page fault on row[x] access. */
-    if (r.x < 0) r.x = 0;
-    if (r.y < 0) r.y = 0;
-    /* Far edge without forming r->x + r->w: a rect with a garbage origin
-     * can wrap the sum and slip past the naive comparison. */
-    int x0 = r.x;
-    int y0 = r.y;
-    int x1 = (r.w <= 0 || x0 > scr_w - r.w) ? scr_w : r.x + r.w;
-    int y1 = (r.h <= 0 || y0 > scr_h - r.h) ? scr_h : r.y + r.h;
-    if (x1 < x0) x1 = x0;
-    if (y1 < y0) y1 = y0;
+    if (stride <= 0 || scr_w <= 0 || scr_h <= 0 || alpha <= 0) return;
+    int x0 = r_orig->x;
+    int y0 = r_orig->y;
+    int x1 = x0 + r_orig->w;
+    int y1 = y0 + r_orig->h;
+    int max_w = scr_w < stride ? scr_w : stride;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > max_w) x1 = max_w;
+    if (y1 > scr_h) y1 = scr_h;
     if (x0 >= x1 || y0 >= y1) return;
     for (int y = y0; y < y1; y++) {
-        /* Additional safety: ensure row offset stays within plausible framebuffer range.
-         * If stride * y exceeds reasonable bounds, skip this row to prevent
-         * out-of-bounds write that kills the kernel. */
-        if (y >= scr_h || stride <= 0) break;
         uint32_t *row = bb + (size_t)y * (size_t)stride;
         for (int x = x0; x < x1; x++) {
             if (alpha >= 255) row[x] = c;
@@ -227,11 +310,15 @@ static void ui_round_rect_aa(uint32_t *bb, int stride, const rect_t *r,
         ui_fill_rect_aa(bb, stride, r, c, alpha, scr_w, scr_h);
         return;
     }
-    ui_fill_rect_aa(bb, stride, r, c, alpha, scr_w, scr_h);
+    rect_t mid = { r->x, r->y + radius, r->w, r->h - radius * 2 };
+    ui_fill_rect_aa(bb, stride, &mid, c, alpha, scr_w, scr_h);
+    rect_t top = { r->x + radius, r->y, r->w - radius * 2, radius };
+    ui_fill_rect_aa(bb, stride, &top, c, alpha, scr_w, scr_h);
+    rect_t bot = { r->x + radius, r->y + r->h - radius, r->w - radius * 2, radius };
+    ui_fill_rect_aa(bb, stride, &bot, c, alpha, scr_w, scr_h);
 
-    /* 4x subpixel corner antialiasing */
-    int r4 = radius * 4;
-    int r4_sq = r4 * r4;
+    int rq4 = radius * 4;
+    int r2 = rq4 * rq4;
     int corners[4][2] = {
         { r->x + radius, r->y + radius },
         { r->x + r->w - radius - 1, r->y + radius },
@@ -248,12 +335,17 @@ static void ui_round_rect_aa(uint32_t *bb, int stride, const rect_t *r,
                 int sx = (px - cx) * 4;
                 int sy = (py - cy) * 4;
                 int cov = 0;
-                if ((sx + 1) * (sx + 1) + (sy + 1) * (sy + 1) <= r4_sq) cov++;
-                if ((sx + 3) * (sx + 3) + (sy + 1) * (sy + 1) <= r4_sq) cov++;
-                if ((sx + 1) * (sx + 1) + (sy + 3) * (sy + 3) <= r4_sq) cov++;
-                if ((sx + 3) * (sx + 3) + (sy + 3) * (sy + 3) <= r4_sq) cov++;
-                if (cov == 0) continue;
-                ui_blend(bb, stride, px, py, c, (alpha * cov) / 4, scr_w, scr_h);
+                for (int oy = -3; oy <= 3; oy += 2) {
+                    int syq = sy + oy;
+                    for (int ox = -3; ox <= 3; ox += 2) {
+                        int sxq = sx + ox;
+                        if (sxq * sxq + syq * syq <= r2) cov++;
+                    }
+                }
+                if (cov > 0) {
+                    int a = (alpha * cov) / 16;
+                    ui_blend(bb, stride, px, py, c, a, scr_w, scr_h);
+                }
             }
         }
     }
@@ -306,19 +398,6 @@ static void ui_round_outline_aa(uint32_t *bb, int stride, const rect_t *r,
     }
 }
 
-/* --- Distance-weighted ring band (soft shadow pass) ---------------------
- *
- * ui_round_outline_aa strokes a band with one flat alpha, which is right for a
- * 1px border and wrong for a stacked shadow: each band then shows a hard outer
- * step, and the stack reads as visible stripes. This variant weights alpha
- * across the band by distance from the stroke's inner edge (nearest the shape
- * = brightest) and samples the corners with the same ramp, so a stack of bands
- * sums to a smooth gradient instead of a staircase.
- * ------------------------------------------------------------------------ */
-
-/* Alpha floor at the band's outer edge, as a fraction of 255. The fade stays
- * small and below the per-band alpha drop the caller's stack applies (~11% per
- * 2px at the outermost ring), so composite falloff never reverses direction. */
 #define TH_BAND_FADE 236
 static int th_band_alpha(int alpha, int t, int thickness) {
     if (thickness <= 1) return alpha;
@@ -337,7 +416,6 @@ static void ui_round_ring_aa(uint32_t *bb, int stride, const rect_t *r,
         return;
     }
 
-    /* Straight edge bands, one pass per row. */
     for (int t = 0; t < thickness; t++) {
         int a = th_band_alpha(alpha, t, thickness);
         if (a <= 0) continue;
@@ -351,9 +429,6 @@ static void ui_round_ring_aa(uint32_t *bb, int stride, const rect_t *r,
         ui_fill_rect_aa(bb, stride, &rgt, c, a, scr_w, scr_h);
     }
 
-    /* Corner annuli, 4x4 subpixel sampled, with the ramp scaled by how far a
-     * pixel sits from the shape's arc. The annulus tests are cheap; only
-     * straddling pixels pay for the sampling. */
     int ri = radius - thickness;
     int rq4 = radius * 4;
     int riq4 = ri * 4;
@@ -379,8 +454,8 @@ static void ui_round_ring_aa(uint32_t *bb, int stride, const rect_t *r,
                 int ax = sx < 0 ? -sx : sx, ay = sy < 0 ? -sy : sy;
                 int near = (ax - 2) * (ax - 2) + (ay - 2) * (ay - 2);
                 int far  = (ax + 2) * (ax + 2) + (ay + 2) * (ay + 2);
-                if (far > o_sq) continue;              /* pixel misses the ring */
-                if (ri > 0 && near <= i_sq) continue;  /* pixel is interior    */
+                if (far > o_sq) continue;
+                if (ri > 0 && near <= i_sq) continue;
                 int cov = 0;
                 for (int oy = -3; oy <= 3; oy += 2) {
                     int syq = sy + oy;
@@ -393,9 +468,6 @@ static void ui_round_ring_aa(uint32_t *bb, int stride, const rect_t *r,
                     }
                 }
                 if (cov == 0) continue;
-                /* Radial ramp: brightest where the band meets the shape arc,
-                 * using the same tail (TH_BAND_FADE) as the straight edges so
-                 * the corner falloff matches the rest of the ring. */
                 int frac = (sx * sx + sy * sy - i_sq) * 256 / band;
                 if (frac < 0) frac = 0;
                 if (frac > 256) frac = 256;
@@ -411,26 +483,11 @@ static void ui_bb_text(uint32_t *bb, int stride, const baked_font_t *font,
     text_draw_bb(bb, stride, font, tx, ty, s, text_color);
 }
 
-/* =========================================================================
- * Ambient shadows
- * ========================================================================= */
-
-/* Shadow strength is theme-tuned (th_shadow_peak) and decays with square
- * distance, which is what makes wide panels look lit rather than stamped. Dark
- * surfaces sit close to the desktop canvas, so they need a deeper shadow to
- * separate at all; light surfaces separate on contrast alone and get a tighter,
- * softer one. */
-static int th_shadow_peak(void) {
-    return ui_theme_dark ? 118 : 84;
-}
-
 void ui_bb_ring(uint32_t *bb, int stride, const rect_t *r, int radius,
                 color_t c, int thickness, int alpha) {
     if (!bb || !r) return;
     int scr_w, scr_h;
     scr_bounds(&scr_w, &scr_h);
-    /* Thickness 1 is a plain stroke (borders, focus rings); above that the
-     * distance-weighted pass keeps stacked bands smooth. */
     if (thickness > 1) {
         ui_round_ring_aa(bb, stride, r, radius, c, thickness, alpha, scr_w, scr_h);
         return;
@@ -438,31 +495,7 @@ void ui_bb_ring(uint32_t *bb, int stride, const rect_t *r, int radius,
     ui_round_outline_aa(bb, stride, r, radius, c, thickness, alpha, scr_w, scr_h);
 }
 
-/* Ambient shadow: a stack of thin rings just outside the rect, whose alpha
- * falls off with distance from the shape. Each ring is only a band (never a
- * filled rect), so the cost is proportional to the perimeter, and because a
- * lower ring's ink bleeds a pixel or two past its band, consecutive rings sum
- * to a continuous ramp instead of a set of hard edges.
- *
- * Only the bands themselves pass through a blend — the interior is overpainted
- * opaque by the caller right after — so this is cheap even on the top bar,
- * which runs every frame. */
 #define TH_SHADOW_BANDS 5
-
-void ui_drop_shadow(uint32_t *bb, int stride, const rect_t *r, int radius) {
-    if (!bb || !r) return;
-    int peak = th_shadow_peak();
-    /* Slight downward bias: light from above, panel floating over the canvas. */
-    for (int i = 0; i < TH_SHADOW_BANDS; i++) {
-        int d = 2 + i * 2;                       /* distance from the shape */
-        int a = peak * (TH_SHADOW_BANDS - i) / (TH_SHADOW_BANDS + 1);
-        if (a <= 0) continue;
-        /* Ring `d` covers the band [d - 2, d]: stroke 2px inside the rect that
-         * has been inflated by d, and let the pass fade the band's outer row. */
-        rect_t band = { r->x - d, r->y - d + 3, r->w + 2 * d, r->h + 2 * d };
-        ui_bb_ring(bb, stride, &band, radius + d, RGB(0, 0, 0), 2, a);
-    }
-}
 
 /* =========================================================================
  * Public flat-surface renderers
@@ -612,7 +645,7 @@ void ui_surface_button(surface_t *s, const rect_t *r,
                        const char *label, const baked_font_t *font,
                        bool hover, bool active, color_t text_color) {
     if (!s || !r) return;
-    color_t fill = active ? ui_theme.accent : (hover ? th_control_fill(true, false) : ui_theme.surface);
+    color_t fill = active ? ui_theme.accent : (hover ? th_control_fill(true, false) : ui_theme.surface_alt);
     color_t edge = active ? ui_theme.accent_hover : (hover ? th_control_edge(true, false) : ui_theme.border);
     surface_rounded_fill(s, r, ui_theme.radius_control, fill);
     surface_rounded_outline(s, r, ui_theme.radius_control, edge, 1);
@@ -673,7 +706,7 @@ void ui_surface_textfield_focus(surface_t *s, const rect_t *r,
                             th_mix(ui_theme.accent, ui_theme.surface, 96), 1);
 }
 
-/* --- Additive flat-surface helpers -------------------------------------- */
+/* --- Additive flat-surface helpers --- */
 
 /* 1px accent focus ring. Stroked two pixels outside the target rect (and with
  * a matching radius bump) so it never sits on top of the control's own border. */
@@ -687,9 +720,8 @@ void ui_focus_ring(uint32_t *bb, int stride, const rect_t *r, int radius,
     ui_round_outline_aa(bb, stride, &ring, radius + 2, c, 1, 255, scr_w, scr_h);
 }
 
-/* Accent pill with a centered label. Flat on purpose: solid accent fill, no
- * shadow, no gradient. Ink is picked for contrast against the accent so any
- * accent colour (the caller may pass a semantic colour) still reads. */
+/* Accent pill with a centered label. Flat and calm: solid fill, no heavy rim,
+ * no shadow. Ink is picked for contrast against the accent. */
 void ui_render_badge(uint32_t *bb, int stride, const rect_t *r,
                      const char *label, color_t accent) {
     if (!bb || !r || !label || r->w <= 0 || r->h <= 0) return;
@@ -699,10 +731,6 @@ void ui_render_badge(uint32_t *bb, int stride, const rect_t *r,
     if (rad * 2 > r->w) rad = r->w / 2;
     if (rad * 2 > r->h) rad = r->h / 2;
     ui_round_rect_aa(bb, stride, r, rad, accent, 255, scr_w, scr_h);
-    /* Rim: accent pulled toward the palette ink, so the pill keeps an edge on
-     * the light theme too without adding a second colour. */
-    ui_round_outline_aa(bb, stride, r, rad, th_accent_rim(accent), 1, 255,
-                        scr_w, scr_h);
     if (!font_bold()) return;
     int lw = text_width(font_bold(), label);
     int lx = r->x + (r->w - lw) / 2;
@@ -711,14 +739,52 @@ void ui_render_badge(uint32_t *bb, int stride, const rect_t *r,
 }
 
 /* =========================================================================
- * VGA palette + DPI scaling (unchanged)
+ * Ambient shadows
  * ========================================================================= */
 
-/* VGA colour indices, matching the kernel vga_color_t enum.
- * Keep this in sync with kernel/vtty.h's vga_color_t enum. */
+static int th_shadow_peak(void) {
+    return ui_theme_dark ? 96 : 56;
+}
+
+void ui_drop_shadow(uint32_t *bb, int stride, const rect_t *r, int radius) {
+    if (!bb || !r) return;
+    int peak = th_shadow_peak();
+    /* Slight downward bias: light from above, panel floating over the canvas. */
+    for (int i = 0; i < TH_SHADOW_BANDS; i++) {
+        int d = 2 + i * 2;                       /* distance from the shape */
+        int a = peak * (TH_SHADOW_BANDS - i) / (TH_SHADOW_BANDS + 1);
+        if (a <= 0) continue;
+        /* Ring `d` covers the band [d - 2, d]: stroke 2px inside the rect that
+         * has been inflated by d, and let the pass fade the band's outer row. */
+        rect_t band = { r->x - d, r->y - d + 3, r->w + 2 * d, r->h + 2 * d };
+        ui_bb_ring(bb, stride, &band, radius + d, RGB(0, 0, 0), 2, a);
+    }
+}
+
+/* =========================================================================
+ * Power management tokens and tokens
+ * ========================================================================= */
+
+/* Simulated battery toggle for UI preview (keeps [UI Preview] label visible). */
+extern bool g_ui_battery_simulation_enabled;
+
+/* --- Power tokens: replaced raw "no PNP0C0A" with AC Power --- */
+
+#define POWER_SOURCE_AC      "AC Power"
+#define POWER_SOURCE_UNKNOWN "Unknown"
+#define POWER_DETAIL_PNP0C0A "PNP0C0A detail"
+
+/* --- Power Manager tokens --- */
+
+void power_manager_tick(void);
+void power_manager_set_battery_simulation(bool enabled);
+
+/* =========================================================================
+ * VGA palette + DPI scaling
+ * ========================================================================= */
+
 #define VGA_COLOR_COUNT 16
 
-/* The 16 ANSI colours as 0x00RRGGBB, matching what the vty cells reference. */
 const color_t vga_to_rgb[16] = {
     RGB(0x1A, 0x1A, 0x1A),  /* 0 black          */
     RGB(0xE0, 0x4F, 0x5F),  /* 1 red            */
@@ -757,12 +823,156 @@ int theme_scale(int px) {
 color_t vga_color_rgb(int idx, bool bright) {
     if (idx < 0 || idx >= VGA_COLOR_COUNT) idx = 0;
     if (bright) {
-        /* Use the bright variant: indices 8-15 */
         if (idx < 8) idx = 8;
         return vga_to_rgb[idx];
     } else {
-        /* Use the normal variant: indices 0-7 */
         if (idx >= 8) idx = 0;
         return vga_to_rgb[idx];
     }
 }
+
+/* =========================================================================
+ * Reusable Integer-Only Scrollbar (wheel, thumb drag, track click, keys)
+ * ========================================================================= */
+
+#define SB_BTN_H   12
+#define SB_MIN_TH  24
+
+static void sb_thumb_geom(const rect_t *track, const ui_scrollbar_t *sb,
+                          int *ty, int *th) {
+    int inner_y = track->y + SB_BTN_H;
+    int inner_h = track->h - SB_BTN_H * 2;
+    if (inner_h < 8) { *ty = track->y; *th = track->h; return; }
+    if (sb->content_h <= sb->view_h || sb->content_h <= 0) {
+        *ty = inner_y;
+        *th = inner_h;
+        return;
+    }
+    int h = (int)(((int64_t)inner_h * sb->view_h) / sb->content_h);
+    if (h < SB_MIN_TH) h = SB_MIN_TH;
+    if (h > inner_h) h = inner_h;
+    int max_scroll = sb->content_h - sb->view_h;
+    int avail = inner_h - h;
+    int y = inner_y;
+    if (max_scroll > 0 && avail > 0) {
+        y += (int)(((int64_t)avail * sb->scroll_y) / max_scroll);
+    }
+    *ty = y;
+    *th = h;
+}
+
+void ui_scrollbar_clamp(ui_scrollbar_t *sb) {
+    if (!sb) return;
+    int max_scroll = sb->content_h - sb->view_h;
+    if (max_scroll < 0) max_scroll = 0;
+    if (sb->scroll_y < 0) sb->scroll_y = 0;
+    if (sb->scroll_y > max_scroll) sb->scroll_y = max_scroll;
+}
+
+void ui_scrollbar_draw(surface_t *s, const rect_t *track, const ui_scrollbar_t *sb) {
+    if (!s || !track || !sb || track->w < 6 || track->h < 20) return;
+    bool can_scroll = (sb->content_h > sb->view_h);
+    surface_rounded_fill(s, track, 3, ui_theme.surface);
+    surface_rounded_outline(s, track, 3, ui_theme.border, 1);
+
+    /* Subtle up/down step button caps */
+    rect_t b_up = { track->x + 1, track->y + 1, track->w - 2, SB_BTN_H - 1 };
+    rect_t b_dn = { track->x + 1, track->y + track->h - SB_BTN_H, track->w - 2, SB_BTN_H - 1 };
+    surface_fill_rect(s, &b_up, ui_theme.surface_alt);
+    surface_fill_rect(s, &b_dn, ui_theme.surface_alt);
+
+    if (!can_scroll) return;
+    int ty = 0, th = 0;
+    sb_thumb_geom(track, sb, &ty, &th);
+    rect_t thumb = { track->x + 2, ty, track->w - 4, th };
+    color_t tcol = sb->dragging ? ui_theme.accent : ui_theme.text_dim;
+    surface_rounded_fill(s, &thumb, 3, tcol);
+}
+
+bool ui_scrollbar_handle_mouse(ui_scrollbar_t *sb, const rect_t *track,
+                               int ev_type, int lx, int ly, int scroll_delta) {
+    if (!sb || !track) return false;
+    int max_scroll = sb->content_h - sb->view_h;
+    if (max_scroll < 0) max_scroll = 0;
+
+    if (ev_type == EV_MOUSE_SCROLL && scroll_delta != 0) {
+        if (max_scroll <= 0) return false;
+        int prev = sb->scroll_y;
+        sb->scroll_y += scroll_delta * 36;
+        ui_scrollbar_clamp(sb);
+        return sb->scroll_y != prev;
+    }
+
+    if (ev_type == EV_MOUSE_UP) {
+        if (sb->dragging) {
+            sb->dragging = false;
+            return true;
+        }
+        return false;
+    }
+
+    if (ev_type == EV_MOUSE_MOVE && sb->dragging) {
+        int ty = 0, th = 0;
+        sb_thumb_geom(track, sb, &ty, &th);
+        int inner_h = track->h - SB_BTN_H * 2;
+        int avail = inner_h - th;
+        if (avail > 0 && max_scroll > 0) {
+            int dy = ly - sb->drag_grab_y;
+            int prev = sb->scroll_y;
+            sb->scroll_y = sb->drag_start_scroll + (int)(((int64_t)dy * max_scroll) / avail);
+            ui_scrollbar_clamp(sb);
+            return sb->scroll_y != prev;
+        }
+        return false;
+    }
+
+    if (ev_type == EV_MOUSE_DOWN && rect_contains_point(track, lx, ly)) {
+        if (max_scroll <= 0) return false;
+        if (ly < track->y + SB_BTN_H) {
+            sb->scroll_y -= 28;
+            ui_scrollbar_clamp(sb);
+            return true;
+        }
+        if (ly >= track->y + track->h - SB_BTN_H) {
+            sb->scroll_y += 28;
+            ui_scrollbar_clamp(sb);
+            return true;
+        }
+        int ty = 0, th = 0;
+        sb_thumb_geom(track, sb, &ty, &th);
+        if (ly >= ty && ly < ty + th) {
+            sb->dragging = true;
+            sb->drag_grab_y = ly;
+            sb->drag_start_scroll = sb->scroll_y;
+            return true;
+        }
+        int page = (sb->view_h > 40) ? (sb->view_h - 32) : 40;
+        if (ly < ty) sb->scroll_y -= page;
+        else sb->scroll_y += page;
+        ui_scrollbar_clamp(sb);
+        return true;
+    }
+    return false;
+}
+
+bool ui_scrollbar_handle_key(ui_scrollbar_t *sb, int keycode, int line_step) {
+    if (!sb) return false;
+    if (line_step <= 0) line_step = 28;
+    int page = (sb->view_h > 40) ? (sb->view_h - 32) : 40;
+    int prev = sb->scroll_y;
+    switch (keycode) {
+        case GUIKEY_UP:   sb->scroll_y -= line_step; break;
+        case GUIKEY_DOWN: sb->scroll_y += line_step; break;
+        case GUIKEY_PGUP: sb->scroll_y -= page; break;
+        case GUIKEY_PGDN: sb->scroll_y += page; break;
+        case GUIKEY_HOME: sb->scroll_y = 0; break;
+        case GUIKEY_END:  sb->scroll_y = sb->content_h; break;
+        default: return false;
+    }
+    ui_scrollbar_clamp(sb);
+    return sb->scroll_y != prev;
+}
+
+/* =========================================================================
+ * End of theme.c
+ * ========================================================================= */

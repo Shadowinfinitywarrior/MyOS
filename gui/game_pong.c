@@ -309,7 +309,7 @@ static void pong_paint(game_t *g, surface_t *s, const rect_t *c) {
     }
 
     /* Scores */
-    draw_num(s, font_bold_sized(24), court.x + 26, court.y + 10,
+    draw_num(s, font_bold_sized(18), court.x + 26, court.y + 10,
              st->pscore, TH_TEXT_PRIMARY);
     {
         char buf[8];
@@ -320,8 +320,8 @@ static void pong_paint(game_t *g, surface_t *s, const rect_t *c) {
         while (v > 0 && r < 7) { rev[r++] = (char)('0' + v % 10); v /= 10; }
         while (r > 0) buf[n++] = rev[--r];
         buf[n] = '\0';
-        int w = text_width(font_bold_sized(24), buf);
-        text_draw(s, font_bold_sized(24), court.x + court.w - 26 - w,
+        int w = text_width(font_bold_sized(18), buf);
+        text_draw(s, font_bold_sized(18), court.x + court.w - 26 - w,
                   court.y + 10, buf, TH_TEXT_MUTED);
     }
     text_draw(s, font_ui(), court.x + 26, court.y + 42, "YOU", TH_TEXT_MUTED);
@@ -383,8 +383,8 @@ static void pong_paint(game_t *g, surface_t *s, const rect_t *c) {
         surface_rounded_outline(s, &panel, 8, TH_BORDER, 1);
         const char *msg = won ? "YOU WIN!" : "AI WINS";
         color_t mc = won ? TH_TERM_OK : TH_BTN_CLOSE;
-        int w = text_width(font_bold_sized(24), msg);
-        text_draw(s, font_bold_sized(24), cx - w / 2, panel.y + 14, msg, mc);
+        int w = text_width(font_bold_sized(18), msg);
+        text_draw(s, font_bold_sized(18), cx - w / 2, panel.y + 14, msg, mc);
         char line[24];
         int n = 0;
         const char *lbl = "Rally ";

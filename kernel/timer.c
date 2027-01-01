@@ -33,6 +33,10 @@ extern int      input_mouse_x(void);
 extern int      input_mouse_y(void);
 extern int      input_pending(void);
 
+/* Gate periodic [INPUT_STATS] serial spam behind an explicit debug flag so
+ * normal boot and steady-state frame pacing stay quiet. */
+static bool g_input_stats_debug = false;
+
 static void timer_callback(registers_t *regs) {
     (void)regs;
     uint8_t cpu = use_apic ? apic_get_id() : 0;
@@ -63,18 +67,19 @@ static void timer_callback(registers_t *regs) {
     /* Poll the debug serial console (dbgcmd commands for automated tests). */
     dbgcmd_poll();
 
-    /* Print input diagnostics every 5 seconds (from the timer, not from the
-     * mouse or keyboard interrupt handlers). */
-    static uint32_t last_stats_ticks = 0;
-    uint32_t now = timer_get_ticks();
-    if (now - last_stats_ticks >= 5 * 1000) {
-        last_stats_ticks = now;
-        kprintf("[INPUT_STATS] irq12=%u irq1=%u i8042=0x%02x cycle=%u "
-                "queued=%u consumed=%u cursor=%d,%d gui_pending=%d\n",
-                mouse_get_irq12_count(), keyboard_get_irq1_count(),
-                mouse_get_i8042_status(), mouse_get_cycle(),
-                mouse_get_events_queued(), mouse_get_events_consumed(),
-                input_mouse_x(), input_mouse_y(), input_pending());
+    /* Print input diagnostics every 5 seconds when explicitly enabled. */
+    if (g_input_stats_debug) {
+        static uint32_t last_stats_ticks = 0;
+        uint32_t now = timer_get_ticks();
+        if (now - last_stats_ticks >= 5 * 1000) {
+            last_stats_ticks = now;
+            kprintf("[INPUT_STATS] irq12=%u irq1=%u i8042=0x%02x cycle=%u "
+                    "queued=%u consumed=%u cursor=%d,%d gui_pending=%d\n",
+                    mouse_get_irq12_count(), keyboard_get_irq1_count(),
+                    mouse_get_i8042_status(), mouse_get_cycle(),
+                    mouse_get_events_queued(), mouse_get_events_consumed(),
+                    input_mouse_x(), input_mouse_y(), input_pending());
+        }
     }
 }
 
@@ -110,7 +115,6 @@ void timer_init(uint32_t frequency) {
     use_apic = 1;
     apic_init();
     isr_register_handler(32, timer_callback);
-    volatile uint32_t *apic = (volatile uint32_t *)0xFEE00000;
 
     /* Calibrate the LAPIC timer against PIT channel 0. The LAPIC counts at
      * the (divided) bus clock, not at 1 kHz, so a raw initial count of
@@ -120,9 +124,9 @@ void timer_init(uint32_t frequency) {
     outb(0x43, 0x30);                     /* ch0, access lobyte/hibyte, mode 0 */
     outb(0x40, 0xB4);
     outb(0x40, 0x2E);                     /* 11932 counts ~= 9.999 ms */
-    apic[APIC_TIMER_DIV/4] = 0x03;        /* divide by 16 */
-    apic[APIC_LVT_TIMER/4] = 1u << 16;    /* masked, one-shot */
-    apic[APIC_TIMER_INIT/4] = 0xFFFFFFFFu;
+    apic_reg_write(APIC_TIMER_DIV, 0x03);        /* divide by 16 */
+    apic_reg_write(APIC_LVT_TIMER, 1u << 16);    /* masked, one-shot */
+    apic_reg_write(APIC_TIMER_INIT, 0xFFFFFFFFu);
     /* Mode 0: OUT sits LOW while the counter runs and goes HIGH at terminal
      * count. Wait for HIGH — the old code waited for LOW and so exited on the
      * very first read-back, measuring a near-zero window and flooring per_ms. */
@@ -131,12 +135,12 @@ void timer_init(uint32_t frequency) {
         outb(0x43, 0xE2);                 /* read-back: status of ch0 */
         status = inb(0x40);
     }
-    uint32_t ticks_in_10ms = 0xFFFFFFFFu - apic[APIC_TIMER_CUR/4];
+    uint32_t ticks_in_10ms = 0xFFFFFFFFu - apic_reg_read(APIC_TIMER_CUR);
     uint32_t per_ms = ticks_in_10ms / 10;
     if (per_ms < 100) per_ms = 100;       /* sanity floor */
     apic_timer_per_ms = per_ms;
-    apic[APIC_LVT_TIMER/4] = 0x20 | (1 << 17);  /* vector 32, periodic */
-    apic[APIC_TIMER_INIT/4] = per_ms;
+    apic_reg_write(APIC_LVT_TIMER, 0x20 | (1 << 17));  /* vector 32, periodic */
+    apic_reg_write(APIC_TIMER_INIT, per_ms);
     kprintf("[TIMER] APIC timer calibrated: %u counts/ms -> %u Hz\n",
             per_ms, timer_frequency_hz);
 }
@@ -162,10 +166,9 @@ uint32_t timer_get_seconds(void) { return (uint32_t)(current_ticks() / 1000); }
 void timer_init_ap(void) {
     if (!use_apic || apic_timer_per_ms == 0) return;
     isr_register_handler(32, timer_callback);
-    volatile uint32_t *apic = (volatile uint32_t *)0xFEE00000;
-    apic[APIC_TIMER_DIV/4] = 0x03;              /* divide by 16 */
-    apic[APIC_LVT_TIMER/4] = 0x20 | (1 << 17);   /* vector 32, periodic */
-    apic[APIC_TIMER_INIT/4] = apic_timer_per_ms;
+    apic_reg_write(APIC_TIMER_DIV, 0x03);              /* divide by 16 */
+    apic_reg_write(APIC_LVT_TIMER, 0x20 | (1 << 17));   /* vector 32, periodic */
+    apic_reg_write(APIC_TIMER_INIT, apic_timer_per_ms);
 }
 
 /* Called after ACPI initialization to enable HPET as stable monotonic clock */

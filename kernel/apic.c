@@ -81,6 +81,14 @@ void apic_init(void) {
             g_x2apic ? "x2APIC" : "Local APIC", phys_base, apic_get_id());
 }
 
+uint32_t apic_reg_read(uint32_t reg) {
+    return apic_read(reg);
+}
+
+void apic_reg_write(uint32_t reg, uint32_t val) {
+    apic_write(reg, val);
+}
+
 void apic_eoi(void) {
     apic_write(APIC_EOI, 0);
 }

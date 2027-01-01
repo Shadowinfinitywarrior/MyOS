@@ -81,9 +81,10 @@
 #include "../drivers/spi.h"
 #include "../drivers/ide.h"
 #include "../drivers/sdmmc.h"
+#include "../drivers/acpi_pm.h"
+#include "../drivers/ahci.h"
 #include "../drivers/e1000.h"
 #include "../drivers/hda.h"
-#include "../drivers/ac97.h"
 #include "../drivers/pci.h"
 #include "../fs/vfs.h"
 #include "../fs/devfs.h"
@@ -390,9 +391,14 @@ static vfs_node_t *init_phase_core(void) {
 
     socket_init();
 
+    pci_init();
     keyboard_init();
     mouse_init();
     usb_init();
+    {
+        extern int usb_hid_init(void);
+        usb_hid_init();
+    }
 
     kprintf("[PHASE2] Core services complete\n");
     return root;
@@ -407,12 +413,12 @@ static void init_phase_drivers(void) {
     extern void driver_seed_core(void);
     extern void pci_init(void);
     extern int ide_init(void);
-    extern int e1000_init(void);
     extern int hda_init(void);
     extern void ac97_probe(void);
     extern void power_net_init(void);
     extern void timer_init_hpet(void);
     extern void fb_init(void);
+    extern void virtio_gpu_init(void);
 
     driver_seed_core();
     pci_init();
@@ -489,13 +495,20 @@ static void init_phase_drivers(void) {
             }
         }
     }
-    /* ATA disks were invisible to userspace until now: devfs_init ran before
-     * detection, so register the /dev/sd* nodes the installer opens. */
+    /* Probe AHCI SATA controller (PCI class 0x01, subclass 0x06) and NVMe (0x01/0x08)
+     * BEFORE devfs_register_blocks() so ahci0 and nvme0n1 appear in /dev/. */
+    {
+        extern int ahci_probe(void);
+        extern int nvme_probe(void);
+        ahci_probe();
+        nvme_probe();
+    }
+    /* Register /dev/<name> nodes for every discovered block device (sda, vda,
+     * ahci0, nvme0n1, partitions). devfs_init() ran in PHASE2 before detection. */
     {
         extern void devfs_register_blocks(void);
         devfs_register_blocks();
     }
-    if (!net_current_driver) e1000_init();
     hda_init();
     ac97_probe();
     power_net_init();
@@ -598,8 +611,10 @@ static void init_phase_drivers(void) {
     }
 
     fb_init();
+    extern void camera_init(void);
+    camera_init();
+    virtio_gpu_init();
     screen_init(); // Re-initialize screen to pick up fbcon!
-    driver_seed_core();
 
     {
         int nics = 0;
@@ -728,6 +743,17 @@ static void init_phase_userspace(vfs_node_t *root) {
     run_user_program("stacktrip");
     run_user_program("ktest");
 #endif
+
+    /* Initialize embedded HTTP server document root and Server Mode registry
+     * after VFS, storage, firewall, and network/DHCP are up. */
+    {
+        extern void httpd_init(void);
+        extern void httpd_seed_www(void);
+        extern void server_init(void);
+        httpd_init();
+        httpd_seed_www();
+        server_init();
+    }
 
     kprintf("[PHASE4] Userspace preparation complete\n");
 }

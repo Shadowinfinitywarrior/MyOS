@@ -1,4 +1,6 @@
 #include "desktop.h"
+#include "myos_wallpaper_baked.h"
+#include "myos_icons_baked.h"
 #include "browser.h"
 #include "theme.h"
 #include "text.h"
@@ -8,12 +10,21 @@
 #include "term.h"
 #include "clipboard.h"
 #include "apps.h"
+#include "../net/dhcp.h"
+#include "../net/ip.h"
+#include "../net/dns.h"
+#include "../fs/vfs.h"
+#include "media_player.h"
+#include "camera_app.h"
+#include "server_mgr.h"
+#include "../kernel/server.h"
 #include "games.h"
 #include "login.h"
 #include "widgets/widget.h"
 #include "widgets/popup.h"
 #include "browser.h"
 #include "logo.h"
+#include "../graphics/graphics.h"
 #include "../lib/string.h"
 #include "../lib/printf.h"
 #include "../kernel/timer.h"
@@ -38,8 +49,59 @@
 /* ---- layout & geometry -------------------------------------------------- */
 
 static int scr_w, scr_h;
-static int topbar_h = 32;
-static int dock_w = 380, dock_h = 48, dock_x, dock_y;
+static int topbar_h = 46;
+static int dock_w = 420, dock_h = 56, dock_x, dock_y;
+static bool show_desktop_icons = true;
+static bool show_desktop_widget = true;
+static int g_wallpaper_dim = 20;
+static desktop_shell_cfg_t g_shell_cfg = {
+    .topbar_h           = 46,
+    .topbar_floating    = 1,
+    .clock_24h          = 1,
+    .clock_seconds      = 1,
+    .tray_mask          = 0x1Fu,
+    .dock_size          = 36,
+    .dock_autohide      = 0,
+    .dock_dots          = 1,
+    .show_desktop_icons = 1
+};
+
+static void desktop_apply_shell_cfg_local(void) {
+    topbar_h = (g_shell_cfg.topbar_h == 36 || g_shell_cfg.topbar_h == 46 ||
+                g_shell_cfg.topbar_h == 54) ? g_shell_cfg.topbar_h : 46;
+    show_desktop_icons = (g_shell_cfg.show_desktop_icons != 0);
+    int isz = (g_shell_cfg.dock_size == 32 || g_shell_cfg.dock_size == 40 ||
+               g_shell_cfg.dock_size == 48) ? g_shell_cfg.dock_size : 36;
+    dock_h = isz + 20;
+    dock_w = (isz + 24) * 7;
+    if (scr_w > 0) {
+        dock_x = (scr_w - dock_w) / 2;
+        dock_y = scr_h - dock_h - 8;
+    }
+    int dock_reserve = g_shell_cfg.dock_autohide ? 8 : (dock_h + 18);
+    wm_set_work_margins(topbar_h, dock_reserve);
+    fb_add_damage(0, 0, scr_w, scr_h);
+}
+
+void desktop_get_shell_cfg(desktop_shell_cfg_t *out) {
+    if (!out) return;
+    *out = g_shell_cfg;
+}
+
+void desktop_set_shell_cfg(const desktop_shell_cfg_t *cfg) {
+    if (!cfg) return;
+    g_shell_cfg = *cfg;
+    desktop_apply_shell_cfg_local();
+    (void)storage_save_shell_config(g_shell_cfg.topbar_h,
+                                    g_shell_cfg.topbar_floating,
+                                    g_shell_cfg.clock_24h,
+                                    g_shell_cfg.clock_seconds,
+                                    g_shell_cfg.tray_mask,
+                                    g_shell_cfg.dock_size,
+                                    g_shell_cfg.dock_autohide,
+                                    g_shell_cfg.dock_dots,
+                                    g_shell_cfg.show_desktop_icons);
+}
 static int workarea_bottom;
 
 typedef struct icon_slot {
@@ -94,6 +156,10 @@ static int ptr_x = -1, ptr_y = -1;
 #define TB_BATT     5
 #define TB_NET      6
 #define TB_LOCK     7
+#define TB_POWEROFF 8
+#define TB_RESTART  9
+#define TB_SERVER   10
+#define TB_TOOLTIP_DELAY_MS 400
 static int topbar_hot = -1;
 static int topbar_pressed = -1;
 static int dock_pressed = -1;
@@ -134,8 +200,301 @@ static void toast_drop(int i) {
     toast_count--;
 }
 
-/* Advance toast timers; hover pauses the timer of the toast under the
- * pointer. Compact the stack when one expires or is dismissed. */
+/* ---- Right-click desktop context menu & Quick Settings popover ---- */
+#define DCTX_COUNT 12
+#define DCTX_W     224
+#define DCTX_ROW_H 26
+#define DCTX_H     (DCTX_COUNT * DCTX_ROW_H + 12)
+
+static bool   dctx_open;
+static int    dctx_x, dctx_y;
+static int    dctx_hot = -1;
+
+static const char *const dctx_labels[DCTX_COUNT] = {
+    "Refresh",
+    "Arrange Icons",
+    "Toggle Desktop Icons",
+    "New Folder",
+    "New Text File",
+    "Open in Terminal",
+    "Display Settings",
+    "Personalize",
+    "Server Manager",
+    "Task Manager",
+    "About MyOS",
+    "Lock Screen"
+};
+
+#define QS_W 292
+#define QS_H 268
+static bool   qs_open;
+static int    qs_hot = -1;
+
+static rect_t dctx_rect(void) {
+    int x = dctx_x, y = dctx_y;
+    if (x + DCTX_W > scr_w - 8) x = scr_w - DCTX_W - 8;
+    if (y + DCTX_H > scr_h - 8) y = scr_h - DCTX_H - 8;
+    if (x < 8) x = 8;
+    if (y < topbar_h + 4) y = topbar_h + 4;
+    rect_t r = { x, y, DCTX_W, DCTX_H };
+    return r;
+}
+
+static rect_t qs_rect(void) {
+    rect_t r = { scr_w - QS_W - 10, topbar_h + 4, QS_W, QS_H };
+    if (r.x < 8) r.x = 8;
+    return r;
+}
+
+static void dctx_open_at(int x, int y) {
+    dctx_x = x;
+    dctx_y = y;
+    dctx_hot = -1;
+    dctx_open = true;
+    qs_open = false;
+    menu_open = false;
+    rect_t r = dctx_rect();
+    fb_add_damage(r.x - 8, r.y - 8, r.w + 16, r.h + 16);
+}
+
+static void dctx_close(void) {
+    if (!dctx_open) return;
+    rect_t r = dctx_rect();
+    dctx_open = false;
+    dctx_hot = -1;
+    fb_add_damage(r.x - 8, r.y - 8, r.w + 16, r.h + 16);
+}
+
+/* Forward declarations for static backbuffer helpers defined below. */
+int  desktop_get_wallpaper_style(void);
+void desktop_set_wallpaper_style(int style);
+static void draw_round_rect(uint32_t *bb, int stride, const rect_t *r, int radius,
+                            color_t c, int alpha);
+static void draw_text_bb(uint32_t *bb, int stride, const baked_font_t *f, int x, int y,
+                         const char *text, color_t c);
+
+static void dctx_draw(uint32_t *bb, int stride) {
+    if (!dctx_open) return;
+    rect_t r = dctx_rect();
+    ui_render_panel(bb, stride, &r);
+    for (int i = 0; i < DCTX_COUNT; i++) {
+        rect_t row = { r.x + 6, r.y + 6 + i * DCTX_ROW_H, r.w - 12, DCTX_ROW_H - 2 };
+        if (i == dctx_hot) {
+            draw_round_rect(bb, stride, &row, 5, ui_theme.hover, 255);
+        }
+        draw_text_bb(bb, stride, font_ui(), row.x + 10, row.y + 6,
+                     dctx_labels[i], ui_theme.text);
+    }
+    fb_add_damage(r.x - 8, r.y - 8, r.w + 16, r.h + 16);
+}
+
+static bool dctx_handle_event(const gui_event_t *ev) {
+    if (!dctx_open || !ev) return false;
+    rect_t r = dctx_rect();
+    if (ev->type == EV_KEY_DOWN && ev->keycode == KEY_ESCAPE) {
+        dctx_close();
+        return true;
+    }
+    if (ev->type == EV_MOUSE_MOVE) {
+        int nh = -1;
+        if (rect_contains_point(&r, ev->x, ev->y)) {
+            nh = (ev->y - r.y - 6) / DCTX_ROW_H;
+            if (nh < 0 || nh >= DCTX_COUNT) nh = -1;
+        }
+        if (nh != dctx_hot) {
+            dctx_hot = nh;
+            fb_add_damage(r.x - 4, r.y - 4, r.w + 8, r.h + 8);
+        }
+        return false;
+    }
+    if (ev->type == EV_MOUSE_DOWN) {
+        if (!rect_contains_point(&r, ev->x, ev->y)) {
+            dctx_close();
+            return false;
+        }
+        int idx = (ev->y - r.y - 6) / DCTX_ROW_H;
+        dctx_close();
+        switch (idx) {
+            case 0: /* Refresh */
+                fb_add_damage(0, 0, scr_w, scr_h);
+                break;
+            case 1: /* Arrange Icons */
+                for (int i = 0; i < icon_count; i++) {
+                    int col = i / 5;
+                    int row = i % 5;
+                    icons[i].x = scr_w - 100 - col * 100;
+                    icons[i].y = topbar_h + 12 + row * 92;
+                }
+                fb_add_damage(0, 0, scr_w, scr_h);
+                break;
+            case 2: /* Toggle Desktop Icons */
+                show_desktop_icons = !show_desktop_icons;
+                fb_add_damage(0, 0, scr_w, scr_h);
+                break;
+            case 3: { /* New Folder */
+                vfs_node_t *home = vfs_resolve_path("/home");
+                if (home && home->mkdir) (void)home->mkdir(home, "NewFolder", 0755);
+                break;
+            }
+            case 4: { /* New Text File */
+                vfs_node_t *home = vfs_resolve_path("/home");
+                if (home && home->create) (void)home->create(home, "note.txt", 0644);
+                break;
+            }
+            case 5: term_open_shell(); break;
+            case 6: app_open_settings(); break;
+            case 7: /* Personalize */
+                app_open_settings();
+                break;
+            case 8: app_open_server_mgr(); break;
+            case 9: app_open_sysinfo(); break;
+            case 10: app_open_about(); break;
+            case 11: login_lock(); break;
+            default: break;
+        }
+        return true;
+    }
+    return false;
+}
+
+static void qs_toggle(void) {
+    rect_t r = qs_rect();
+    qs_open = !qs_open;
+    if (qs_open) { dctx_open = false; menu_open = false; }
+    fb_add_damage(r.x - 8, r.y - 8, r.w + 16, r.h + 16);
+}
+
+static void qs_draw(uint32_t *bb, int stride) {
+    if (!qs_open) return;
+    rect_t r = qs_rect();
+    ui_render_panel(bb, stride, &r);
+    draw_text_bb(bb, stride, font_bold(), r.x + 14, r.y + 12, "Quick Settings", ui_theme.text);
+
+    /* Theme & Server Mode toggles */
+    rect_t b_theme = { r.x + 14, r.y + 42, 128, 30 };
+    rect_t b_srv   = { r.x + 150, r.y + 42, 128, 30 };
+    ui_render_button(bb, stride, &b_theme, ui_theme_is_dark() ? "Mode: Dark" : "Mode: Light",
+                     font_ui(), qs_hot == 0, !ui_theme_is_dark(), ui_theme.text);
+    ui_render_button(bb, stride, &b_srv, server_is_mode() ? "Server: ON" : "Server: OFF",
+                     font_ui(), qs_hot == 1, server_is_mode(), ui_theme.text);
+
+    /* Volume bar + Mute */
+    static int qs_saved_vol = 60;
+    int vol = sound_get_volume();
+    bool muted = (vol == 0);
+    if (vol > 0) qs_saved_vol = vol;
+    char vbuf[32];
+    snprintf(vbuf, sizeof(vbuf), "Volume: %d%%%s", vol, muted ? " (Muted)" : "");
+    draw_text_bb(bb, stride, font_ui(), r.x + 14, r.y + 84, vbuf, ui_theme.text_muted);
+    rect_t vtrack = { r.x + 14, r.y + 104, 196, 8 };
+    draw_round_rect(bb, stride, &vtrack, 4, ui_theme.surface_alt, 255);
+    int fw = (vol * vtrack.w) / 100;
+    if (fw > 0 && !muted) {
+        rect_t vfill = { vtrack.x, vtrack.y, fw, vtrack.h };
+        draw_round_rect(bb, stride, &vfill, 4, ui_theme.accent, 255);
+    }
+    rect_t b_mute = { r.x + 218, r.y + 94, 60, 24 };
+    ui_render_button(bb, stride, &b_mute, muted ? "Unmute" : "Mute",
+                     font_ui(), qs_hot == 2, muted, ui_theme.text);
+    (void)qs_saved_vol;
+
+    /* Live Network & Power info */
+    uint32_t ip = dhcp_get_ip();
+    if (ip == 0) ip = ip_get_my_ip();
+    uint32_t dns = dns_get_server();
+    char nbuf[64];
+    snprintf(nbuf, sizeof(nbuf), "IP: %u.%u.%u.%u  DNS: %u.%u.%u.%u",
+             (unsigned)((ip >> 24) & 0xFFu), (unsigned)((ip >> 16) & 0xFFu),
+             (unsigned)((ip >> 8) & 0xFFu), (unsigned)(ip & 0xFFu),
+             (unsigned)((dns >> 24) & 0xFFu), (unsigned)((dns >> 16) & 0xFFu),
+             (unsigned)((dns >> 8) & 0xFFu), (unsigned)(dns & 0xFFu));
+    draw_text_bb(bb, stride, font_ui(), r.x + 14, r.y + 132, nbuf, ui_theme.text_muted);
+    draw_text_bb(bb, stride, font_ui(), r.x + 14, r.y + 154,
+                 "Power: AC Power (No Battery)", ui_theme.text_dim);
+
+    /* Server Manager shortcut + Power buttons */
+    rect_t b_sm = { r.x + 14, r.y + 182, 264, 28 };
+    ui_render_button(bb, stride, &b_sm, "Open Server Manager", font_ui(), qs_hot == 3, false, ui_theme.text);
+
+    rect_t b_lock = { r.x + 14,  r.y + 220, 82, 28 };
+    rect_t b_reb  = { r.x + 104, r.y + 220, 82, 28 };
+    rect_t b_off  = { r.x + 194, r.y + 220, 84, 28 };
+    ui_render_button(bb, stride, &b_lock, "Lock",     font_ui(), qs_hot == 4, false, ui_theme.text);
+    ui_render_button(bb, stride, &b_reb,  "Reboot",   font_ui(), qs_hot == 5, false, ui_theme.text);
+    ui_render_button(bb, stride, &b_off,  "Shutdown", font_ui(), qs_hot == 6, false, ui_theme.danger);
+    fb_add_damage(r.x - 8, r.y - 8, r.w + 16, r.h + 16);
+}
+
+static bool qs_handle_event(const gui_event_t *ev) {
+    if (!qs_open || !ev) return false;
+    rect_t r = qs_rect();
+    if (ev->type == EV_KEY_DOWN && ev->keycode == KEY_ESCAPE) {
+        qs_open = false;
+        fb_add_damage(r.x - 8, r.y - 8, r.w + 16, r.h + 16);
+        return true;
+    }
+    if (ev->type == EV_MOUSE_DOWN) {
+        if (!rect_contains_point(&r, ev->x, ev->y)) {
+            qs_open = false;
+            fb_add_damage(r.x - 8, r.y - 8, r.w + 16, r.h + 16);
+            return false;
+        }
+        rect_t b_theme = { r.x + 14, r.y + 42, 128, 30 };
+        rect_t b_srv   = { r.x + 150, r.y + 42, 128, 30 };
+        rect_t vtrack  = { r.x + 14, r.y + 98, 196, 20 };
+        rect_t b_mute  = { r.x + 218, r.y + 94, 60, 24 };
+        rect_t b_sm    = { r.x + 14, r.y + 182, 264, 28 };
+        rect_t b_lock  = { r.x + 14,  r.y + 220, 82, 28 };
+        rect_t b_reb   = { r.x + 104, r.y + 220, 82, 28 };
+        rect_t b_off   = { r.x + 194, r.y + 220, 84, 28 };
+        if (rect_contains_point(&b_theme, ev->x, ev->y)) {
+            ui_theme_set_dark(!ui_theme_is_dark());
+            wallpaper_done = false;
+            wm_invalidate_all();
+            fb_add_damage(0, 0, scr_w, scr_h);
+            return true;
+        }
+        if (rect_contains_point(&b_srv, ev->x, ev->y)) {
+            server_set_mode(!server_is_mode());
+            fb_add_damage(r.x - 4, r.y - 4, r.w + 8, r.h + 8);
+            return true;
+        }
+        if (rect_contains_point(&vtrack, ev->x, ev->y)) {
+            int pct = ((ev->x - vtrack.x) * 100) / vtrack.w;
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            sound_set_volume(pct);
+            fb_add_damage(r.x - 4, r.y - 4, r.w + 8, r.h + 8);
+            return true;
+        }
+        if (rect_contains_point(&b_mute, ev->x, ev->y)) {
+            sound_set_volume(sound_get_volume() == 0 ? 60 : 0);
+            fb_add_damage(r.x - 4, r.y - 4, r.w + 8, r.h + 8);
+            return true;
+        }
+        if (rect_contains_point(&b_sm, ev->x, ev->y)) {
+            qs_open = false;
+            app_open_server_mgr();
+            return true;
+        }
+        if (rect_contains_point(&b_lock, ev->x, ev->y)) {
+            qs_open = false;
+            login_lock();
+            return true;
+        }
+        if (rect_contains_point(&b_reb, ev->x, ev->y)) {
+            acpi_reboot();
+            return true;
+        }
+        if (rect_contains_point(&b_off, ev->x, ev->y)) {
+            acpi_shutdown();
+            return true;
+        }
+        return true;
+    }
+    return false;
+}
+
 static void toast_update(void) {
     uint32_t now = timer_get_ms();
     int i = 0;
@@ -453,7 +812,7 @@ static void launch_browser(void) {
 static void launch_files(void)      { app_open_files(); }
 static void launch_editor(void)     { app_open_editor(); }
 static void launch_calculator(void) { app_open_calculator(); }
-static void launch_player(void)     { app_open_player(); }
+static void launch_player(void)     { app_open_music(); }
 static void launch_settings(void)   { app_open_settings(); }
 static void launch_sysinfo(void)    { app_open_sysinfo(); }
 static void launch_help(void)       { app_open_help(); }
@@ -553,6 +912,10 @@ static app_entry_t apps[] = {
     { "Calendar",   "Dates & events",            app_open_calendar,    icon_editor,  NULL },
     { "Network",    "Connections & status",      app_open_network,     icon_browser, NULL },
     { "Power",      "Battery & charging",        app_open_power,       icon_settings, NULL },
+    { "Server",     "Services & HTTP server",    app_open_server_mgr,  icon_monitor,  NULL },
+    { "Video",      "Video & GIF player",        app_open_video,       icon_player,   NULL },
+    { "Archive",    "tar / gz / zip / rle",      app_open_archive,     icon_files,    NULL },
+    { "Camera",     "Live camera & snapshots",   app_open_camera,      icon_about,    NULL },
     /* Phase 5 games (Games category in the Start menu) */
     { "Snake",       "Game - arcade snake",         launch_game_snake,      icon_about,    NULL },
     { "Tetris",      "Game - falling blocks",       launch_game_tetris,     icon_about,    NULL },
@@ -784,6 +1147,22 @@ static void apply_orb(uint32_t *p, int stride, int w, int water_y,
     }
 }
 
+static int g_wallpaper_style = 0;
+
+int desktop_get_wallpaper_style(void) {
+    return g_wallpaper_style;
+}
+
+void desktop_set_wallpaper_style(int style) {
+    if (style < 0) style = 0;
+    if (style > 4) style = 4;
+    if (g_wallpaper_style != style) {
+        g_wallpaper_style = style;
+        wallpaper_done = false;
+        fb_add_damage(0, 0, scr_w, scr_h);
+    }
+}
+
 static void draw_wallpaper(void) {
     if (scr_w <= 0 || scr_h <= 0) {
         static bool warned_zero;
@@ -808,6 +1187,32 @@ static void draw_wallpaper(void) {
     surface_t *s = wallpaper_surf;
     uint32_t *p = s->pixels;
     int stride = s->pitch / 4;
+
+    /* Wallpaper style 0: baked wallpaper.png (640x360 RGB565 upscaled once
+     * into wallpaper_surf cache with subtle dark scrim for icon readability). */
+    if (g_wallpaper_style == 0) {
+        int dim = ui_theme_is_dark() ? g_wallpaper_dim : 0;
+        myos_wp_render(p, stride, scr_w, scr_h, dim);
+        wallpaper_done = true;
+        desktop_wallpaper_epoch++;
+        return;
+    }
+
+    /* Wallpaper style 1: pure matte black (#050507) with centered baked logo. */
+    if (g_wallpaper_style == 1) {
+        uint32_t bg = ui_theme_is_dark() ? 0x050507u : 0xF4F3F1u;
+        for (int y = 0; y < scr_h; y++) {
+            uint32_t *row = p + (size_t)y * (size_t)stride;
+            for (int x = 0; x < scr_w; x++) row[x] = bg;
+        }
+        int sz = 144;
+        gfx_draw_app_icon(p, stride, scr_w, scr_h,
+                          (scr_w - sz) / 2, (scr_h - sz) / 2 - 12,
+                          sz, GFX_ICON_MYOS);
+        wallpaper_done = true;
+        desktop_wallpaper_epoch++;
+        return;
+    }
 
     int water_y = (scr_h * 55) / 100;
     int moon_cx = (scr_w * 28) / 100;
@@ -1251,21 +1656,26 @@ static void blit_icon_region(uint32_t *bb, int stride, const uint32_t *src,
 }
 
 static void draw_app_tile(uint32_t *bb, int stride, int x, int y, int size, int app_idx) {
+    if (app_idx >= 0 && app_idx < APP_COUNT) {
+        int bid = myos_icon_for_name(apps[app_idx].name);
+        if (bid >= 0) {
+            myos_icon_draw_scaled(bb, stride, scr_w, scr_h, x, y, size, bid);
+            return;
+        }
+    }
     if (app_idx < 0 || app_idx >= BAKED_ICON_COUNT) return;
     rect_t r = { x, y, size, size };
     rect_t sh = { x + 1, y + 2, size, size };
-    draw_round_rect(bb, stride, &sh, 10, RGB(0, 0, 0), 120);
+    draw_round_rect(bb, stride, &sh, 6, RGB(0, 0, 0), 100);
 
     uint32_t bg_top   = tile_grad[app_idx].top;
     uint32_t bg_bot   = tile_grad[app_idx].bot;
     uint32_t border_c = tile_grad[app_idx].border;
 
-    draw_round_rect(bb, stride, &r, 10, bg_top, 255);
+    draw_round_rect(bb, stride, &r, 6, bg_top, 255);
     rect_t bot_half = { x, y + size / 2, size, size - size / 2 };
-    draw_round_rect(bb, stride, &bot_half, 10, bg_bot, 160);
+    draw_round_rect(bb, stride, &bot_half, 6, bg_bot, 160);
 
-    /* Baked RGBA artwork: exact-size fast paths, otherwise center the 40px
-     * master (crop or letterbox) so odd sizes still render centered. */
     const uint32_t *art;
     int art_size;
     if (size == ICON30_SIZE)      { art = icon30[app_idx]; art_size = ICON30_SIZE; }
@@ -1281,7 +1691,7 @@ static void draw_app_tile(uint32_t *bb, int stride, int x, int y, int size, int 
                          x + (size - art_size) / 2, y + (size - art_size) / 2);
     }
 
-    draw_round_outline(bb, stride, &r, 10, border_c, 1, 230);
+    draw_round_outline(bb, stride, &r, 6, border_c, 1, 180);
 }
 
 /* ---- Notification Toasts & Top Status Bar ------------------------------ */
@@ -1345,47 +1755,59 @@ static void topbar_chip(uint32_t *bb, int stride, const rect_t *r, int id) {
     draw_round_outline(bb, stride, r, RADIUS_BUTTON, TH_ACCENT_PRIMARY, 1, 255);
 }
 
-/* Floating Top System Panel (18px radius) */
+/* Top System Panel (dynamic height & floating vs full-width) */
 static void draw_top_bar(uint32_t *bb, int stride) {
-    int bar_margin = 8;
+    int bar_margin = g_shell_cfg.topbar_floating ? 8 : 0;
     int bar_x = bar_margin;
-    int bar_y = 6;
+    int bar_y = g_shell_cfg.topbar_floating ? 4 : 0;
     int bar_w = scr_w - (bar_margin * 2);
-    int bar_h = 30;
+    int bar_h = topbar_h - (g_shell_cfg.topbar_floating ? 8 : 0);
+    if (bar_h < 28) bar_h = 28;
+    int text_y = bar_y + (bar_h - 15) / 2;
+    int mid_y  = bar_y + bar_h / 2;
     rect_t bar = { bar_x, bar_y, bar_w, bar_h };
 
-    /* 1. Ambient drop shadow under floating panel */
-    rect_t sh1 = { bar_x + 1, bar_y + 3, bar_w, bar_h };
-    draw_round_rect(bb, stride, &sh1, 16, RGB(0, 0, 0), 100);
+    if (g_shell_cfg.topbar_floating) {
+        rect_t sh1 = { bar_x + 1, bar_y + 3, bar_w, bar_h };
+        draw_round_rect(bb, stride, &sh1, 8, RGB(0, 0, 0), 90);
+        ui_render_panel(bb, stride, &bar);
+    } else {
+        draw_rect_aa(bb, stride, &bar, ui_theme.surface, 255);
+        rect_t sep = { 0, bar_h - 1, scr_w, 1 };
+        draw_rect_aa(bb, stride, &sep, ui_theme.border, 255);
+    }
 
-    /* Opaque panel surface */
-    ui_render_panel(bb, stride, &bar);
-
-    /* --- Left Section: MyOS Launcher Button + Focus Breadcrumb --- */
-    rect_t btn_launch = { bar_x + 8, bar_y + 3, 76, bar_h - 6 };
+    /* --- Left Section: MyOS Launcher Button (28x28 baked logo) + Breadcrumb --- */
+    rect_t btn_launch = { bar_x + 8, bar_y + 4, 96, bar_h - 8 };
     hit_launcher_x0 = btn_launch.x;
     hit_launcher_x1 = btn_launch.x + btn_launch.w;
-    ui_render_button(bb, stride, &btn_launch, " MyOS", font_bold(),
-                     topbar_hot == TB_LAUNCHER,
-                     menu_open || topbar_pressed == TB_LAUNCHER, RGB(255, 255, 255));
-    logo_draw_buffer(bb, stride, scr_w, scr_h, btn_launch.x + 12, bar_y + bar_h / 2, 14);
+    draw_round_rect(bb, stride, &btn_launch, RADIUS_BUTTON,
+                    (menu_open || topbar_pressed == TB_LAUNCHER) ? TH_SELECTION :
+                    (topbar_hot == TB_LAUNCHER) ? TH_BTN_HOVER : TH_SURFACE_ALT, 255);
+    draw_round_outline(bb, stride, &btn_launch, RADIUS_BUTTON,
+                       (menu_open || topbar_hot == TB_LAUNCHER) ? TH_ACCENT_PRIMARY : TH_BORDER,
+                       1, 255);
+    gfx_draw_app_icon(bb, stride, scr_w, scr_h,
+                      btn_launch.x + 6, bar_y + (bar_h - 28) / 2,
+                      28, GFX_ICON_MYOS);
+    draw_text_bb(bb, stride, font_bold(), btn_launch.x + 40, text_y,
+                 "MyOS", ui_theme.text);
 
-    /* Active Window Title Breadcrumb: an accent dot marks a real focus target
-     * (the indicator readers use to know which window is active). */
+    /* Active Window Title Breadcrumb */
     wm_window_t *fw = wm_focused();
     const char *status_str = (fw && fw->title[0]) ? fw->title : "Desktop";
     if (fw && fw->title[0]) {
-        rect_t adot = { bar_x + 86, bar_y + 13, 4, 4 };
+        rect_t adot = { bar_x + 112, mid_y - 2, 4, 4 };
         draw_round_rect(bb, stride, &adot, 2, TH_ACCENT_PRIMARY, 255);
     }
-    draw_text_bb(bb, stride, font_ui(), bar_x + 94, bar_y + 8, "/", RGB(90, 115, 155));
-    draw_text_bb(bb, stride, font_ui(), bar_x + 104, bar_y + 8, status_str, RGB(190, 215, 248));
+    draw_text_bb(bb, stride, font_ui(), bar_x + 120, text_y, "/", ui_theme.text_dim);
+    draw_text_bb(bb, stride, font_ui(), bar_x + 130, text_y, status_str, ui_theme.text_muted);
 
     /* --- Center Section: Clock & Date Capsule --- */
     if (last_clock_s == 0) desktop_format_clock(clock_buf, sizeof(clock_buf), true);
     int cw = text_width(font_mono(), clock_buf);
     int center_x = bar_x + (bar_w - cw - 24) / 2;
-    rect_t clock_pill = { center_x, bar_y + 3, cw + 24, bar_h - 6 };
+    rect_t clock_pill = { center_x, bar_y + 5, cw + 24, bar_h - 10 };
     hit_clock_x0 = clock_pill.x;
     hit_clock_x1 = clock_pill.x + clock_pill.w;
 
@@ -1398,7 +1820,7 @@ static void draw_top_bar(uint32_t *bb, int stride) {
         draw_round_outline(bb, stride, &clock_pill, RADIUS_PILL,
                            (clk_hot || clk_press) ? TH_ACCENT_PRIMARY : TH_BORDER,
                            1, 255);
-        draw_text_bb(bb, stride, font_mono(), center_x + 12, bar_y + 8,
+        draw_text_bb(bb, stride, font_mono(), center_x + 12, text_y,
                      clock_buf, TH_TEXT_PRIMARY);
     }
 
@@ -1564,7 +1986,7 @@ static void draw_top_bar(uint32_t *bb, int stride) {
     px(bb, stride, w_cx - 2, w_cy + 2, RGB(200, 60, 60));
     px(bb, stride, w_cx + 2, w_cy - 2, RGB(200, 60, 60));
 
-    /* 8. Ethernet LAN Icon */
+    /* 8. Network Link Status (crisp 4-bar signal indicator) */
     cur_rx -= 20;
     hit_net_x1 = bt_x + 12;
     hit_net_x0 = cur_rx - 4;
@@ -1573,13 +1995,14 @@ static void draw_top_bar(uint32_t *bb, int stride) {
                            (hit_net_x1 - hit_net_x0) + 4, bar_h - 6 };
         topbar_chip(bb, stride, &net_chip, TB_NET);
     }
-    int eth_x = cur_rx + 2, eth_y = bar_y + 9;
-    color_t eth_col = net.eth_connected ? RGB(50, 215, 130) : RGB(85, 100, 125);
-    rect_t eth_box = { eth_x, eth_y, 11, 8 };
-    draw_round_outline(bb, stride, &eth_box, 2, eth_col, 1, 255);
-    px(bb, stride, eth_x + 5, eth_y + 8, eth_col);
-    for (int k = 2; k <= 8; k++) px(bb, stride, eth_x + k, eth_y + 9, eth_col);
-    if (net.eth_connected) px(bb, stride, eth_x + 5, eth_y + 4, RGB(80, 255, 160));
+    int sig_x = cur_rx + 1, sig_base = bar_y + 19;
+    bool link_up = net.eth_connected || (dhcp_get_ip() != 0);
+    color_t sig_col = link_up ? ui_theme.success : ui_theme.text_dim;
+    for (int b = 0; b < 4; b++) {
+        int bh = 3 + b * 2;
+        rect_t bar_r = { sig_x + b * 3, sig_base - bh, 2, bh };
+        draw_round_rect(bb, stride, &bar_r, 0, sig_col, 255);
+    }
 }
 
 /* ---- Left Vertical Navigation Strip ------------------------------------- */
@@ -1625,37 +2048,28 @@ static void draw_dock(uint32_t *bb, int stride) {
         }
 
         switch (i) {
-            case 0: { /* Start Button */
-                logo_draw_buffer(bb, stride, scr_w, scr_h, cx, cy - 1, 24);
+            case 0: { /* Start Button — baked MyOS logo (34x34 px) */
+                gfx_draw_app_icon(bb, stride, scr_w, scr_h,
+                                  cx - 17, cy - 17, 34, GFX_ICON_MYOS);
                 break;
             }
             case 1: /* Files */
-                blit_icon_region(bb, stride, icon36[2], ICON36_SIZE, 0, 0,
-                                 ICON36_SIZE, ICON36_SIZE, cx - 18, cy - 18);
+                myos_icon_draw_scaled(bb, stride, scr_w, scr_h, cx - 18, cy - 18, 36, MYOS_ICON_FILES);
                 break;
             case 2: /* Terminal */
-                blit_icon_region(bb, stride, icon36[0], ICON36_SIZE, 0, 0,
-                                 ICON36_SIZE, ICON36_SIZE, cx - 18, cy - 18);
+                myos_icon_draw_scaled(bb, stride, scr_w, scr_h, cx - 18, cy - 18, 36, MYOS_ICON_TERMINAL);
                 break;
             case 3: /* NetSurf Browser */
-                blit_icon_region(bb, stride, icon36[1], ICON36_SIZE, 0, 0,
-                                 ICON36_SIZE, ICON36_SIZE, cx - 18, cy - 18);
+                myos_icon_draw_scaled(bb, stride, scr_w, scr_h, cx - 18, cy - 18, 36, MYOS_ICON_BROWSER);
                 break;
             case 4: /* Settings */
-                blit_icon_region(bb, stride, icon36[6], ICON36_SIZE, 0, 0,
-                                 ICON36_SIZE, ICON36_SIZE, cx - 18, cy - 18);
+                myos_icon_draw_scaled(bb, stride, scr_w, scr_h, cx - 18, cy - 18, 36, MYOS_ICON_SETTINGS);
                 break;
             case 5: /* Gallery / Photos */
-                blit_icon_region(bb, stride, icon36[14], ICON36_SIZE, 0, 0,
-                                 ICON36_SIZE, ICON36_SIZE, cx - 18, cy - 18);
+                myos_icon_draw_scaled(bb, stride, scr_w, scr_h, cx - 18, cy - 18, 36, MYOS_ICON_IMAGES);
                 break;
-            case 6: { /* Trash — lid, tapered can and ribs */
-                color_t tc = RGB(176, 188, 208), tc2 = RGB(120, 134, 156);
-                draw_rect_aa(bb, stride, &(rect_t){cx - 9, cy - 11, 18, 2}, tc, 255);
-                draw_rect_aa(bb, stride, &(rect_t){cx - 4, cy - 13, 8, 2}, tc, 255);
-                draw_round_rect(bb, stride, &(rect_t){cx - 7, cy - 9, 14, 17}, 3, tc2, 255);
-                for (int i = -4; i <= 4; i += 4)
-                    draw_rect_aa(bb, stride, &(rect_t){cx + i - 1, cy - 6, 2, 11}, tc, 170);
+            case 6: { /* Trash */
+                myos_icon_draw_scaled(bb, stride, scr_w, scr_h, cx - 18, cy - 18, 36, MYOS_ICON_TRASH);
                 break;
             }
         }
@@ -1673,7 +2087,7 @@ static void draw_dock(uint32_t *bb, int stride) {
             is_focused = (rw != NULL && rw == wm_focused());
         }
 
-        if (is_running) {
+        if (is_running && g_shell_cfg.dock_dots) {
             if (is_focused) {
                 rect_t dot = { cx - 6, dock_y + dock_h - 6, 12, 3 };
                 draw_round_rect(bb, stride, &dot, 1, TH_ACCENT_PRIMARY, 255);
@@ -2325,10 +2739,16 @@ void desktop_init(int w, int h) {
     scr_h = h;
     workarea_bottom = h - 64;
 
-    dock_w = 380;
-    dock_h = 48;
-    dock_x = (scr_w - dock_w) / 2;
-    dock_y = scr_h - 58;
+    (void)storage_load_shell_config(&g_shell_cfg.topbar_h,
+                                    &g_shell_cfg.topbar_floating,
+                                    &g_shell_cfg.clock_24h,
+                                    &g_shell_cfg.clock_seconds,
+                                    &g_shell_cfg.tray_mask,
+                                    &g_shell_cfg.dock_size,
+                                    &g_shell_cfg.dock_autohide,
+                                    &g_shell_cfg.dock_dots,
+                                    &g_shell_cfg.show_desktop_icons);
+    desktop_apply_shell_cfg_local();
 
 
     menu_open = false;
@@ -2842,6 +3262,8 @@ void desktop_tick(void) {
             }
         }
         if (notif_center_event(&ev)) continue;
+        if (dctx_handle_event(&ev)) continue;
+        if (qs_handle_event(&ev)) continue;
         if (ev.type == EV_KEY_DOWN || ev.type == EV_MOUSE_MOVE ||
             ev.type == EV_MOUSE_DOWN) {
             if (g_menu_bar && g_menu_bar_win && g_menu_bar_win->visible &&
@@ -2853,6 +3275,17 @@ void desktop_tick(void) {
                 int slot_w = dock_w / 7;
                 int sx = dock_x + rslot * slot_w;
                 dock_open_ctx(rslot, sx, dock_y - 140);
+                continue;
+            }
+            if (ev.y >= topbar_h && !wm_window_at_point(ev.x, ev.y)) {
+                dctx_open_at(ev.x, ev.y);
+                continue;
+            }
+        }
+        if (ev.type == EV_MOUSE_DOWN && ev.button == 0) {
+            int tb = topbar_hit(ev.x, ev.y);
+            if (tb == TB_NET || tb == TB_VOL || tb == TB_BATT) {
+                qs_toggle();
                 continue;
             }
         }
@@ -2967,6 +3400,16 @@ void desktop_tick(void) {
                 wm_minimize_all();
                 continue;
             }
+            if ((ev.modifiers & KMOD_CTRL) && ev.keycode == KEY_ESCAPE) {
+                menu_open = !menu_open;
+                fb_add_damage(0, 0, scr_w, scr_h);
+                continue;
+            }
+            if ((ev.modifiers & KMOD_ALT) && ev.keycode == KEY_F4) {
+                wm_window_t *fw = wm_focused();
+                if (fw) wm_close(fw);
+                continue;
+            }
             /* Snap: Win+Left/Right half, Win+Up maximize, Win+Down minimize */
             if ((ev.modifiers & KMOD_META) && wm_focused() &&
                 (ev.keycode == KEY_LEFT || ev.keycode == KEY_RIGHT ||
@@ -3059,6 +3502,7 @@ void desktop_tick(void) {
     tray_telemetry_tick();
 
     speaker_poll();
+    server_poll();
 
     if (term_service_ptr) term_service_ptr();
     if (games_service_ptr) games_service_ptr();
@@ -3170,16 +3614,37 @@ void desktop_tick(void) {
     blit_wallpaper(bb, stride);
     if (wp_redraw) fb_add_damage(0, 0, scr_w, scr_h);
 
+    if (show_desktop_widget) {
+        rect_t wid = { 18, topbar_h + 18, 224, 96 };
+        ui_render_panel(bb, stride, &wid);
+        draw_text_bb(bb, stride, font_bold(), wid.x + 14, wid.y + 12,
+                     clock_buf, ui_theme.text);
+        uint32_t up = timer_get_seconds();
+        uint64_t tp = pmm_get_total_pages();
+        uint64_t fp = pmm_get_free_pages();
+        int ram_pct = (tp > 0) ? (int)(((tp - fp) * 100ULL) / tp) : 0;
+        uint32_t ip = dhcp_get_ip();
+        if (ip == 0) ip = ip_get_my_ip();
+        char l1[48], l2[48];
+        snprintf(l1, sizeof(l1), "Uptime: %um %us   RAM: %d%%", up / 60, up % 60, ram_pct);
+        snprintf(l2, sizeof(l2), "IP: %u.%u.%u.%u  %s",
+                 (unsigned)((ip >> 24) & 0xFFu), (unsigned)((ip >> 16) & 0xFFu),
+                 (unsigned)((ip >> 8) & 0xFFu), (unsigned)(ip & 0xFFu),
+                 server_is_mode() ? "[SERVER]" : "");
+        draw_text_bb(bb, stride, font_ui(), wid.x + 14, wid.y + 42, l1, ui_theme.text_muted);
+        draw_text_bb(bb, stride, font_ui(), wid.x + 14, wid.y + 64, l2, ui_theme.text_dim);
+    }
+    if (show_desktop_icons) draw_desktop_icons(bb, stride);
     dbgcmd_frame_tick();
     wm_compose();
-
-    draw_desktop_icons(bb, stride);
     if (dnd_dragging) dnd_draw(bb, stride);
     draw_top_bar(bb, stride);
     draw_dock(bb, stride);
     draw_menu(bb, stride);
     draw_notifications(bb, stride);
     if (notif_center_open) draw_notif_center(bb, stride);
+    if (dctx_open) dctx_draw(bb, stride);
+    if (qs_open) qs_draw(bb, stride);
 
     /* Screen-space overlays (tray popups, menu bar) draw through one surface
      * that wraps the back buffer so menu-bar/popup internals never clip. */

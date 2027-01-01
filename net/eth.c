@@ -57,8 +57,18 @@ int eth_send(uint8_t *payload, uint16_t len, uint16_t ethertype) {
     hdr->type = htons(ethertype);
     if (ethertype == ETH_TYPE_IP && len >= sizeof(ip_hdr_t)) {
         ip_hdr_t *ip = (ip_hdr_t *)payload;
+        uint32_t dst_ip = ntohl(ip->dst_addr);
+        uint32_t my_ip  = ip_get_my_ip();
+        uint32_t next_hop = dst_ip;
+        /* Route off-subnet IPv4 destinations via default gateway (.2 on /24,
+         * i.e. 10.0.2.2 on QEMU SLIRP) while preserving ip->dst_addr. */
+        if (dst_ip != 0 && dst_ip != 0xFFFFFFFFu &&
+            ((dst_ip >> 24) & 0xFFu) != 127u &&
+            my_ip != 0 && ((dst_ip & 0xFFFFFF00u) != (my_ip & 0xFFFFFF00u))) {
+            next_hop = (my_ip & 0xFFFFFF00u) | 2u;
+        }
         uint8_t mac[6];
-        if (arp_resolve(ntohl(ip->dst_addr), mac) == 0) {
+        if (arp_resolve(next_hop, mac) == 0) {
             memcpy(hdr->dest, mac, 6);
         } else {
             memset(hdr->dest, 0xFF, 6);

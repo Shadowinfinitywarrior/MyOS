@@ -145,6 +145,32 @@ int close(int fd) {
     return (int)ret;
 }
 
+int readdir(int fd, int index, char *name_buf) {
+    /* Syscall expects: fd, index, name_buf (matches signature in libc.h) */
+    long ret = _syscall(SYS_READDIR, fd, (long)index, (long)name_buf, 0, 0, 0);
+    return (int)ret;
+}
+
+int getcwd(char *buf, size_t size) {
+    long ret = _syscall(SYS_GETCWD, (long)buf, (long)size, 0, 0, 0, 0);
+    return (int)ret;
+}
+
+int chdir(const char *path) {
+    long ret = _syscall(SYS_CHDIR, (long)path, 0, 0, 0, 0, 0);
+    return (int)ret;
+}
+
+int mkdir(const char *path, int mode) {
+    long ret = _syscall(SYS_MKDIR, (long)path, (long)mode, 0, 0, 0, 0);
+    return (int)ret;
+}
+
+int unlink(const char *path) {
+    long ret = _syscall(SYS_UNLINK, (long)path, 0, 0, 0, 0, 0);
+    return (int)ret;
+}
+
 /* ==========================================
  * Misc
  * ========================================== */
@@ -428,6 +454,18 @@ int printf(const char *fmt, ...) {
             continue;
         }
         fmt++;
+
+        /* Parse optional flags and width */
+        int left_align = 0;
+        int width = 0;
+        while (*fmt == '-' || (*fmt >= '0' && *fmt <= '9')) {
+            if (*fmt == '-') left_align = 1;
+            else if (*fmt >= '0' && *fmt <= '9') {
+                width = width * 10 + (*fmt - '0');
+            }
+            fmt++;
+        }
+
         switch (*fmt) {
             case 'd': {
                 int n = __builtin_va_arg(args, int);
@@ -442,6 +480,12 @@ int printf(const char *fmt, ...) {
                 int ndigits = ni;
                 while (ni > 0) putchar(nb[--ni]);
                 written += ndigits;
+                /* Pad with spaces if needed */
+                if (!left_align) {
+                    for (int i = 0; i < width - ndigits; i++) { putchar(' '); written++; }
+                } else {
+                    for (int i = 0; i < width - ndigits; i++) { putchar(' '); written++; }
+                }
                 break;
             }
             case 'x': {
@@ -455,13 +499,36 @@ int printf(const char *fmt, ...) {
             case 's': {
                 const char *s = __builtin_va_arg(args, const char *);
                 if (!s) s = "(null)";
-                while (*s) { putchar(*s++); written++; }
+                int slen = 0;
+                while (s[slen]) slen++;
+                /* Pad with spaces if needed and right-aligned (default) */
+                if (width > slen && !left_align) {
+                    int pad = width - slen;
+                    for (int i = 0; i < pad; i++) putchar(' ');
+                    written += pad;
+                }
+                /* Print string */
+                for (int i = 0; i < slen; i++) putchar(s[i]);
+                written += slen;
+                /* Pad with spaces if needed and left-aligned */
+                if (width > slen && left_align) {
+                    int pad = width - slen;
+                    for (int i = 0; i < pad; i++) putchar(' ');
+                    written += pad;
+                }
                 break;
             }
-            case 'c':
-                putchar((char)__builtin_va_arg(args, int));
+            case 'c': {
+                char c = (char)__builtin_va_arg(args, int);
+                putchar(c);
                 written++;
+                /* Pad with spaces if needed */
+                if (width > 1) {
+                    for (int i = 1; i < width; i++) putchar(' ');
+                    written += width - 1;
+                }
                 break;
+            }
             case '%':
                 putchar('%');
                 written++;

@@ -428,7 +428,7 @@ static void flappy_paint(game_t *g, surface_t *s, const rect_t *c) {
     char num[12];
     ui_strcpy(num, sizeof(num), "");
     ui_cat_num(num, sizeof(num), (uint64_t)g->score, "");
-    const baked_font_t *big = font_bold_sized(24);
+    const baked_font_t *big = font_bold_sized(18);
     int nw = text_width(big, num);
     int nx = f->board.x + (f->board.w - nw) / 2;
     if (nx < 2) nx = 2;

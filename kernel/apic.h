@@ -43,6 +43,8 @@ void    apic_init(void);
 void    apic_eoi(void);
 void    apic_send_ipi(uint8_t target, uint32_t vector);
 uint8_t apic_get_id(void);
+uint32_t apic_reg_read(uint32_t reg);
+void     apic_reg_write(uint32_t reg, uint32_t val);
 
 void    ioapic_init(uint32_t ioapic_addr);
 void    ioapic_set_entry(uint8_t irq, uint8_t vector, uint8_t dest);

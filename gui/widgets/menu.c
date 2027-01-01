@@ -310,7 +310,7 @@ static void paint_menu(wg_menu_t *m, surface_t *s) {
     int dy = menu_slide(m);
     r.y += dy;
     int my = m->y + dy;
-    ui_drop_shadow(s->pixels, s->pitch, &r, 6);
+    ui_drop_shadow(s->pixels, s->pitch / 4, &r, 6);
     surface_rounded_fill(s, &r, RADIUS_CARD, TH_SURFACE);
     surface_rounded_outline(s, &r, RADIUS_CARD, TH_BORDER, 1);
 

@@ -231,7 +231,7 @@ void wg_popup_paint(wg_popup_t *p, surface_t *s) {
     int dy = popup_slide(p);
     int px = p->x, py = p->y + dy;
     rect_t body = { px, py, p->w, p->h };
-    ui_drop_shadow(s->pixels, s->pitch, &body, 6);
+    ui_drop_shadow(s->pixels, s->pitch / 4, &body, 6);
     surface_rounded_fill(s, &body, RADIUS_CARD, TH_SURFACE);
     surface_rounded_outline(s, &body, RADIUS_CARD, TH_BORDER, 1);
 

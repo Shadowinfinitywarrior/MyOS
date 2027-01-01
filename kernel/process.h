@@ -123,6 +123,14 @@ typedef struct process {
     uint64_t         cpu_ticks;       /* D10: scheduler ticks on this task */
     uint64_t         cpu_time_ms;     /* D10: derived wall-CPU time */
     uint64_t         cpu_affinity;    /* D11: bitmask of allowed CPUs */
+    /* Real-time scheduling extensions */
+    int              sched_policy;    /* SCHED_OTHER=0, SCHED_FIFO=1, SCHED_RR=2, SCHED_DEADLINE=6 */
+    uint64_t         runtime_deadline;/* For SCHED_DEADLINE: absolute deadline (ticks) */
+    uint64_t         runtime_budget;  /* For SCHED_DEADLINE: remaining budget (ticks) */
+    uint64_t         period;          /* For SCHED_DEADLINE: period in ticks */
+    uint64_t         original_priority;/* Saved priority for priority inheritance */
+    pid_t            priority_owner;  /* PID holding a mutex we're inheriting for */
+    struct process  *priority_chain;  /* Linked list for priority inheritance chain */
 
     /* Resource limits (D9), indexed by RLIMIT_* */
     uint64_t         rlimits[RLIMIT_NLIMITS];

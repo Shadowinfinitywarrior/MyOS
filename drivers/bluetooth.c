@@ -2,6 +2,7 @@
 #include "../lib/string.h"
 #ifndef MYOS_HOST_TEST
 #include "driver.h"
+#include "pci.h"
 #endif
 
 static uint8_t g_local_bdaddr[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
@@ -16,7 +17,13 @@ void bt_init(void) {
     g_bt_dev_count = 0;
     g_next_cid = 0x0040U;
 #ifndef MYOS_HOST_TEST
-    driver_register("bluetooth", "net", "ready", "Bluetooth HCI & L2CAP Driver");
+    pci_device_t dev;
+    if (pci_find_by_class(0x0D, 0x11, &dev)) {
+        driver_register("bluetooth", "net", "standby",
+                        "Bluetooth controller detected (HCI transport pending)");
+    } else {
+        driver_register("bluetooth", "net", "none", "Bluetooth controller not attached");
+    }
 #endif
 }
 

@@ -214,19 +214,24 @@ static void xhci_dump_ports(void) {
                 port, ps, ccs, ped, !!(ps & XHC_PORT_PR), pls, xhci_pls_name(pls),
                 speed, xhci_speed_name(speed),
                 ccs && ped ? " <== enabled, device present" : "");
-        if (ccs) {
+        if (ccs && port < 32) {
             xhci_port_connected |= (1u << port);
         }
     }
 
     kprintf("[XHCI] connected ports:");
-    for (uint32_t port = 1; port <= xhci_maxports; port++)
+    for (uint32_t port = 1; port <= xhci_maxports && port < 32; port++)
         if (xhci_port_connected & (1u << port))
             kprintf(" %u", port);
     kprintf("\n");
 }
 
 void xhci_init_pci(uint64_t bar_phys, const pci_loc_t *loc, uint8_t irq_line) {
+    xhci_ready = false;
+    if (!bar_phys) {
+        kprintf("[XHCI] FAIL: BAR0 is unassigned\n");
+        return;
+    }
     void *mapped = paging_map_mmio(bar_phys, 0x10000);
     if (!mapped) {
         kprintf("[XHCI] FAIL: unable to map MMIO BAR 0x%llx\n", (unsigned long long)bar_phys);
@@ -246,6 +251,11 @@ void xhci_init_pci(uint64_t bar_phys, const pci_loc_t *loc, uint8_t irq_line) {
 
     /* ---- 1. capability registers ---- */
     uint32_t caplen32 = xhci_r32(bar, XHC_CAP_CAPLENGTH);
+    if (caplen32 == 0xFFFFFFFFU) {
+        kprintf("[XHCI] FAIL: controller MMIO unresponsive\n");
+        xhci_bar = 0;
+        return;
+    }
     uint32_t caplen   = caplen32 & 0x3F;
     if (caplen == 0) caplen = 0x40;   /* broken-revision fallback */
     uint32_t hciver   = (caplen32 >> 16) & 0xFFFF;
@@ -262,15 +272,26 @@ void xhci_init_pci(uint64_t bar_phys, const pci_loc_t *loc, uint8_t irq_line) {
     xhci_maxintrs = (hcsp1 >> XHC_HCSP1_MAXINTRS_SHIFT) & 0xFF;
     xhci_maxports = (hcsp1 >> XHC_HCSP1_MAXPORTS_SHIFT) & 0xFF;
 
-    if (xhci_maxslots > XHC_MAX_SLOTS_ALLOC) {
+    if (xhci_maxslots >= XHC_MAX_SLOTS_ALLOC) {
         kprintf("[XHCI] FAIL: MaxSlots=%u exceeds static DCBAAP allocation\n", xhci_maxslots);
+        xhci_bar = 0;
         return;
+    }
+    if (xhci_maxports > 31) xhci_maxports = 31;
+    if (caplen + 0x400U + 0x10U * xhci_maxports > 0x10000U) {
+        xhci_maxports = (0x10000U - caplen - 0x400U) / 0x10U;
     }
 
     uint32_t dboff  = xhci_off_of(dboff_cap);
     uint32_t rtsoff = xhci_off_of(rtsoff_cap);
     if (dboff  == 0) dboff  = 0x2000;
     if (rtsoff == 0) rtsoff = 0x1000;
+    if (dboff + 0x100U > 0x10000U || rtsoff + 0x100U > 0x10000U) {
+        kprintf("[XHCI] FAIL: DBOFF=0x%X/RTSOFF=0x%X outside 64KiB MMIO mapping\n",
+                dboff, rtsoff);
+        xhci_bar = 0;
+        return;
+    }
     xhci_db   = bar + dboff;
     xhci_runt = bar + rtsoff;
 
@@ -350,6 +371,8 @@ void xhci_init_pci(uint64_t bar_phys, const pci_loc_t *loc, uint8_t irq_line) {
     if (!xhci_spin_for(xhci_oper, XHC_OPER_USBSTS, XHC_USBSTS_CNR, 0, 1000000)) {
         kprintf("[XHCI] FAIL: controller not ready CNR=1 USBSTS=0x%X\n",
                 xhci_r32(xhci_oper, XHC_OPER_USBSTS));
+        xhci_bar = 0;
+        return;
     }
     uint32_t usbsts = xhci_r32(xhci_oper, XHC_OPER_USBSTS);
     if (usbsts & XHC_USBSTS_HSE) {

@@ -29,6 +29,22 @@ int storage_save_users(void);
 int storage_load_users(void);
 int storage_save_config(int theme_id, uint8_t mouse_sens);
 int storage_load_config(int *theme_id, uint8_t *mouse_sens);
+int storage_save_server_config(uint8_t server_mode, uint8_t httpd_enabled,
+                               uint16_t httpd_port, const char *docroot,
+                               uint8_t fw_default_in);
+int storage_load_server_config(uint8_t *server_mode, uint8_t *httpd_enabled,
+                               uint16_t *httpd_port, char *docroot, int docroot_len,
+                               uint8_t *fw_default_in);
+int storage_save_shell_config(uint8_t topbar_h, uint8_t topbar_floating,
+                              uint8_t clock_24h, uint8_t clock_seconds,
+                              uint8_t tray_mask, uint8_t dock_size,
+                              uint8_t dock_autohide, uint8_t dock_dots,
+                              uint8_t show_desktop_icons);
+int storage_load_shell_config(uint8_t *topbar_h, uint8_t *topbar_floating,
+                              uint8_t *clock_24h, uint8_t *clock_seconds,
+                              uint8_t *tray_mask, uint8_t *dock_size,
+                              uint8_t *dock_autohide, uint8_t *dock_dots,
+                              uint8_t *show_desktop_icons);
 
 /* Portable media detection */
 int storage_get_devices(storage_device_info_t *out, int max_devs);

@@ -2,6 +2,7 @@
 #include "../lib/string.h"
 #ifndef MYOS_HOST_TEST
 #include "driver.h"
+#include "ata.h"
 #endif
 
 static optical_drive_t g_optical;
@@ -9,9 +10,27 @@ static optical_drive_t g_optical;
 void optical_init(void) {
     memset(&g_optical, 0, sizeof(g_optical));
     g_optical.sector_size = OPTICAL_SECTOR_SIZE;
-    strcpy(g_optical.model, "ATAPI CD/DVD-ROM");
 #ifndef MYOS_HOST_TEST
-    driver_register("optical", "storage", "standby", "ATAPI Optical Drive (CD/DVD/BD)");
+    for (int i = 0; i < 4; i++) {
+        ata_device_t *dev = ata_get_device(i);
+        if (dev && dev->present && dev->is_atapi) {
+            g_optical.present = 1;
+            if (dev->model[0]) {
+                strncpy(g_optical.model, dev->model, sizeof(g_optical.model) - 1);
+                g_optical.model[sizeof(g_optical.model) - 1] = '\0';
+            } else {
+                strcpy(g_optical.model, "ATAPI CD/DVD-ROM");
+            }
+            break;
+        }
+    }
+    if (g_optical.present) {
+        driver_register("optical", "storage", "ready", "ATAPI Optical Drive (CD/DVD/BD)");
+    } else {
+        driver_register("optical", "storage", "none", "ATAPI optical drive not attached");
+    }
+#else
+    strcpy(g_optical.model, "ATAPI CD/DVD-ROM");
 #endif
 }
 

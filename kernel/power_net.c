@@ -5,25 +5,49 @@
 #include "../lib/printf.h"
 #include "../drivers/driver.h"
 #include "../drivers/pci.h"
+#include "../drivers/acpi_pm.h"
 #include "../net/net.h"
 #include "../net/ip.h"
 
 static power_state_t sys_power = {
-    .is_charging = false,
+    .is_charging = true,
     .is_standby = false,
     .battery_percent = 0,
     .voltage_mv = 0,
-    .status_str = "No Battery Detected (No ACPI Battery Driver)"
+    .status_str = "AC Power Online (No Batt)"
 };
 
-/* Battery is not present - no ACPI _BST/_BIF implementation */
-
+/* Consult acpi_pm live _BIF/_BST readings when a battery is present; keep
+ * reporting No Batt truthfully when PNP0C0A is absent (e.g. QEMU desktop/VM). */
 static void power_update(void) {
-    if (!acpi_has_battery()) {
+    const acpi_battery_info_t *bat = acpi_pm_get_battery();
+    if (bat && bat->present && bat->data_valid) {
+        uint32_t pct = bat->percent > 100U ? 100U : bat->percent;
+        sys_power.battery_percent = pct;
+        sys_power.voltage_mv = bat->voltage_mv;
+        sys_power.is_charging = (bat->ac_online != 0U) ||
+                                ((bat->state & ACPI_BAT_CHARGING) != 0U);
+        if (bat->state & ACPI_BAT_CRITICAL) {
+            strcpy(sys_power.status_str, "Battery Critical");
+        } else if (bat->state & ACPI_BAT_CHARGING) {
+            strcpy(sys_power.status_str, "AC Power (Charging)");
+        } else if (bat->ac_online && pct >= 100U) {
+            strcpy(sys_power.status_str, "AC Power (Full)");
+        } else if (bat->ac_online) {
+            strcpy(sys_power.status_str, "AC Power Online");
+        } else {
+            strcpy(sys_power.status_str, "Discharging (On Battery)");
+        }
+    } else if (bat && bat->present) {
+        sys_power.battery_percent = 0;
+        sys_power.voltage_mv = 0;
+        sys_power.is_charging = (bat->ac_online != 0U);
+        strcpy(sys_power.status_str, "ACPI Battery (awaiting _BIF/_BST)");
+    } else {
         sys_power.battery_percent = 0;
         sys_power.voltage_mv = 0;
         sys_power.is_charging = true;
-        strcpy(sys_power.status_str, "AC Power Online (Desktop / VM)");
+        strcpy(sys_power.status_str, "AC Power Online (No Batt)");
     }
 }
 

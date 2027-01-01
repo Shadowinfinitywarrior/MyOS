@@ -11,7 +11,7 @@ static fp_template_t g_fp[FP_MAX_TEMPLATES];
 void biometric_sc_init(void) {
     memset(g_fp, 0, sizeof(g_fp));
 #ifndef MYOS_HOST_TEST
-    driver_register("biometric_sc", "security", "ready", "Fingerprint Reader & Smart Card (CCID) Driver");
+    driver_register("biometric_sc", "security", "none", "Fingerprint/smart card reader not attached");
 #endif
 }
 

@@ -40,7 +40,8 @@ void kprintf(const char *fmt, ...) {
     while (*fmt) {
         if (*fmt == '%') {
             fmt++;
-            int zero_pad = 0, width = 0;
+            int left_align = 0, zero_pad = 0, width = 0;
+            if (*fmt == '-') { left_align = 1; fmt++; }
             if (*fmt == '0') { zero_pad = 1; fmt++; }
             while (*fmt >= '0' && *fmt <= '9') {
                 width = width * 10 + (*fmt - '0');
@@ -54,7 +55,17 @@ void kprintf(const char *fmt, ...) {
                 case 's': {
                     char *s = __builtin_va_arg(args, char *);
                     if (!s) s = "(null)";
-                    kputs(s); break;
+                    int len = 0;
+                    while (s[len]) len++;
+                    int pad = width > len ? width - len : 0;
+                    if (!left_align) {
+                        for (int i = 0; i < pad; i++) kputchar(' ');
+                    }
+                    kputs(s);
+                    if (left_align) {
+                        for (int i = 0; i < pad; i++) kputchar(' ');
+                    }
+                    break;
                 }
                 case 'd':
                 case 'i': {
@@ -162,7 +173,8 @@ int ksprintf(char *buf, size_t size, const char *fmt, ...) {
     while (*fmt && p < end) {
         if (*fmt == '%') {
             fmt++;
-            int zero_pad = 0, width = 0;
+            int left_align = 0, zero_pad = 0, width = 0;
+            if (*fmt == '-') { left_align = 1; fmt++; }
             if (*fmt == '0') { zero_pad = 1; fmt++; }
             while (*fmt >= '0' && *fmt <= '9') {
                 width = width * 10 + (*fmt - '0');
@@ -176,7 +188,16 @@ int ksprintf(char *buf, size_t size, const char *fmt, ...) {
                 case 's': {
                     char *s = __builtin_va_arg(args, char *);
                     if (!s) s = "(null)";
+                    int len = 0;
+                    while (s[len]) len++;
+                    int pad = width > len ? width - len : 0;
+                    if (!left_align) {
+                        for (int i = 0; i < pad && p < end; i++) *p++ = ' ';
+                    }
                     while (*s && p < end) *p++ = *s++;
+                    if (left_align) {
+                        for (int i = 0; i < pad && p < end; i++) *p++ = ' ';
+                    }
                     break;
                 }
                 case 'd':

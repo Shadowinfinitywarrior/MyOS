@@ -14,7 +14,7 @@ static virtio_device_t *g_net_dev = NULL;
 static uint8_t g_mac[6] = {0};
 #define VIRTIO_NET_HDRLEN 12
 static uint8_t *g_rx_buffers[16];
-static uint32_t g_rx_buffer_phys[16];
+static uint64_t g_rx_buffer_phys[16];
 static uint8_t g_tx_buffer[2048];
 
 static void virtio_net_irq(registers_t *regs) {
@@ -50,6 +50,7 @@ int virtio_net_init(void) {
     }
 
     virtio_device_reset(g_net_dev);
+    barrier();
     virtio_set_status(g_net_dev, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
 
     uint64_t features = virtio_get_features(g_net_dev);
@@ -76,12 +77,14 @@ int virtio_net_init(void) {
         g_rx_buffers[i] = (uint8_t *)kmalloc(2048);
         if (!g_rx_buffers[i]) return -1;
         g_rx_buffer_phys[i] = paging_get_physical((uint64_t)(uintptr_t)g_rx_buffers[i]);
+        if (!g_rx_buffer_phys[i]) return -1;
         vring_desc_t sg;
         sg.addr = g_rx_buffer_phys[i];
         sg.len = 2048;
         sg.flags = VRING_DESC_F_WRITE;
-        virtqueue_add_buf(rxq, &sg, 0, 1);
+        if (virtqueue_add_buf(rxq, &sg, 0, 1) < 0) return -1;
     }
+    barrier();
     virtqueue_kick(g_net_dev, 0);
 
     /* IRQ handler only acknowledges the device ISR and reclaims TX
@@ -91,9 +94,9 @@ int virtio_net_init(void) {
      * the RX ring the poller is consuming. */
     if (g_net_dev->irq) {
         isr_register_handler(g_net_dev->irq + 32, virtio_net_irq);
-        kprintf("[VIRTIO-NET] IRQ handler on line %u\n", g_net_dev->irq);
     }
 
+    barrier();
     virtio_device_ready(g_net_dev);
 
     /* Register with the protocol stack so net_send/net_recv reach this NIC. */
@@ -114,20 +117,26 @@ int virtio_net_init(void) {
 }
 
 int virtio_net_send(uint8_t *data, uint16_t len) {
-    if (!g_net_dev || len > 2048) return -1;
+    if (!g_net_dev || !data || len == 0 || len > (2048 - VIRTIO_NET_HDRLEN)) return -1;
     virtqueue_t *txq = g_net_dev->queues[1];
     if (!txq) return -1;
+
+    uint64_t tx_phys = paging_get_physical((uint64_t)(uintptr_t)g_tx_buffer);
+    if (!tx_phys) return -1;
 
     stac();
     memset(g_tx_buffer, 0, VIRTIO_NET_HDRLEN);
     memcpy(g_tx_buffer + VIRTIO_NET_HDRLEN, data, len);
     clac();
+    barrier();
 
     vring_desc_t sg;
-    sg.addr = paging_get_physical((uint64_t)(uintptr_t)g_tx_buffer);
-    sg.len = len + VIRTIO_NET_HDRLEN;
+    sg.addr = tx_phys;
+    sg.len = (uint32_t)len + VIRTIO_NET_HDRLEN;
     sg.flags = 0;
-    int id = virtqueue_add_buf(g_net_dev->queues[1], &sg, 1, 0);
+    int id = virtqueue_add_buf(txq, &sg, 1, 0);
+    if (id < 0) return -1;
+    barrier();
     virtqueue_kick(g_net_dev, 1);
 
     /* Wait for the device to consume the buffer before returning: QEMU reads
@@ -138,40 +147,42 @@ int virtio_net_send(uint8_t *data, uint16_t len) {
      * drains it too when interrupts are on, so this exits promptly. */
     for (int spin = 0; spin < 2000000; spin++) {
         uint32_t ulen;
-        int done = virtqueue_get_buf(g_net_dev->queues[1], &ulen);
+        int done = virtqueue_get_buf(txq, &ulen);
         if (done >= 0) {
-            if (done != id) {
-                /* Keep accounting sane if the ring wrapped past `id`. */
-                virtqueue_release_buf(g_net_dev->queues[1], (uint16_t)done);
-            }
-            break;
+            virtqueue_release_buf(txq, (uint16_t)done);
+            if (done == id) break;
         }
+        barrier();
     }
     return len;
 }
 
 int virtio_net_receive(uint8_t *buf, uint16_t max_len) {
-    if (!g_net_dev) return 0;
+    if (!g_net_dev || !buf || max_len == 0) return 0;
     virtqueue_t *rxq = g_net_dev->queues[0];
     if (!rxq) return 0;
 
     uint32_t len = 0;
     int id = virtqueue_get_buf(rxq, &len);
     if (id < 0) return 0;
+    barrier();
+    uint16_t idx = (uint16_t)(id % 16);
     if (len <= VIRTIO_NET_HDRLEN) {
         virtqueue_release_buf(rxq, (uint16_t)id);
         vring_desc_t sg0;
-        sg0.addr = g_rx_buffer_phys[id % 16];
+        sg0.addr = g_rx_buffer_phys[idx];
         sg0.len = 2048;
         sg0.flags = VRING_DESC_F_WRITE;
-        virtqueue_add_buf(rxq, &sg0, 0, 1);
-        virtqueue_kick(g_net_dev, 0);
+        if (virtqueue_add_buf(rxq, &sg0, 0, 1) >= 0) {
+            barrier();
+            virtqueue_kick(g_net_dev, 0);
+        }
         return 0;
     }
+    if (len > 2048U) len = 2048U;
     len -= VIRTIO_NET_HDRLEN;
     if (len > (uint32_t)max_len) len = max_len;
 
-    uint16_t idx = id % 16;
     stac();
     memcpy(buf, g_rx_buffers[idx] + VIRTIO_NET_HDRLEN, len);
     clac();
@@ -181,8 +192,10 @@ int virtio_net_receive(uint8_t *buf, uint16_t max_len) {
     sg.addr = g_rx_buffer_phys[idx];
     sg.len = 2048;
     sg.flags = VRING_DESC_F_WRITE;
-    virtqueue_add_buf(g_net_dev->queues[0], &sg, 0, 1);
-    virtqueue_kick(g_net_dev, 0);
+    if (virtqueue_add_buf(rxq, &sg, 0, 1) >= 0) {
+        barrier();
+        virtqueue_kick(g_net_dev, 0);
+    }
     return len;
 }
 

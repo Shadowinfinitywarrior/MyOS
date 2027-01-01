@@ -11,10 +11,16 @@ static usb_msc_dev_t g_msc_devs[USB_MSC_MAX_DEVS];
 static int g_msc_count = 0;
 
 void usb_msc_init(void) {
+#ifdef MYOS_HOST_TEST
     memset(g_msc_devs, 0, sizeof(g_msc_devs));
     g_msc_count = 0;
-#ifndef MYOS_HOST_TEST
-    driver_register("usb_msc", "storage", "ready", "USB Mass Storage (BOT & UAS) Driver");
+#else
+    if (g_msc_count == 0) {
+        memset(g_msc_devs, 0, sizeof(g_msc_devs));
+        driver_register("usb_msc", "storage", "none", "USB Mass Storage device not attached");
+    } else {
+        driver_register("usb_msc", "storage", "ready", "USB Mass Storage (BOT & UAS) Driver");
+    }
 #endif
 }
 
@@ -75,6 +81,9 @@ int usb_msc_attach(uint8_t slot_id, uint8_t ep_in, uint8_t ep_out, uint8_t uas_s
     d->present = 1;
     d->block_size = 512;
     d->next_tag = 1;
+#ifndef MYOS_HOST_TEST
+    driver_register("usb_msc", "storage", "ready", "USB Mass Storage (BOT & UAS) Driver");
+#endif
     return idx;
 }
 

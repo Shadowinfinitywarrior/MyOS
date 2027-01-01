@@ -12,7 +12,6 @@ void app_open_help(void);       /* keyboard and mouse reference   */
 void app_open_sysinfo(void);    /* live process/memory readout    */
 void app_open_calculator(void); /* interactive arithmetic calculator */
 void app_open_editor(void);     /* text editor and notepad        */
-void app_open_player(void);     /* sound player & audio studio    */
 void app_open_settings(void);   /* control center & system settings */
 void app_open_calendar(void);   /* interactive RTC calendar & date */
 void app_open_network(void);    /* WiFi, Bluetooth & Ethernet manager */
@@ -22,6 +21,9 @@ void app_open_notes(void);      /* notes persisted under /home/notes/ */
 void app_open_diskusage(void);  /* per-directory VFS storage usage bars */
 void app_open_packagemanager(void); /* installed packages + .deb install */
 void app_open_imageviewer(void); /* BMP/GIF viewer with scaled blit */
+void app_open_imageviewer_path(const char *path);
+void app_open_archive(void);     /* browse, extract & create archives */
+void app_open_archive_path(const char *path); /* open Archive Manager on path */
 
 /* Drag-and-drop target (gui/desktop.c drop hook): copy the file at the VFS
  * path `src` into the directory the Files window has open. If no Files window

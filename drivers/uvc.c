@@ -8,10 +8,17 @@ static uvc_camera_t g_uvc;
 static uint32_t g_cur_frame_off = 0;
 
 void uvc_init(void) {
+#ifdef MYOS_HOST_TEST
     memset(&g_uvc, 0, sizeof(g_uvc));
     g_cur_frame_off = 0;
-#ifndef MYOS_HOST_TEST
-    driver_register("uvc", "media", "ready", "USB Video Class (UVC) Webcam Driver");
+#else
+    if (!g_uvc.present) {
+        memset(&g_uvc, 0, sizeof(g_uvc));
+        g_cur_frame_off = 0;
+        driver_register("uvc", "media", "none", "USB webcam (UVC) not attached");
+    } else {
+        driver_register("uvc", "media", "ready", "USB Video Class (UVC) Webcam Driver");
+    }
 #endif
 }
 

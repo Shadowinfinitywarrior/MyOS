@@ -7,10 +7,17 @@
 static usb_audio_dev_t g_ua;
 
 void usb_audio_init(void) {
+#ifdef MYOS_HOST_TEST
     memset(&g_ua, 0, sizeof(g_ua));
     g_ua.volume_pct = 80;
-#ifndef MYOS_HOST_TEST
-    driver_register("usb_audio", "audio", "ready", "USB Audio Class (UAC1/UAC2) Driver");
+#else
+    if (!g_ua.present) {
+        memset(&g_ua, 0, sizeof(g_ua));
+        g_ua.volume_pct = 80;
+        driver_register("usb_audio", "audio", "none", "USB audio device not attached");
+    } else {
+        driver_register("usb_audio", "audio", "ready", "USB Audio Class (UAC1/UAC2) Driver");
+    }
 #endif
 }
 

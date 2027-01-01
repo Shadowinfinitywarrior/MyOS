@@ -58,6 +58,7 @@ void virtio_blk_init(void){
         kprintf("[VIRTIO-BLK] queue setup failed\n");
         virtio_device_reset(dev);
         dev=NULL;
+        driver_register("virtio-blk","storage","error","VirtIO-Blk queue setup failed");
         return;
     }
     vq=dev->queues[0];

@@ -8,6 +8,10 @@ OBJCOPY = objcopy
 MYOS_FB_WIDTH  ?= 1600
 MYOS_FB_HEIGHT ?= 900
 
+# Modern UI scale factor (for HiDPI scaling)
+# 1 = 100%, 2 = 200%
+MYOS_SCALE_FACTOR ?= 1
+
 # Enable parallel builds
 MAKEFLAGS += -j$(shell nproc 2>/dev/null || echo 4)
 
@@ -19,8 +23,17 @@ GO_TARGET = x86_64-unknown-none
 NATIVE_IMAGE = native-image
 JAVAC = javac
 
-CFLAGS = -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -nostdlib -nostdinc -m64 -mno-red-zone -fcf-protection=none -MMD -MP -Iinclude -Idrivers -Ikernel -Ifs -Inet -Iuser -Ilib -Igui -DMYOS_SSE2=1 -DMYOS_PERF=1 -DMYOS_FB_WIDTH=$(MYOS_FB_WIDTH) -DMYOS_FB_HEIGHT=$(MYOS_FB_HEIGHT)
-KERNEL_CFLAGS = $(CFLAGS) -mgeneral-regs-only -mindirect-branch=thunk -mindirect-branch-register
+# Common flags for kernel code
+CFLAGS_KERN_BASE = -ffreestanding -fno-builtin -fno-stack-protector -Wall -Wextra -Werror -nostdlib -nostdinc -m64 -mno-red-zone -fcf-protection=none -MMD -MP -Iinclude -Idrivers -Ikernel -Ifs -Inet -Iuser -Ilib -Igui -DMYOS_SSE2=1 -DMYOS_PERF=1 -DMYOS_FB_WIDTH=$(MYOS_FB_WIDTH) -DMYOS_FB_HEIGHT=$(MYOS_FB_HEIGHT)
+
+# Size-optimized kernel flags
+CFLAGS = $(CFLAGS_KERN_BASE) -Os -ffunction-sections -fdata-sections
+LDFLAGS = -T scripts/linker.ld -nostdlib --gc-sections -z noexecstack
+
+# Keep GUI/drawing code at -O2 for speed
+CFLAGS_GUI_BLIT = $(CFLAGS_KERN_BASE) -O2
+KERNEL_CFLAGS = $(CFLAGS)  # Alias for clarity
+
 ifdef MYOS_SELFTEST
 CFLAGS += -DMYOS_SELFTEST=1
 endif
@@ -28,15 +41,15 @@ ifdef MYOS_DEBUG
 CFLAGS += -DMYOS_DEBUG=1
 endif
 USER_CFLAGS = -ffreestanding -fno-builtin -fstack-protector-strong -O2 -Wall -Wextra -Werror -nostdlib -nostdinc -m64 -mno-red-zone -fcf-protection=branch -fno-pie -fno-stack-check -MMD -MP -Iinclude -Iuser
-LDFLAGS = -T scripts/linker.ld -nostdlib
 ASFLAGS = -f elf64
 
-KERNEL_SRCS = kernel/blkdev.c kernel/kernel.c kernel/idt.c kernel/isr.c kernel/irq.c kernel/pic.c kernel/timer.c kernel/pmm.c kernel/paging.c kernel/heap.c kernel/process.c kernel/scheduler.c kernel/syscall.c kernel/elf.c kernel/signal.c kernel/apic.c kernel/acpi.c kernel/smp.c kernel/mmap.c kernel/shm.c kernel/pagefault.c kernel/pipe.c kernel/select.c kernel/init.c kernel/exec.c kernel/slab.c kernel/tty.c kernel/pthread.c kernel/mutex.c kernel/rwlock.c kernel/dynlink.c kernel/init_phases.c kernel/gpt_detect.c kernel/gpt.c kernel/gdt.c kernel/tss.c kernel/syscall64.c kernel/vtty.c kernel/ipc.c kernel/unix_socket.c kernel/storage.c kernel/power_net.c kernel/wait_queue.c kernel/security.c kernel/stack_protector.c kernel/aslr.c kernel/crash.c kernel/pkg.c kernel/dbgcmd.c kernel/printk.c kernel/swap.c kernel/sched_ext.c kernel/threads.c kernel/sync.c kernel/rlimit.c kernel/latency.c kernel/lockdep.c kernel/workqueue.c kernel/rcu.c kernel/audit.c kernel/keyring.c kernel/perm.c kernel/cpu_features.c kernel/dma.c kernel/zram.c kernel/numa.c kernel/iommu.c kernel/avscan.c kernel/cron.c kernel/media_srv.c kernel/devplatform.c kernel/install_maint.c kernel/adv_platform.c kernel/boot_recovery.c
-DRIVER_SRCS = drivers/driver.c drivers/ide.c drivers/e1000.c drivers/hda.c drivers/serial.c drivers/keyboard.c drivers/ata.c drivers/pci.c drivers/rtc.c drivers/screen.c drivers/mouse.c drivers/speaker.c drivers/vga_gfx.c drivers/framebuffer.c drivers/ne2k.c drivers/ahci.c drivers/ac97.c drivers/fbcon.c drivers/virtio.c drivers/virtio_blk.c drivers/virtio_net.c drivers/nvme.c drivers/xhci.c drivers/usb.c drivers/usb_hid.c drivers/fbterm.c drivers/virtio_gpu.c drivers/pci_ecam.c drivers/pci_msi.c drivers/hpet.c drivers/ps2.c drivers/wdt.c drivers/sdmmc.c drivers/i2c.c drivers/spi.c drivers/gpio.c drivers/smbus.c drivers/usb_msc.c drivers/optical.c drivers/touch.c drivers/gamepad.c drivers/edid.c drivers/gpu_vendor.c drivers/gpu_sched.c drivers/backlight.c drivers/wifi.c drivers/bluetooth.c drivers/usb_audio.c drivers/uvc.c drivers/printer.c drivers/acpi_pm.c drivers/thermal.c drivers/biometric_sc.c
+KERNEL_SRCS = kernel/blkdev.c kernel/kernel.c kernel/idt.c kernel/isr.c kernel/irq.c kernel/pic.c kernel/timer.c kernel/pmm.c kernel/paging.c kernel/heap.c kernel/process.c kernel/scheduler.c kernel/syscall.c kernel/elf.c kernel/signal.c kernel/apic.c kernel/acpi.c kernel/smp.c kernel/mmap.c kernel/shm.c kernel/pagefault.c kernel/pipe.c kernel/select.c kernel/init.c kernel/exec.c kernel/slab.c kernel/tty.c kernel/pthread.c kernel/mutex.c kernel/rwlock.c kernel/dynlink.c kernel/init_phases.c kernel/gpt_detect.c kernel/gpt.c kernel/gdt.c kernel/tss.c kernel/syscall64.c kernel/vtty.c kernel/ipc.c kernel/unix_socket.c kernel/storage.c kernel/power_net.c kernel/wait_queue.c kernel/security.c kernel/stack_protector.c kernel/aslr.c kernel/crash.c kernel/pkg.c kernel/dbgcmd.c kernel/printk.c kernel/swap.c kernel/sched_ext.c kernel/threads.c kernel/sync.c kernel/rlimit.c kernel/latency.c kernel/lockdep.c kernel/workqueue.c kernel/rcu.c kernel/audit.c kernel/keyring.c kernel/perm.c kernel/cpu_features.c kernel/dma.c kernel/zram.c kernel/numa.c kernel/iommu.c kernel/avscan.c kernel/cron.c kernel/media_srv.c kernel/devplatform.c kernel/install_maint.c kernel/adv_platform.c kernel/boot_recovery.c kernel/archive.c kernel/server.c
+DRIVER_SRCS = drivers/driver.c drivers/ide.c drivers/e1000.c drivers/hda.c drivers/serial.c drivers/keyboard.c drivers/ata.c drivers/pci.c drivers/rtc.c drivers/screen.c drivers/mouse.c drivers/speaker.c drivers/vga_gfx.c drivers/framebuffer.c drivers/ne2k.c drivers/ahci.c drivers/ac97.c drivers/fbcon.c drivers/virtio.c drivers/virtio_blk.c drivers/virtio_net.c drivers/nvme.c drivers/xhci.c drivers/usb.c drivers/usb_hid.c drivers/fbterm.c drivers/virtio_gpu.c drivers/pci_ecam.c drivers/pci_msi.c drivers/hpet.c drivers/ps2.c drivers/wdt.c drivers/sdmmc.c drivers/i2c.c drivers/spi.c drivers/gpio.c drivers/smbus.c drivers/usb_msc.c drivers/optical.c drivers/touch.c drivers/gamepad.c drivers/edid.c drivers/gpu_vendor.c drivers/gpu_sched.c drivers/backlight.c drivers/wifi.c drivers/bluetooth.c drivers/usb_audio.c drivers/uvc.c drivers/printer.c drivers/acpi_pm.c drivers/thermal.c drivers/biometric_sc.c drivers/camera.c
 FS_SRCS = fs/bcache.c fs/vfs.c fs/ramfs.c fs/devfs.c fs/fat16.c fs/ext2.c fs/procfs.c fs/sysfs.c fs/novafs.c fs/dmcrypt.c fs/fsnotify.c fs/fat32.c fs/extra_fs.c fs/lvm.c fs/snapshot.c fs/quota.c
-NET_SRCS = net/net.c net/eth.c net/arp.c net/ip.c net/icmp.c net/udp.c net/tcp.c net/socket.c net/dhcp.c net/dns.c net/web.c net/http.c net/firewall.c net/route.c net/ipv6.c net/ntp.c net/mdns.c net/proxy.c net/wpa.c net/vpn.c net/smb.c
-GUI_SRCS = gui/widgets/widget.c gui/widgets/menu.c gui/widgets/popup.c gui/clipboard.c gui/rect.c gui/blit.c gui/surface.c gui/text.c gui/theme.c gui/input.c gui/cursor.c gui/wm.c gui/desktop.c gui/term.c gui/apps.c gui/desktop_boot.c gui/login.c gui/logo.c gui/browser.c gui/fonts/font_ptrs.c gui/nscore.c gui/nsfetch.c gui/c_gui.c gui/gfx_ext.c gui/toolkit_ext.c gui/shell_ext.c gui/sysapps_ext.c
+NET_SRCS = net/net.c net/eth.c net/arp.c net/ip.c net/icmp.c net/udp.c net/tcp.c net/socket.c net/dhcp.c net/dns.c net/web.c net/http.c net/firewall.c net/route.c net/ipv6.c net/ntp.c net/mdns.c net/proxy.c net/wpa.c net/vpn.c net/smb.c net/httpd.c
+GUI_SRCS = gui/widgets/widget.c gui/widgets/menu.c gui/widgets/popup.c gui/clipboard.c gui/rect.c gui/blit.c gui/surface.c gui/text.c gui/theme.c gui/input.c gui/cursor.c gui/wm.c gui/desktop.c gui/term.c gui/apps.c gui/desktop_boot.c gui/login.c gui/logo.c gui/browser.c gui/fonts/font_ptrs.c gui/nscore.c gui/nsfetch.c gui/c_gui.c gui/gfx_ext.c gui/toolkit_ext.c gui/shell_ext.c gui/sysapps_ext.c gui/media_player.c gui/server_mgr.c gui/camera_app.c gui/demo3d.c gui/myos_wallpaper_baked.c gui/myos_icons_baked.c
 GAME_SRCS = gui/game_base.c gui/games.c gui/game_snake.c gui/game_tetris.c gui/game_2048.c gui/game_pong.c gui/game_breakout.c gui/game_mines.c gui/game_tictactoe.c gui/game_memory.c gui/game_sudoku.c gui/game_solitaire.c gui/game_flappy.c gui/game_chess.c
+AUDIO_SRCS = audio/codec.c
 # Image decoders for the Image Viewer: netsurf's BMP (libnsbmp) and GIF
 # (libnsgif) libraries, plus the freestanding shims they need (an allocator
 # over kmalloc and stand-ins for the hosted headers they include).
@@ -95,8 +108,14 @@ usb: $(BUILD)/myos.usb
 
 # ---- GUI font baking (8-bit alpha coverage, multiple sizes) -----------------
 FONT_TTF_DIR ?= /usr/share/fonts/truetype/dejavu
+
+# Run shell via serial port (headless, with shell prompt)
+run-shell: ensure-bootable $(BUILD)/myos.img
+	@cp $(BUILD)/data.img /tmp/myos_run_disk.img 2>/dev/null || true
+	qemu-system-x86_64 -drive file=$(BUILD)/myos.img,format=raw,if=ide -m 1G -smp 1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) -nographic -serial stdio -no-reboot -drive file=/tmp/myos_run_disk.img,format=raw,if=ide -boot c 2>&1 | head -100 || true
 MKBAKE       := $(BUILD)/mkbake
-FONT_SIZES   := 11 12 13 15 18 24
+# Only bake fonts we actually use: 13px UI, 13px UBOLD, 13px MONO, 18px UBOLD
+FONT_SIZES   := 13 18
 FONT_FIRST   := 32
 FONT_LAST    := 255
 
@@ -119,7 +138,7 @@ $(foreach s,$(FONT_SIZES),$(eval $(call bake_font_face,mono,$(s),DejaVuSansMono.
 
 gui/fonts/blocks.h: $(MKBAKE) $(FONT_TTF_DIR)/DejaVuSansMono.ttf
 	@mkdir -p $(dir $@)
-	$(MKBAKE) $(FONT_TTF_DIR)/DejaVuSansMono.ttf $@ BLOCKS 15 0x2500 0x259F
+	$(MKBAKE) $(FONT_TTF_DIR)/DejaVuSansMono.ttf $@ BLOCKS 13 0x2500 0x259F
 
 fonts: $(FONT_HEADERS)
 
@@ -359,7 +378,20 @@ $(BUILD)/%.o: user/%.c | $(BUILD)
 $(BUILD)/%.o: lib/%.c | $(BUILD)
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
+# blit.c uses SIMD-heavy operations - keep O2 for speed
+$(BUILD)/gui/blit.o: gui/blit.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_GUI_BLIT) -c $< -o $@
+
 $(BUILD)/gui/%.o: gui/%.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/audio/%.o: audio/%.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD)/graphics/%.o: graphics/%.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -432,6 +464,8 @@ $(BUILD)/user_kill_embed.o: $(BUILD)/user/kill.elf
 $(BUILD)/user_touch_embed.o: $(BUILD)/user/touch.elf
 	$(LD) -r -b binary $< -o $@
 $(BUILD)/user_calc_embed.o: $(BUILD)/user/calc.elf
+	$(LD) -r -b binary $< -o $@
+$(BUILD)/user_ls_embed.o: $(BUILD)/user/ls.elf
 	$(LD) -r -b binary $< -o $@
 $(BUILD)/user_env_embed.o: $(BUILD)/user/env.elf
 	$(LD) -r -b binary $< -o $@
@@ -513,13 +547,15 @@ SETTINGS_OBJS = $(SETTINGS_SRCS:user/%.c=$(BUILD)/%.o)
 BROWSER_OBJS = $(BROWSER_SRCS:user/%.c=$(BUILD)/%.o)
 GUI_OBJS = $(GUI_SRCS:gui/%.c=$(BUILD)/gui/%.o)
 GAME_OBJS = $(GAME_SRCS:gui/%.c=$(BUILD)/gui/%.o)
+AUDIO_OBJS = $(AUDIO_SRCS:audio/%.c=$(BUILD)/audio/%.o)
 
-ALL_OBJS = $(KERNEL_OBJS) $(DRIVER_OBJS) $(FS_OBJS) $(NET_OBJS) $(LIB_OBJS) $(GUI_OBJS) $(GAME_OBJS) $(TERMINAL_OBJS) $(FILE_EXPLORER_OBJS) $(SETTINGS_OBJS) $(BROWSER_OBJS) $(BUILD)/smp_trampoline.o $(BUILD)/context_switch.o $(BUILD)/isr_stubs.o
+GRAPHICS_OBJS = $(BUILD)/graphics/graphics.o $(BUILD)/graphics/gfx3d.o
+ALL_OBJS = $(KERNEL_OBJS) $(DRIVER_OBJS) $(FS_OBJS) $(NET_OBJS) $(LIB_OBJS) $(GUI_OBJS) $(GRAPHICS_OBJS) $(GAME_OBJS) $(AUDIO_OBJS) $(TERMINAL_OBJS) $(FILE_EXPLORER_OBJS) $(SETTINGS_OBJS) $(BROWSER_OBJS) $(BUILD)/smp_trampoline.o $(BUILD)/context_switch.o $(BUILD)/isr_stubs.o
 
 $(BUILD)/kernel.elf: $(BUILD)/kernel_entry.o $(ALL_OBJS) \
     $(BUILD)/user_hello_embed.o $(BUILD)/user_forkdemo_embed.o $(BUILD)/user_stacktrip_embed.o \
     $(BUILD)/user_sh_embed.o \
-    $(BUILD)/user_cat_embed.o $(BUILD)/user_echo_embed.o \
+    $(BUILD)/user_cat_embed.o $(BUILD)/user_echo_embed.o $(BUILD)/user_ls_embed.o \
     $(BUILD)/user_date_embed.o $(BUILD)/user_uname_embed.o \
     $(BUILD)/user_kill_embed.o $(BUILD)/user_touch_embed.o $(BUILD)/user_calc_embed.o \
     $(BUILD)/user_env_embed.o $(BUILD)/user_version_embed.o \
@@ -679,8 +715,26 @@ ensure-bootable: $(BUILD)/myos.img $(BUILD)/data.img
 		$(MAKE) --no-print-directory $(BUILD)/myos.img; \
 	fi
 
+.PHONY: proxy
+proxy:
+	python3 tools/myos_https_proxy.py --port 8088
+
+.PHONY: run
 run: ensure-bootable $(BUILD)/myos.img $(BUILD)/data.img
-	qemu-system-x86_64 -drive file=$(BUILD)/myos.img,format=raw,if=ide -m 1G -smp 1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) -vga std -display gtk,gl=off -serial stdio -no-reboot
+	@PROXY_PID=""; \
+	if ! ss -tln 2>/dev/null | grep -q ':8088 '; then \
+	  python3 tools/myos_https_proxy.py --port 8088 & \
+	  PROXY_PID=$$!; \
+	fi; \
+	trap '[ -n "$$PROXY_PID" ] && kill "$$PROXY_PID" 2>/dev/null || true' EXIT INT TERM; \
+	qemu-system-x86_64 -enable-kvm -cpu qemu64 -m 1G -smp 1 \
+	  -drive file=$(BUILD)/myos.img,format=raw,if=ide \
+	  -device ich9-ahci,id=ahci \
+	  -drive file=$(BUILD)/data.img,format=raw,if=none,id=sata0 \
+	  -device ide-hd,drive=sata0,bus=ahci.0 \
+	  -netdev user,id=n0,hostfwd=tcp::8080-:8080 -device e1000,netdev=n0 \
+	  -audiodev alsa,id=snd0 -device AC97,audiodev=snd0 \
+	  -vga std -display gtk,gl=off -serial stdio -no-reboot
 
 run-console: ensure-bootable $(BUILD)/myos.img $(BUILD)/data.img
 	qemu-system-x86_64 -drive file=$(BUILD)/myos.img,format=raw,if=ide -m 1G -smp 1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) -vga std -nographic -serial mon:stdio -no-reboot

@@ -30,6 +30,11 @@
 #include "power_net.h"
 #include "../net/socket.h"
 #include "pkg.h"
+#include "archive.h"
+extern int pkg_dpkg_list_to_buf(char *out_buf, size_t max_len);
+extern int pkg_show_to_buf(const char *name, char *out_buf, size_t max_len);
+extern int pkg_install_deb_file_to_buf(const char *filepath, char *out_buf, size_t max_len);
+extern int pkg_remove_to_buf(const char *name, char *out_buf, size_t max_len);
 #include "../fs/novafs.h"
 #include <errno.h>
 
@@ -741,6 +746,30 @@ static int32_t sys_getcwd(uint64_t buf_ptr, uint64_t size, uint64_t a3,
     return (int32_t)cwd_len;
 }
 
+/* Resolve a user-supplied path against the process cwd: relative paths (the
+ * shell's bare names, e.g. "test" from /home) become absolute, because
+ * vfs_resolve_path() only walks absolute paths. Returns 0, or -EINVAL when
+ * the joined result would not fit. */
+static int32_t resolve_user_path(const char *cwd, const char *in,
+                                 char *out, uint32_t outsz) {
+    if (in[0] == '/') {
+        if (strlen(in) + 1 > outsz) return -EINVAL;
+        strcpy(out, in);
+        return 0;
+    }
+    if (!cwd || cwd[0] == '\0') cwd = "/";
+    uint32_t clen = (uint32_t)strlen(cwd);
+    uint32_t plen = (uint32_t)strlen(in);
+    uint32_t sep = (cwd[clen - 1] == '/') ? 0 : 1;
+    if (clen + sep + plen + 1 > outsz) return -EINVAL;
+    memcpy(out, cwd, clen);
+    uint32_t o = clen;
+    if (sep) out[o++] = '/';
+    memcpy(out + o, in, plen);
+    out[o + plen] = '\0';
+    return 0;
+}
+
 static int32_t sys_chdir(uint64_t path_ptr, uint64_t a2, uint64_t a3,
                           uint64_t a4, uint64_t a5, uint64_t a6) {
     (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
@@ -752,12 +781,18 @@ static int32_t sys_chdir(uint64_t path_ptr, uint64_t a2, uint64_t a3,
                            (const char *)(uintptr_t)path_ptr) != 0)
         return -EFAULT;
 
-    vfs_node_t *node = vfs_resolve_path(path_buf);
+    /* Relative paths resolve against the process cwd. */
+    char resolved[512];
+    int32_t rr = resolve_user_path(process_get_cwd(proc), path_buf,
+                                   resolved, sizeof(resolved));
+    if (rr != 0) return rr;
+
+    vfs_node_t *node = vfs_resolve_path(resolved);
     if (!node || !(node->flags & VFS_DIRECTORY))
         return -ENOENT;
 
-    /* Update process cwd */
-    process_set_cwd(proc, path_buf);
+    /* Update process cwd (store the absolute form). */
+    process_set_cwd(proc, resolved);
     return 0;
 }
 
@@ -772,18 +807,32 @@ static int32_t sys_mkdir(uint64_t path_ptr, uint64_t mode, uint64_t a3,
                            (const char *)(uintptr_t)path_ptr) != 0)
         return -EFAULT;
 
-    /* Find parent directory */
-    char parent[256], name[64];
-    int last_slash = -1;
-    for (int i = 0; path_buf[i]; i++) {
-        if (path_buf[i] == '/') last_slash = i;
-    }
-    if (last_slash <= 0) return -EINVAL;
+    /* The shell passes bare names ("mkdir test" while cwd is /home). The old
+     * code split on the last '/' and bailed with -EINVAL whenever the name
+     * had no slash, so relative mkdir never reached the filesystem at all.
+     * Join onto the cwd first; the result is always absolute. */
+    char resolved[512];
+    int32_t rr = resolve_user_path(process_get_cwd(proc), path_buf,
+                                   resolved, sizeof(resolved));
+    if (rr != 0) return rr;
 
-    strncpy(parent, path_buf, last_slash);
-    parent[last_slash] = '\0';
-    strncpy(name, path_buf + last_slash + 1, sizeof(name) - 1);
+    /* Find parent directory */
+    char parent[512], name[64];
+    int last_slash = -1;
+    for (int i = 0; resolved[i]; i++) {
+        if (resolved[i] == '/') last_slash = i;
+    }
+    if (last_slash < 0) return -EINVAL;
+    if (last_slash == 0) {
+        strcpy(parent, "/");
+    } else {
+        strncpy(parent, resolved, last_slash);
+        parent[last_slash] = '\0';
+    }
+    strncpy(name, resolved + last_slash + 1, sizeof(name) - 1);
     name[sizeof(name) - 1] = '\0';
+    if (name[0] == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return -EINVAL;
 
     vfs_node_t *dir = vfs_resolve_path(parent);
     if (!dir || !(dir->flags & VFS_DIRECTORY)) return -ENOENT;
@@ -829,7 +878,7 @@ static int32_t sys_unlink(uint64_t path_ptr, uint64_t a2, uint64_t a3,
     return -ENOSYS;
 }
 
-static int32_t sys_readdir(uint64_t fd, uint64_t name_buf, uint64_t index,
+static int32_t sys_readdir(uint64_t fd, uint64_t index, uint64_t name_buf,
                             uint64_t a4, uint64_t a5, uint64_t a6) {
     (void)a4; (void)a5; (void)a6;
     process_t *proc = process_get_current();
@@ -1656,17 +1705,26 @@ static int32_t sys_os_control(uint64_t cmd, uint64_t a1, uint64_t a2, uint64_t a
         }
         case OS_CMD_DRIVER_LIST: {
             int n = driver_count();
-            char out[1024] = "";
+            if (!a1 || a2 == 0) return n;
+            size_t cap = (a2 < 4096) ? (size_t)a2 : 4096;
+            char *out = (char *)kmalloc(cap);
+            if (!out) return -1;
+            out[0] = '\0';
             for (int i = 0; i < n; i++) {
                 const myos_driver_info_t *d = driver_get(i);
                 if (d) {
                     char line[128];
                     snprintf(line, sizeof(line), "%s (%s, %s): %s\n",
                              d->name, d->category, d->status, d->description);
-                    os_cat(out, sizeof(out), line);
+                    os_cat(out, cap, line);
                 }
             }
-            if (copy_to_user((void *)(uintptr_t)a1, out, strlen(out) + 1) != 0) return -1;
+            size_t len = strlen(out) + 1;
+            if (len > cap) len = cap;
+            out[len - 1] = '\0';
+            int cp = copy_to_user((void *)(uintptr_t)a1, out, len);
+            kfree(out);
+            if (cp != 0) return -1;
             return n;
         }
         case OS_CMD_PCI_LIST: {
@@ -1775,7 +1833,17 @@ static int32_t sys_os_control(uint64_t cmd, uint64_t a1, uint64_t a2, uint64_t a
         case OS_CMD_PKG_REMOVE: {
             char name[64];
             if (copy_str_from_user(name, sizeof(name), (const char *)(uintptr_t)a1) != 0) return -1;
-            return pkg_remove(name);
+            char kbuf[1024];
+            kbuf[0] = '\0';
+            size_t cap = (a2 && a3 > 0) ? (a3 < sizeof(kbuf) ? (size_t)a3 : sizeof(kbuf)) : 0;
+            int rc = pkg_remove_to_buf(name, kbuf, cap);
+            if (cap > 0) {
+                size_t len = strlen(kbuf) + 1;
+                if (len > cap) len = cap;
+                kbuf[len - 1] = '\0';
+                if (copy_to_user((void *)(uintptr_t)a2, kbuf, len) != 0) return -1;
+            }
+            return rc;
         }
         case OS_CMD_PKG_UPDATE: {
             return pkg_update();
@@ -1787,17 +1855,49 @@ static int32_t sys_os_control(uint64_t cmd, uint64_t a1, uint64_t a2, uint64_t a
         case OS_CMD_PKG_SHOW: {
             char name[64];
             if (copy_str_from_user(name, sizeof(name), (const char *)(uintptr_t)a1) != 0) return -1;
-            pkg_show(name);
-            return 0;
+            char kbuf[1024];
+            kbuf[0] = '\0';
+            size_t cap = (a2 && a3 > 0) ? (a3 < sizeof(kbuf) ? (size_t)a3 : sizeof(kbuf)) : 0;
+            int rc = pkg_show_to_buf(name, kbuf, cap);
+            if (cap > 0) {
+                size_t len = strlen(kbuf) + 1;
+                if (len > cap) len = cap;
+                kbuf[len - 1] = '\0';
+                if (copy_to_user((void *)(uintptr_t)a2, kbuf, len) != 0) return -1;
+            }
+            return rc;
         }
         case OS_CMD_PKG_STATUS: {
-            pkg_dpkg_list();
-            return 0;
+            char kbuf[1024];
+            kbuf[0] = '\0';
+            size_t cap = (a1 && a2 > 0) ? (a2 < sizeof(kbuf) ? (size_t)a2 : sizeof(kbuf)) : 0;
+            int rc = pkg_dpkg_list_to_buf(kbuf, cap);
+            if (cap > 0) {
+                size_t len = strlen(kbuf) + 1;
+                if (len > cap) len = cap;
+                kbuf[len - 1] = '\0';
+                if (copy_to_user((void *)(uintptr_t)a1, kbuf, len) != 0) return -1;
+            }
+            return rc;
         }
         case OS_CMD_PKG_INSTALL_FILE: {
             char path[128];
             if (copy_str_from_user(path, sizeof(path), (const char *)(uintptr_t)a1) != 0) return -1;
-            return pkg_install_deb_file(path);
+            char resolved[256];
+            process_t *proc = process_get_current();
+            const char *cwd = proc ? process_get_cwd(proc) : "/";
+            if (resolve_user_path(cwd, path, resolved, sizeof(resolved)) != 0) return -EINVAL;
+            char kbuf[1024];
+            kbuf[0] = '\0';
+            size_t cap = (a2 && a3 > 0) ? (a3 < sizeof(kbuf) ? (size_t)a3 : sizeof(kbuf)) : 0;
+            int rc = pkg_install_deb_file_to_buf(resolved, kbuf, cap);
+            if (cap > 0) {
+                size_t len = strlen(kbuf) + 1;
+                if (len > cap) len = cap;
+                kbuf[len - 1] = '\0';
+                if (copy_to_user((void *)(uintptr_t)a2, kbuf, len) != 0) return -1;
+            }
+            return rc;
         }
         case OS_CMD_NOVAFS_STATUS: {
             novafs_print_stats();
@@ -1817,6 +1917,140 @@ static int32_t sys_os_control(uint64_t cmd, uint64_t a1, uint64_t a2, uint64_t a
             if (cols < 0) cols = 0;
             if (rows < 0) rows = 0;
             return (int32_t)(((uint32_t)rows << 16) | (uint32_t)cols);
+        }
+        case OS_CMD_SYS_3DINFO: {
+            extern void gpu_get_info(void *out);
+            struct {
+                const char *backend;
+                uint16_t pci_vendor, pci_device;
+                uint32_t width, height, num_capsets;
+                bool virgl_enabled, edid_enabled, ctx_active;
+            } gi;
+            gpu_get_info(&gi);
+            char buf[256];
+            int n = snprintf(buf, sizeof(buf),
+                "GPU Backend : %s\n"
+                "PCI ID      : %04x:%04x\n"
+                "Resolution  : %ux%u\n"
+                "VirGL 3D    : %s (ctx=%d, capsets=%u)\n"
+                "EDID        : %s\n"
+                "SW Fallback : Q16.16 fixed-point rasterizer active\n",
+                gi.backend ? gi.backend : "BGA",
+                gi.pci_vendor, gi.pci_device,
+                gi.width, gi.height,
+                gi.virgl_enabled ? "enabled" : "unavailable",
+                gi.ctx_active ? 1 : 0, gi.num_capsets,
+                gi.edid_enabled ? "yes" : "no");
+            if (n < 0) n = 0;
+            if (a1 && a2 > 0) {
+                size_t len = (size_t)n;
+                if (len >= a2) len = a2 - 1;
+                if (copy_to_user((void *)(uintptr_t)a1, buf, len) != 0)
+                    return -EFAULT;
+                char nul = '\0';
+                if (copy_to_user((void *)(uintptr_t)(a1 + len), &nul, 1) != 0)
+                    return -EFAULT;
+                return (int32_t)len;
+            }
+            return 0;
+        }
+        case OS_CMD_DNS_SERVER: { /* read configured DNS IPv4 (host order) */
+            extern uint32_t dns_get_server(void);
+            uint32_t srv = dns_get_server();
+            if (a1 && a2 >= sizeof(uint32_t)) {
+                if (copy_to_user((void *)(uintptr_t)a1, &srv, sizeof(srv)) != 0)
+                    return -EFAULT;
+                return 0;
+            }
+            return (srv != 0) ? 1 : 0;
+        }
+        case OS_CMD_ARCHIVE_LIST: {
+            os_archive_req_t req;
+            if (copy_from_user(&req, (const void *)(uintptr_t)a1, sizeof(req)) != 0)
+                return -EFAULT;
+            req.src[sizeof(req.src) - 1] = '\0';
+            char resolved[256];
+            process_t *proc = process_get_current();
+            const char *cwd = proc ? process_get_cwd(proc) : "/";
+            if (resolve_user_path(cwd, req.src, resolved, sizeof(resolved)) != 0)
+                return -EINVAL;
+            archive_entry_t entries[64];
+            int count = archive_list(resolved, entries, 64);
+            if (count < 0) return count;
+            char kbuf[2048];
+            size_t off = 0;
+            kbuf[0] = '\0';
+            for (int i = 0; i < count && off + 8 < sizeof(kbuf); i++) {
+                const char *kind = entries[i].is_dir ? "d" : "-";
+                const char *meth = entries[i].method == 8 ? "deflate"
+                                 : entries[i].method == 1 ? "rle" : "store";
+                int w = snprintf(kbuf + off, sizeof(kbuf) - off,
+                                 "%s %8u -> %8u  %-7s  %s\n",
+                                 kind, (unsigned)entries[i].orig_size,
+                                 (unsigned)entries[i].comp_size, meth,
+                                 entries[i].name);
+                if (w <= 0) break;
+                if ((size_t)w >= sizeof(kbuf) - off) {
+                    off = sizeof(kbuf) - 1;
+                    break;
+                }
+                off += (size_t)w;
+            }
+            if (a2 && a3 > 0) {
+                size_t cap = (a3 < sizeof(kbuf)) ? (size_t)a3 : sizeof(kbuf);
+                size_t len = strlen(kbuf) + 1;
+                if (len > cap) len = cap;
+                kbuf[len - 1] = '\0';
+                if (copy_to_user((void *)(uintptr_t)a2, kbuf, len) != 0)
+                    return -EFAULT;
+            }
+            return count;
+        }
+        case OS_CMD_ARCHIVE_EXTRACT:
+        case OS_CMD_ARCHIVE_CREATE:
+        case OS_CMD_ARCHIVE_GZIP:
+        case OS_CMD_ARCHIVE_GUNZIP:
+        case OS_CMD_ARCHIVE_RLE: {
+            os_archive_req_t req;
+            if (copy_from_user(&req, (const void *)(uintptr_t)a1, sizeof(req)) != 0)
+                return -EFAULT;
+            req.src[sizeof(req.src) - 1] = '\0';
+            req.dst[sizeof(req.dst) - 1] = '\0';
+            process_t *proc = process_get_current();
+            const char *cwd = proc ? process_get_cwd(proc) : "/";
+            char rsrc[256], rdst[256];
+            if (resolve_user_path(cwd, req.src, rsrc, sizeof(rsrc)) != 0)
+                return -EINVAL;
+            if (req.dst[0]) {
+                if (resolve_user_path(cwd, req.dst, rdst, sizeof(rdst)) != 0)
+                    return -EINVAL;
+            } else {
+                rdst[0] = '\0';
+            }
+            char kbuf[512];
+            kbuf[0] = '\0';
+            int rc = -1;
+            if (cmd == OS_CMD_ARCHIVE_EXTRACT) {
+                rc = archive_extract(rsrc, rdst[0] ? rdst : cwd, kbuf, sizeof(kbuf));
+            } else if (cmd == OS_CMD_ARCHIVE_CREATE) {
+                rc = archive_create(rsrc, rdst, req.format, kbuf, sizeof(kbuf));
+            } else if (cmd == OS_CMD_ARCHIVE_GZIP) {
+                rc = archive_gzip_file(rsrc, rdst[0] ? rdst : NULL, kbuf, sizeof(kbuf));
+            } else if (cmd == OS_CMD_ARCHIVE_GUNZIP) {
+                rc = archive_gunzip_file(rsrc, rdst[0] ? rdst : NULL, kbuf, sizeof(kbuf));
+            } else {
+                rc = req.format ? archive_rle_decompress_file(rsrc, rdst, kbuf, sizeof(kbuf))
+                                : archive_rle_compress_file(rsrc, rdst, kbuf, sizeof(kbuf));
+            }
+            if (a2 && a3 > 0) {
+                size_t cap = (a3 < sizeof(kbuf)) ? (size_t)a3 : sizeof(kbuf);
+                size_t len = strlen(kbuf) + 1;
+                if (len > cap) len = cap;
+                kbuf[len - 1] = '\0';
+                if (copy_to_user((void *)(uintptr_t)a2, kbuf, len) != 0)
+                    return -EFAULT;
+            }
+            return rc;
         }
         default:
             return -1;

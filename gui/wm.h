@@ -17,10 +17,10 @@
  */
 
 #define WM_MAX_WINDOWS  16
-#define WM_TITLEBAR_H    30
-#define WM_BORDER_W       1
+#define WM_TITLEBAR_H    36      /* Modern titlebar height (34-38px range) */
+#define WM_BORDER_W       1       /* 1px border */
 #define WM_SHADOW_PAD    22
-#define WM_RADIUS        12
+#define WM_RADIUS        12      /* Rounded radius 10-12px */
 #define WM_MIN_W        240
 #define WM_MIN_H        120
 #define WM_TITLE_MAX     64
@@ -109,6 +109,7 @@ typedef struct wm_window {
 
 void      wm_init(int screen_w, int screen_h);
 void      wm_resize(int w, int h);
+void      wm_set_work_margins(int top_h, int bottom_h);
 void      wm_shutdown(void);
 
 wm_window_t *wm_create(const char *title, int x, int y, int w, int h);

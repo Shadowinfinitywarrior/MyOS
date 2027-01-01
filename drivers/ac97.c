@@ -72,18 +72,22 @@ void ac97_probe(void) {
     if (pci_find_device(0x8086, 0x2415, &info)) {
         uint32_t bar0 = pci_get_bar(info.loc.bus, info.loc.slot, info.loc.func, 0);
         uint32_t bar1 = pci_get_bar(info.loc.bus, info.loc.slot, info.loc.func, 1);
-        pci_enable_bus_master(info.loc.bus, info.loc.slot, info.loc.func);
-        ac97_init((uint16_t)(bar0 & ~3u), (uint16_t)(bar1 & ~3u), info.irq_line);
-        return;
+        if (bar0 && bar1) {
+            pci_enable_bus_master(info.loc.bus, info.loc.slot, info.loc.func);
+            ac97_init((uint16_t)(bar0 & ~3u), (uint16_t)(bar1 & ~3u), info.irq_line);
+            return;
+        }
     }
 
     /* Probe by PCI Multimedia Audio Controller class 0x04 subclass 0x01 */
     if (pci_find_by_class(0x04, 0x01, &dev)) {
         uint32_t bar0 = dev.bars[0];
         uint32_t bar1 = dev.bars[1];
-        pci_enable_bus_master(dev.loc.bus, dev.loc.slot, dev.loc.func);
-        ac97_init((uint16_t)(bar0 & ~3u), (uint16_t)(bar1 & ~3u), dev.irq_line);
-        return;
+        if (bar0 && bar1) {
+            pci_enable_bus_master(dev.loc.bus, dev.loc.slot, dev.loc.func);
+            ac97_init((uint16_t)(bar0 & ~3u), (uint16_t)(bar1 & ~3u), dev.irq_line);
+            return;
+        }
     }
 
     ac97_present = false;

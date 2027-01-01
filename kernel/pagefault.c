@@ -298,6 +298,31 @@ void pagefault_handler(registers_t *regs) {
         if (proc) {
             kprintf("[PAGEFAULT]   current process: '%s' (pid=%d)\n", proc->name, proc->pid);
         }
+
+        /* On-screen framebuffer panic dump for bare-metal laptops without COM1 */
+        {
+            extern void fbcon_clear(void);
+            extern void fbcon_set_color(uint32_t fg, uint32_t bg);
+            extern void fbcon_write(const char *s);
+            extern void fb_flush(void);
+            char scr[320];
+            snprintf(scr, sizeof(scr),
+                     "\n=== MYOS KERNEL PAGE FAULT ===\n"
+                     "fault_addr : 0x%llx\n"
+                     "error_code : 0x%llx\n"
+                     "rip        : 0x%llx\n"
+                     "process    : %s (pid=%d)\n"
+                     "System halted.\n",
+                     (unsigned long long)fault_addr,
+                     (unsigned long long)error_code,
+                     (unsigned long long)regs->rip,
+                     proc ? proc->name : "kernel",
+                     proc ? proc->pid : 0);
+            fbcon_set_color(0x00FFFFFFu, 0x007F1D1Du);
+            fbcon_clear();
+            fbcon_write(scr);
+            fb_flush();
+        }
         
         /* Try to disassemble the faulting instruction */
         kprintf("[PAGEFAULT] Faulting instruction bytes: ");

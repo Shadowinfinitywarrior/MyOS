@@ -15,6 +15,7 @@ static uint8_t ne2k_inb(uint16_t port) { return inb(port); }
 
 bool ne2k_detect(void) {
     uint8_t val = ne2k_inb(NE2K_IO_BASE + NE2K_RESET);
+    if (val == 0xFF) return false;
     ne2k_outb(NE2K_IO_BASE + NE2K_RESET, 0x01);
     for (volatile int i = 0; i < 1000; i++);
     uint8_t val2 = ne2k_inb(NE2K_IO_BASE + NE2K_RESET);
@@ -25,6 +26,10 @@ int ne2k_init(uint16_t io_base, uint8_t irq) {
     ne2k.io_base = io_base;
     ne2k.irq = irq;
     ne2k.shared_ram = (uint8_t *)paging_map_mmio(NE2K_MEM_BASE, 0x8000);
+    if (!ne2k.shared_ram) {
+        driver_register("ne2k", "network", "error", "NE2000 MMIO mapping failed");
+        return -1;
+    }
     ne2k_outb(io_base + NE2K_RESET, 0x01);
     for (volatile int i = 0; i < 1000; i++);
     ne2k_outb(io_base + NE2K_INTR_MASK, 0xFF);

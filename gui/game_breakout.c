@@ -444,8 +444,8 @@ static void brk_paint(game_t *g, surface_t *s, const rect_t *c) {
         surface_rounded_outline(s, &panel, 8, TH_BORDER, 1);
         const char *msg = "GAME OVER";
         color_t mc = TH_BTN_CLOSE;
-        int w = text_width(font_bold_sized(24), msg);
-        text_draw(s, font_bold_sized(24), cx - w / 2, panel.y + 14, msg, mc);
+        int w = text_width(font_bold_sized(18), msg);
+        text_draw(s, font_bold_sized(18), cx - w / 2, panel.y + 14, msg, mc);
         char line[24];
         int n = 0;
         const char *lbl = "Score ";

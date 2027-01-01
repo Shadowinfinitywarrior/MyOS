@@ -589,7 +589,7 @@ static int fat_dir_flush(fat_fs_t *fs, vfs_node_t *dir_node, fat_dir_buf_t *dir)
     return 0;
 }
 
-static int fat_dir_set_cluster(fat_fs_t *fs, vfs_node_t *dir, uint32_t slot, uint32_t cluster) {
+__attribute__((unused)) static int fat_dir_set_cluster(fat_fs_t *fs, vfs_node_t *dir, uint32_t slot, uint32_t cluster) {
     fat_dir_buf_t db;
     if (fat_dir_load(fs, (uint32_t)(uintptr_t)dir->inode, &db) != 0) return -1;
     if (slot + 32 > db.size) { fat_dir_free(&db); return -1; }
@@ -759,9 +759,17 @@ static void fat_make_83(const char *name, char out[11]) {
     }
 }
 
+/* Helper to fill a fat_dir_entry's name and ext fields from an 8.3 name */
+static void fat_fill_name_ext(const char *name, fat_dir_entry_t *entry) {
+    char tmp[11];
+    fat_make_83(name, tmp);
+    memcpy(entry->name, tmp, 8);
+    memcpy(entry->ext, tmp + 8, 3);
+}
+
 /* Find a free 32-byte slot (0xE5 = deleted, 0x00 = never used). Extends the
- * directory by one zeroed cluster when full (impossible for the fixed FAT16
- * root region, which reports -1). */
+ * directory by one zeroed cluster when full (for FAT32/clustered dirs).
+ * For FAT16 root directory, returns -ENOSPC if full. */
 static int fat_dir_find_free_slot(fat_fs_t *fs, uint32_t dir_cluster, fat_dir_buf_t *dir,
                                   uint32_t *slot) {
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -773,7 +781,11 @@ static int fat_dir_find_free_slot(fat_fs_t *fs, uint32_t dir_cluster, fat_dir_bu
                 return 0;
             }
         }
-        if (dir_cluster == 0 && !fs->fat32) { fat_dir_free(dir); return -1; }
+        if (dir_cluster == 0 && !fs->fat32) {
+            /* FAT16 root directory is fixed-size and full */
+            fat_dir_free(dir);
+            return -ENOSPC;
+        }
         uint32_t first = dir_cluster;
         if (fat_chain_append(fs, &first, 1) != 0) { fat_dir_free(dir); return -1; }
         uint32_t last = first, eoc = fat_eoc(fs), next = 0;
@@ -799,7 +811,7 @@ static int fat_dir_create(vfs_node_t *node, const char *name, uint32_t mode) {
     if (fat_dir_find_free_slot(fs, (uint32_t)(uintptr_t)node->inode, &dir, &slot) != 0) return -1;
     fat_dir_entry_t e;
     memset(&e, 0, sizeof(e));
-    fat_make_83(name, e.name);
+    fat_fill_name_ext(name, &e);
     e.attr = (mode & S_IWUSR) ? FAT_ATTR_ARCHIVE : (FAT_ATTR_ARCHIVE | FAT_ATTR_READ_ONLY);
     fat_pack_datetime(&e.create_date, &e.create_time, &e.create_time_tenths);
     e.modify_date = e.create_date;
@@ -812,16 +824,8 @@ static int fat_dir_create(vfs_node_t *node, const char *name, uint32_t mode) {
     return rc;
 }
 
-static int fat_dir_mkdir(vfs_node_t *node, const char *name, uint32_t mode) {
-    fat_fs_t *fs = fat_of(node);
-    if (fat_dir_finddir(node, name)) return -EEXIST;
-    if (fat_dir_create(node, name, S_IFDIR | (mode & 0777)) != 0) return -1;
-
-    uint32_t cluster = 0;
-    if (fat_chain_append(fs, &cluster, 1) != 0) return -1;
-    if (fat_zero_clusters(fs, cluster, 1) != 0) return -1;
-
-    /* Dot entries: "." -> new cluster, ".." -> parent (0 = root). */
+/* Helper: write dot/.. entries to a new directory cluster */
+static int fat_write_dot_entries(fat_fs_t *fs, uint32_t cluster, uint32_t parent_cluster) {
     uint32_t cc = fat_cluster_bytes(fs);
     uint8_t *cb = (uint8_t *)kmalloc(cc);
     if (!cb) return -1;
@@ -838,21 +842,61 @@ static int fat_dir_mkdir(vfs_node_t *node, const char *name, uint32_t mode) {
     dotdot->attr = FAT_ATTR_DIRECTORY;
     fat_pack_datetime(&dotdot->create_date, &dotdot->create_time, &dotdot->create_time_tenths);
     dotdot->modify_date = dotdot->create_date; dotdot->modify_time = dotdot->create_time;
-    uint32_t parent_cluster = (uint32_t)(uintptr_t)node->inode;
-    if (parent_cluster == 0 && fs->fat32) parent_cluster = fs->root_cluster;
     dotdot->first_cluster_hi = (uint16_t)(parent_cluster >> 16);
     dotdot->first_cluster_lo = (uint16_t)(parent_cluster & 0xFFFF);
     int rc = fat_rw_cluster(fs, cluster, cb, true);
     kfree(cb);
+    return rc;
+}
+
+static int fat_dir_mkdir(vfs_node_t *parent, const char *name, uint32_t mode) {
+    (void)mode;
+    fat_fs_t *fs = fat_of(parent);
+    if (strlen(name) == 0 || strlen(name) >= 13) return -EINVAL;
+    if (fat_dir_finddir(parent, name)) return -EEXIST;
+
+    uint32_t dir_cluster = (uint32_t)(uintptr_t)parent->inode;
+
+    /* Find a free 32-byte slot in the parent. For the fixed FAT16 root
+     * region (dir_cluster == 0) this scans the root sectors and only fails
+     * with -ENOSPC when the root really is full; clustered directories grow
+     * by one zeroed cluster when their chain runs out. */
+    fat_dir_buf_t dir;
+    uint32_t slot = 0;
+    int fr = fat_dir_find_free_slot(fs, dir_cluster, &dir, &slot);
+    if (fr != 0) return fr;
+
+    /* Allocate and zero one cluster for the new directory. */
+    uint32_t cluster = 0;
+    if (fat_chain_append(fs, &cluster, 1) != 0) { fat_dir_free(&dir); return -1; }
+    if (fat_zero_clusters(fs, cluster, 1) != 0) { fat_dir_free(&dir); return -1; }
+
+    /* Build the directory entry and point it at the new cluster. The previous
+     * version left first_cluster_hi/lo at 0, so even a "successful" mkdir
+     * produced an entry that pointed at nothing. */
+    fat_dir_entry_t de;
+    memset(&de, 0, sizeof(de));
+    fat_fill_name_ext(name, &de);
+    de.attr = FAT_ATTR_DIRECTORY;
+    fat_pack_datetime(&de.create_date, &de.create_time, &de.create_time_tenths);
+    de.modify_date = de.create_date;
+    de.modify_time = de.create_time;
+    de.access_date = de.create_date;
+    de.first_cluster_hi = (uint16_t)(cluster >> 16);
+    de.first_cluster_lo = (uint16_t)(cluster & 0xFFFF);
+    de.file_size = 0;
+    memcpy(dir.data + slot, &de, 32);
+
+    /* Persist the mutated parent directory: the fixed root-sector region for
+     * the FAT16 root, the cluster chain otherwise. The previous version
+     * memcpy'd the entry into the buffer but never wrote it back for the
+     * clustered case, so the entry only lived in RAM. */
+    int rc = fat_dir_flush(fs, parent, &dir);
+    fat_dir_free(&dir);
     if (rc != 0) return rc;
 
-    /* Point the new entry at its cluster. */
-    uint32_t slot = 0;
-    vfs_node_t *self = fat_dir_lookup(node, name, &slot);
-    if (!self) return -1;
-    rc = fat_dir_set_cluster(fs, node, slot, cluster);
-    kfree(self);
-    return rc;
+    /* "." -> new cluster, ".." -> parent (0 == FAT16 root). */
+    return fat_write_dot_entries(fs, cluster, dir_cluster);
 }
 
 static int fat_dir_unlink(vfs_node_t *node, const char *name) {

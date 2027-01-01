@@ -13,7 +13,7 @@ void touch_init(uint8_t dev_type, uint16_t max_x, uint16_t max_y) {
     g_touch.max_y = max_y ? max_y : 4096U;
     g_touch.palm_width_thresh = 180U;
 #ifndef MYOS_HOST_TEST
-    driver_register("touch", "input", "ready", "Multi-Touch Touchpad & Touchscreen Driver");
+    driver_register("touch", "input", "none", "Touchpad/touchscreen hardware not attached");
 #endif
 }
 

@@ -15,7 +15,7 @@ void printer_init(void) {
     g_job_count = 0;
     g_next_job_id = 1;
 #ifndef MYOS_HOST_TEST
-    driver_register("printer", "peripheral", "ready", "USB Printer (IEEE-1284) & Scanner Driver");
+    driver_register("printer", "peripheral", "none", "USB printer/scanner not attached");
 #endif
 }
 

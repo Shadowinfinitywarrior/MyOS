@@ -63,34 +63,49 @@ static inline void nvme_write64(uint32_t off, uint64_t val) {
     nvme_write32(off + 4U, (uint32_t)(val >> 32));
 }
 
-static void nvme_ring_sq_db(nvme_queue_t *q) {
+static int nvme_ring_sq_db(nvme_queue_t *q) {
     uint32_t off = 0x1000U + (uint32_t)(2U * q->qid) * nvme_dstrd;
+    if (off + 4U > 16384U) return -1;
     nvme_write32(off, q->sq_tail);
+    return 0;
 }
 
-static void nvme_ring_cq_db(nvme_queue_t *q) {
+static int nvme_ring_cq_db(nvme_queue_t *q) {
     uint32_t off = 0x1000U + (uint32_t)(2U * q->qid + 1U) * nvme_dstrd;
+    if (off + 4U > 16384U) return -1;
     nvme_write32(off, q->cq_head);
+    return 0;
 }
 
 static int nvme_submit_and_poll(nvme_queue_t *q, const nvme_sqe_t *cmd, nvme_cqe_t *out_cqe) {
-    if (!q || !q->sq || !q->cq || !cmd) return -1;
+    if (!nvme_mmio || !q || !q->sq || !q->cq || !cmd || q->depth == 0) return -1;
     uint16_t tail = q->sq_tail;
     q->sq[tail] = *cmd;
     q->sq_tail = (uint16_t)((tail + 1U) % q->depth);
-    nvme_ring_sq_db(q);
+    barrier();
+    if (nvme_ring_sq_db(q) != 0) return -1;
+    barrier();
 
     for (volatile int spin = 0; spin < 2000000; spin++) {
         volatile nvme_cqe_t *cqe = &q->cq[q->cq_head];
         uint16_t st = cqe->status;
         if ((st & 1U) == q->cq_phase) {
-            if (out_cqe) *out_cqe = *cqe;
+            barrier();
+            if (out_cqe) {
+                out_cqe->result = cqe->result;
+                out_cqe->rsvd = cqe->rsvd;
+                out_cqe->sq_head = cqe->sq_head;
+                out_cqe->sq_id = cqe->sq_id;
+                out_cqe->cid = cqe->cid;
+                out_cqe->status = st;
+            }
             q->cq_head++;
             if (q->cq_head >= q->depth) {
                 q->cq_head = 0;
                 q->cq_phase ^= 1U;
             }
-            nvme_ring_cq_db(q);
+            barrier();
+            (void)nvme_ring_cq_db(q);
             return ((st >> 1) & 0x7FFU) == 0 ? 0 : -1;
         }
     }
@@ -99,40 +114,69 @@ static int nvme_submit_and_poll(nvme_queue_t *q, const nvme_sqe_t *cmd, nvme_cqe
 
 static int nvme_setup_queues(void) {
     uint64_t cap = nvme_read64(NVME_REG_CAP);
-    nvme_dstrd = 4U << ((cap >> 32) & 0x0FU);
+    if (cap == 0 || cap == 0xFFFFFFFFFFFFFFFFULL) return -1;
+    uint32_t dstrd_shift = (uint32_t)((cap >> 32) & 0x0FU);
+    if (dstrd_shift > 8U) return -1; /* keep doorbell offsets inside 16 KiB mapping */
+    nvme_dstrd = 4U << dstrd_shift;
+
+    uint32_t mqes = (uint32_t)(cap & 0xFFFFU) + 1U;
+    uint16_t qdepth = NVME_QUEUE_DEPTH;
+    if (mqes < 2U) return -1;
+    if (mqes < (uint32_t)qdepth) qdepth = (uint16_t)mqes;
 
     /* Disable controller before configuring AQA/ASQ/ACQ */
     uint32_t cc = nvme_read32(NVME_REG_CC);
     if (cc & NVME_CC_EN) {
         nvme_write32(NVME_REG_CC, cc & ~NVME_CC_EN);
+        barrier();
         for (volatile int i = 0; i < 1000000; i++) {
-            if (!(nvme_read32(NVME_REG_CSTS) & NVME_CSTS_RDY)) break;
+            uint32_t csts = nvme_read32(NVME_REG_CSTS);
+            if (!(csts & NVME_CSTS_RDY) || (csts & (1U << 1))) break;
         }
+        barrier();
+        if (nvme_read32(NVME_REG_CSTS) & NVME_CSTS_RDY) return -1;
     }
 
     memset(&admin_q, 0, sizeof(admin_q));
     admin_q.qid = 0;
-    admin_q.depth = NVME_QUEUE_DEPTH;
+    admin_q.depth = qdepth;
     admin_q.cq_phase = 1;
     admin_q.sq_phys = pmm_alloc_page();
     admin_q.cq_phys = pmm_alloc_page();
-    if (!admin_q.sq_phys || !admin_q.cq_phys) return -1;
+    if (!admin_q.sq_phys || !admin_q.cq_phys) {
+        if (admin_q.sq_phys) pmm_free_page(admin_q.sq_phys);
+        if (admin_q.cq_phys) pmm_free_page(admin_q.cq_phys);
+        admin_q.sq_phys = admin_q.cq_phys = 0;
+        return -1;
+    }
     admin_q.sq = (nvme_sqe_t *)(uintptr_t)admin_q.sq_phys;
     admin_q.cq = (nvme_cqe_t *)(uintptr_t)admin_q.cq_phys;
     memset(admin_q.sq, 0, 4096);
     memset(admin_q.cq, 0, 4096);
+    barrier();
 
-    uint32_t aqa = ((uint32_t)(NVME_QUEUE_DEPTH - 1U) << 16) | (uint32_t)(NVME_QUEUE_DEPTH - 1U);
+    uint32_t aqa = ((uint32_t)(qdepth - 1U) << 16) | (uint32_t)(qdepth - 1U);
     nvme_write32(NVME_REG_AQA, aqa);
     nvme_write64(NVME_REG_ASQ, admin_q.sq_phys);
     nvme_write64(NVME_REG_ACQ, admin_q.cq_phys);
+    barrier();
 
     cc = NVME_CC_EN | NVME_CC_CSS_NVM | NVME_CC_MPS_4K | NVME_CC_IOSQES | NVME_CC_IOCQES;
     nvme_write32(NVME_REG_CC, cc);
+    barrier();
     for (volatile int i = 0; i < 1000000; i++) {
-        if (nvme_read32(NVME_REG_CSTS) & NVME_CSTS_RDY) break;
+        uint32_t csts = nvme_read32(NVME_REG_CSTS);
+        if ((csts & NVME_CSTS_RDY) || (csts & (1U << 1))) break;
     }
-    if (!(nvme_read32(NVME_REG_CSTS) & NVME_CSTS_RDY)) return -1;
+    barrier();
+    if (!(nvme_read32(NVME_REG_CSTS) & NVME_CSTS_RDY)) {
+        pmm_free_page(admin_q.sq_phys);
+        pmm_free_page(admin_q.cq_phys);
+        admin_q.sq_phys = admin_q.cq_phys = 0;
+        admin_q.sq = NULL;
+        admin_q.cq = NULL;
+        return -1;
+    }
 
     /* Identify Namespace 1 */
     uint64_t id_phys = pmm_alloc_page();
@@ -146,6 +190,7 @@ static int nvme_setup_queues(void) {
         cmd.prp1 = id_phys;
         cmd.cdw10 = 0; /* CNS=0: Identify Namespace */
         if (nvme_submit_and_poll(&admin_q, &cmd, NULL) == 0) {
+            barrier();
             uint64_t nsze = *(uint64_t *)(id_buf + 0);
             uint8_t flbas = id_buf[26] & 0x0FU;
             uint32_t lbaf = *(uint32_t *)(id_buf + 128 + (uint32_t)flbas * 4U);
@@ -159,15 +204,26 @@ static int nvme_setup_queues(void) {
     /* Create I/O CQ (qid=1) and I/O SQ (qid=1) */
     memset(&io_q, 0, sizeof(io_q));
     io_q.qid = 1;
-    io_q.depth = NVME_QUEUE_DEPTH;
+    io_q.depth = qdepth;
     io_q.cq_phase = 1;
     io_q.sq_phys = pmm_alloc_page();
     io_q.cq_phys = pmm_alloc_page();
-    if (!io_q.sq_phys || !io_q.cq_phys) return -1;
+    if (!io_q.sq_phys || !io_q.cq_phys) {
+        if (io_q.sq_phys) pmm_free_page(io_q.sq_phys);
+        if (io_q.cq_phys) pmm_free_page(io_q.cq_phys);
+        io_q.sq_phys = io_q.cq_phys = 0;
+        pmm_free_page(admin_q.sq_phys);
+        pmm_free_page(admin_q.cq_phys);
+        admin_q.sq_phys = admin_q.cq_phys = 0;
+        admin_q.sq = NULL;
+        admin_q.cq = NULL;
+        return -1;
+    }
     io_q.sq = (nvme_sqe_t *)(uintptr_t)io_q.sq_phys;
     io_q.cq = (nvme_cqe_t *)(uintptr_t)io_q.cq_phys;
     memset(io_q.sq, 0, 4096);
     memset(io_q.cq, 0, 4096);
+    barrier();
 
     nvme_sqe_t cq_cmd;
     memset(&cq_cmd, 0, sizeof(cq_cmd));
@@ -175,7 +231,7 @@ static int nvme_setup_queues(void) {
     cq_cmd.prp1 = io_q.cq_phys;
     cq_cmd.cdw10 = ((uint32_t)(io_q.depth - 1U) << 16) | io_q.qid;
     cq_cmd.cdw11 = 1U; /* PC=1 (Physically Contiguous) */
-    if (nvme_submit_and_poll(&admin_q, &cq_cmd, NULL) != 0) return -1;
+    if (nvme_submit_and_poll(&admin_q, &cq_cmd, NULL) != 0) goto fail_queues;
 
     nvme_sqe_t sq_cmd;
     memset(&sq_cmd, 0, sizeof(sq_cmd));
@@ -183,9 +239,18 @@ static int nvme_setup_queues(void) {
     sq_cmd.prp1 = io_q.sq_phys;
     sq_cmd.cdw10 = ((uint32_t)(io_q.depth - 1U) << 16) | io_q.qid;
     sq_cmd.cdw11 = ((uint32_t)io_q.qid << 16) | 1U; /* CQID=1 | PC=1 */
-    if (nvme_submit_and_poll(&admin_q, &sq_cmd, NULL) != 0) return -1;
+    if (nvme_submit_and_poll(&admin_q, &sq_cmd, NULL) != 0) goto fail_queues;
 
     return 0;
+
+fail_queues:
+    pmm_free_page(io_q.sq_phys);
+    pmm_free_page(io_q.cq_phys);
+    pmm_free_page(admin_q.sq_phys);
+    pmm_free_page(admin_q.cq_phys);
+    memset(&io_q, 0, sizeof(io_q));
+    memset(&admin_q, 0, sizeof(admin_q));
+    return -1;
 }
 
 static int nvme_blk_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buf) {
@@ -198,28 +263,45 @@ static int nvme_blk_write(block_device_t *dev, uint64_t lba, uint32_t count, con
     return nvme_write(lba, count, buf);
 }
 
-void nvme_init(uint32_t bar) {
-    void *mapped = paging_map_mmio((uint64_t)bar, 16384);
+static void nvme_init_bar64(uint64_t bar) {
+    nvme_ready = false;
+    nvme_mmio = NULL;
+    nvme_ns_sectors = 0;
+    if (!bar) {
+        driver_register("nvme", "storage", "none", "NVMe BAR0 unassigned");
+        return;
+    }
+    void *mapped = paging_map_mmio(bar, 16384);
     if (!mapped) {
         driver_register("nvme", "storage", "error", "NVMe MMIO mapping failed");
         return;
     }
     nvme_mmio = (volatile uint8_t *)mapped;
     uint32_t vs = nvme_read32(NVME_REG_VS);
+    if (vs == 0 || vs == 0xFFFFFFFFU) {
+        nvme_mmio = NULL;
+        driver_register("nvme", "storage", "error", "NVMe controller unresponsive");
+        return;
+    }
     if (nvme_setup_queues() == 0) {
         nvme_ready = true;
         if (nvme_ns_sectors > 0) {
             blkdev_register("nvme0n1", nvme_ns_sectors, NULL,
                             nvme_blk_read, nvme_blk_write, NULL);
         }
-        kprintf("[NVMe] init at phys=0x%08X virt=0x%llx (VS=%u.%u sectors=%llu)\n",
-                bar, (unsigned long long)(uintptr_t)mapped,
+        kprintf("[NVMe] init at phys=0x%llx (VS=%u.%u sectors=%llu)\n",
+                (unsigned long long)bar,
                 (vs >> 16) & 0xFFFF, (vs >> 8) & 0xFF,
                 (unsigned long long)nvme_ns_sectors);
         driver_register("nvme", "storage", "ready", "NVMe PCIe Solid State Storage Controller");
     } else {
+        nvme_mmio = NULL;
         driver_register("nvme", "storage", "error", "NVMe queue setup failed");
     }
+}
+
+void nvme_init(uint32_t bar) {
+    nvme_init_bar64((uint64_t)bar);
 }
 
 int nvme_probe(void) {
@@ -227,17 +309,21 @@ int nvme_probe(void) {
     if (pci_find_by_class(0x01, 0x08, &dev)) {
         pci_enable_bus_master(dev.loc.bus, dev.loc.slot, dev.loc.func);
         uint64_t bar0 = pci_get_bar64(dev.loc.bus, dev.loc.slot, dev.loc.func, 0);
-        if (bar0) {
-            nvme_init((uint32_t)bar0);
+        if (!dev.bar_is_io[0] && bar0) {
+            nvme_init_bar64(bar0);
             return nvme_ready ? 0 : -1;
         }
+        kprintf("[NVMe] BAR0 unassigned on %02x:%02x.%x\n",
+                dev.loc.bus, dev.loc.slot, dev.loc.func);
+        driver_register("nvme", "storage", "error", "NVMe BAR0 unassigned");
+        return -1;
     }
     driver_register("nvme", "storage", "none", "NVMe controller not attached");
     return -1;
 }
 
 int nvme_read(uint64_t lba, uint32_t cnt, void *buf) {
-    if (!nvme_ready || !buf || cnt == 0) return -1;
+    if (!nvme_ready || !buf || cnt == 0 || nvme_lba_size == 0) return -1;
     uint8_t *dst = (uint8_t *)buf;
     uint64_t bounce = pmm_alloc_page();
     if (!bounce) return -1;
@@ -253,6 +339,7 @@ int nvme_read(uint64_t lba, uint32_t cnt, void *buf) {
             pmm_free_page(bounce);
             return -1;
         }
+        barrier();
         memcpy(dst + (size_t)done * nvme_lba_size, (const void *)(uintptr_t)bounce,
                (size_t)chunk * nvme_lba_size);
         done += chunk;
@@ -262,7 +349,7 @@ int nvme_read(uint64_t lba, uint32_t cnt, void *buf) {
 }
 
 int nvme_write(uint64_t lba, uint32_t cnt, const void *buf) {
-    if (!nvme_ready || !buf || cnt == 0) return -1;
+    if (!nvme_ready || !buf || cnt == 0 || nvme_lba_size == 0) return -1;
     const uint8_t *src = (const uint8_t *)buf;
     uint64_t bounce = pmm_alloc_page();
     if (!bounce) return -1;

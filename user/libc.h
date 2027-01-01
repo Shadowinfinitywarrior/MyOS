@@ -98,12 +98,45 @@ extern int errno;
 #define OS_CMD_NOVAFS_STATUS  47
 #define OS_CMD_NOVAFS_FSCK    48
 #define OS_CMD_TTY_SIZE       49
+#define OS_CMD_DNS_SERVER     50
+#define OS_CMD_ARCHIVE_LIST   51
+#define OS_CMD_ARCHIVE_EXTRACT 52
+#define OS_CMD_ARCHIVE_CREATE 53
+#define OS_CMD_ARCHIVE_GZIP   54
+#define OS_CMD_ARCHIVE_GUNZIP 55
+#define OS_CMD_ARCHIVE_RLE    56
+#define OS_CMD_SERVER_STATUS   60  /* a1=char* out_buf, a2=len -> formats server/svc/httpd status */
+#define OS_CMD_SERVER_SVC_CTL  61  /* a1=const char* name, a2=op (0=status,1=start,2=stop,3=restart), a3=char* out_buf */
+#define OS_CMD_SERVER_MODE     62  /* a1=-1 get / 0 off / 1 on -> returns 0/1 */
+#define OS_CMD_HTTPD_CTL       63  /* a1=op (0=status,1=start,2=stop,3=port), a2=port, a3=char* out_buf */
+#define OS_CMD_NET_LISTENERS   64  /* a1=char* out_buf, a2=len -> ss/netstat output */
+#define OS_CMD_NET_PING        65  /* a1=uint32_t ip_be, a2=uint32_t* rtt_ms_out -> 0 ok, <0 err */
+#define OS_CMD_NET_HTTP_GET    66  /* a1=const char* url, a2=char* out_buf, a3=len -> bytes or <0 */
+#define OS_CMD_SYS_TOP         67  /* a1=char* out_buf, a2=len -> top snapshot */
+#define OS_CMD_SYS_STAT        68  /* a1=const char* path, a2=char* out_buf, a3=len -> stat output */
+#define OS_CMD_SYS_DF          69  /* a1=char* out_buf, a2=len -> df output */
+#define OS_CMD_SYS_MEMINFO_STR 70  /* a1=char* out_buf, a2=len -> free output */
+#define OS_CMD_SYS_3DINFO      71  /* a1=char* out_buf, a2=len -> 3dinfo output */
+
+#define ARCHIVE_FMT_UNKNOWN 0
+#define ARCHIVE_FMT_GZ      1
+#define ARCHIVE_FMT_TAR     2
+#define ARCHIVE_FMT_TAR_GZ  3
+#define ARCHIVE_FMT_ZIP     4
+#define ARCHIVE_FMT_RLE     5
+
+typedef struct {
+    char    src[128];
+    char    dst[128];
+    int32_t format; /* ARCHIVE_FMT_* or 0=compress, 1=decompress for RLE */
+} os_archive_req_t;
 
 /* Signal handling syscalls */
 #define SYS_SIGACTION      100
 #define SYS_SIGRETURN      101
 #define SYS_SIGPROCMASK    102
 #define SYS_GETRANDOM      104
+#define SYS_DNS_RESOLVE    111
 #define SYS_GETUID         178
 #define SYS_SETUID         179
 #define SYS_GETGID         180
@@ -155,6 +188,12 @@ int read(int fd, void *buf, size_t count);
 int write(int fd, const void *buf, size_t count);
 int open(const char *path, int flags);
 int close(int fd);
+
+/* Directory operations (syscall numbers SYS_GETCWD/SYS_CHDIR/SYS_MKDIR/SYS_UNLINK) */
+int getcwd(char *buf, size_t size);
+int chdir(const char *path);
+int mkdir(const char *path, int mode);
+int unlink(const char *path);
 void sleep_ms(unsigned int ms);
 void yield(void);
 void putchar(char c);

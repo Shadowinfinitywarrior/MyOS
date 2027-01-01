@@ -162,4 +162,8 @@ int vfs_flock(vfs_node_t *node, int operation, int pid);
 int vfs_fsync(vfs_node_t *node);
 int vfs_sync_all(void);
 
+/* Mount list iteration (for storage device enumeration) */
+const mount_t *vfs_first_mount(void);
+const mount_t *vfs_next_mount(const mount_t *m);
+
 #endif

@@ -9,6 +9,7 @@
 #include "../drivers/keyboard.h"
 #include "../drivers/rtc.h"
 #include "../drivers/ata.h"
+#include "../include/blkdev.h"
 #include "../lib/ipc.h"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
@@ -91,55 +92,66 @@ static int devuptime_read(vfs_node_t *n, uint64_t off, uint32_t sz, void *buf) {
     return len;
 }
 
-/* Block device read/write — exposes ATA disks as /dev/sd* */
+/* Block device read/write — exposes every registered block_device_t (sd*, vda, ahci*, nvme*) */
 static int devblock_read(vfs_node_t *n, uint64_t off, uint32_t sz, void *buf) {
-    int idx = (int)(uintptr_t)n->private_data;
-    ata_device_t *dev = ata_get_device(idx);
-    if (!dev || !dev->present || dev->is_atapi) return -1;
-    uint32_t sector = (uint32_t)(off / 512);
-    uint32_t count = (sz + 511) / 512;
-    uint8_t *tmp = (uint8_t *)kmalloc(count * 512);
+    block_device_t *bdev = (block_device_t *)n->private_data;
+    if (!bdev || !bdev->present || !buf) return -1;
+    if (sz == 0) return 0;
+    uint32_t sec_sz = bdev->sector_size ? bdev->sector_size : BLKDEV_SECTOR_SIZE;
+    uint64_t total_bytes = bdev->total_sectors * (uint64_t)sec_sz;
+    if (off >= total_bytes) return 0;
+    if ((uint64_t)sz > total_bytes - off) sz = (uint32_t)(total_bytes - off);
+    uint64_t sector = off / sec_sz;
+    uint32_t sec_off = (uint32_t)(off % sec_sz);
+    uint32_t count = (sec_off + sz + sec_sz - 1U) / sec_sz;
+    uint8_t *tmp = (uint8_t *)kmalloc((size_t)count * sec_sz);
     if (!tmp) return -1;
-    int ret = ata_read_sectors(dev, sector, count, tmp);
-    if (ret >= 0) {
-        uint32_t to_copy = (count * 512) - (off % 512);
-        if (to_copy > sz) to_copy = sz;
-        memcpy(buf, tmp + (off % 512), to_copy);
-        ret = to_copy;
+    int ret = blkdev_read(bdev, sector, count, tmp);
+    if (ret == 0) {
+        memcpy(buf, tmp + sec_off, sz);
+        ret = (int)sz;
+    } else {
+        ret = -1;
     }
     kfree(tmp);
     return ret;
 }
 
 static int devblock_write(vfs_node_t *n, uint64_t off, uint32_t sz, const void *buf) {
-    int idx = (int)(uintptr_t)n->private_data;
-    ata_device_t *dev = ata_get_device(idx);
-    if (!dev || !dev->present || dev->is_atapi) return -1;
-    uint32_t sector = (uint32_t)(off / 512);
-    uint32_t count = (sz + 511) / 512;
-    uint8_t *tmp = (uint8_t *)kmalloc(count * 512);
+    block_device_t *bdev = (block_device_t *)n->private_data;
+    if (!bdev || !bdev->present || bdev->read_only || !buf) return -1;
+    if (sz == 0) return 0;
+    uint32_t sec_sz = bdev->sector_size ? bdev->sector_size : BLKDEV_SECTOR_SIZE;
+    uint64_t total_bytes = bdev->total_sectors * (uint64_t)sec_sz;
+    if (off >= total_bytes) return 0;
+    if ((uint64_t)sz > total_bytes - off) sz = (uint32_t)(total_bytes - off);
+    uint64_t sector = off / sec_sz;
+    uint32_t sec_off = (uint32_t)(off % sec_sz);
+    uint32_t count = (sec_off + sz + sec_sz - 1U) / sec_sz;
+    uint8_t *tmp = (uint8_t *)kmalloc((size_t)count * sec_sz);
     if (!tmp) return -1;
     /* Read-modify-write for partial sectors */
-    if (off % 512 != 0 || sz % 512 != 0) {
-        ata_read_sectors(dev, sector, count, tmp);
+    if (sec_off != 0 || (sz % sec_sz) != 0) {
+        if (blkdev_read(bdev, sector, count, tmp) != 0) {
+            kfree(tmp);
+            return -1;
+        }
     }
-    memcpy(tmp + (off % 512), buf, sz);
-    int ret = ata_write_sectors(dev, sector, count, tmp);
+    memcpy(tmp + sec_off, buf, sz);
+    int ret = blkdev_write(bdev, sector, count, tmp);
     kfree(tmp);
-    return ret >= 0 ? (int)sz : -1;
+    return ret == 0 ? (int)sz : -1;
 }
 
 /* Open/close for block devices to add logging */
 static int devblock_open(vfs_node_t *node, uint32_t flags) {
     (void)flags;
-    int idx = (int)(uintptr_t)node->private_data;
-    kprintf("[DEVFS] Opening block device /dev/sd%c (idx=%d)\n", 'a' + idx, idx);
+    kprintf("[DEVFS] Opening block device /dev/%s\n", node->name);
     return 0;
 }
 
 static int devblock_close(vfs_node_t *node) {
-    int idx = (int)(uintptr_t)node->private_data;
-    kprintf("[DEVFS] Closing block device /dev/sd%c (idx=%d)\n", 'a' + idx, idx);
+    kprintf("[DEVFS] Closing block device /dev/%s\n", node->name);
     return 0;
 }
 
@@ -183,35 +195,22 @@ enum {
     DEV_COUNT
 };
 
-static vfs_node_t *g_dev_nodes[DEV_COUNT + 4] = {0}; /* +4 for max 4 block devices */
+static vfs_node_t *g_dev_nodes[DEV_COUNT] = {0};
+static vfs_node_t *g_blk_nodes[BLKDEV_MAX_DEVICES] = {0};
+static int g_blk_node_count = 0;
 
 static vfs_node_t *devfs_finddir(vfs_node_t *node, const char *name) {
     (void)node;
+    if (!name) return NULL;
 
-    struct dev_entry {
-        const char *name;
-        read_fn  read;
-        write_fn write;
-    } devices[] = {
-        { "null",    devnull_read,    devnull_write    },
-        { "zero",    devzero_read,    devzero_write    },
-        { "random",  devrandom_read,  NULL             },
-        { "console", devconsole_read, devconsole_write },
-        { "rtc",     devrtc_read,     NULL             },
-        { "uptime",  devuptime_read,  NULL             },
-        { NULL, NULL, NULL }
-    };
-
-    for (int i = 0; devices[i].name; i++) {
-        if (strcmp(name, devices[i].name) == 0) {
+    for (int i = 0; i < DEV_COUNT; i++) {
+        if (g_dev_nodes[i] && strcmp(name, g_dev_nodes[i]->name) == 0) {
             return g_dev_nodes[i];
         }
     }
-    /* Check for block devices (sd[a-d]) */
-    if (name[0] == 's' && name[1] == 'd' && name[2] >= 'a' && name[2] <= 'd' && name[3] == '\0') {
-        int idx = name[2] - 'a';
-        if (idx < 4 && g_dev_nodes[DEV_COUNT + idx]) {
-            return g_dev_nodes[DEV_COUNT + idx];
+    for (int i = 0; i < g_blk_node_count; i++) {
+        if (g_blk_nodes[i] && strcmp(name, g_blk_nodes[i]->name) == 0) {
+            return g_blk_nodes[i];
         }
     }
     return NULL;
@@ -219,18 +218,12 @@ static vfs_node_t *devfs_finddir(vfs_node_t *node, const char *name) {
 
 static vfs_node_t *devfs_readdir(vfs_node_t *node, uint32_t index) {
     (void)node;
-    const char *names[] = {
-        "null", "zero", "random", "console", "rtc", "uptime", NULL
-    };
-
-    if (index < 6) {
-        vfs_node_t *dev = devfs_finddir(NULL, names[index]);
-        return dev;
+    if (index < DEV_COUNT) {
+        return g_dev_nodes[index];
     }
-    /* Block devices at index 6-9 */
-    int blk_idx = index - 6;
-    if (blk_idx < 4 && g_dev_nodes[DEV_COUNT + blk_idx]) {
-        return g_dev_nodes[DEV_COUNT + blk_idx];
+    int blk_idx = (int)(index - DEV_COUNT);
+    if (blk_idx >= 0 && blk_idx < g_blk_node_count) {
+        return g_blk_nodes[blk_idx];
     }
     return NULL;
 }
@@ -249,29 +242,41 @@ static struct dev_entry {
     { NULL, NULL, NULL }
 };
 
-/* Create /dev/sda..sdd for every present non-ATAPI ATA disk. devfs_init runs
- * in PHASE2, before ATA detection (PHASE3), so this is also called after
- * ide_init() -- otherwise no block node ever exists and no userspace program
- * can open a disk (the installer died on vfs_resolve_path("/dev/sdb")). */
-void devfs_register_blocks(void) {
-    extern int ata_disk_count;
-    for (int i = 0; i < ata_disk_count && i < 4; i++) {
-        ata_device_t *dev = ata_get_device(i);
-        if (dev && dev->present && !dev->is_atapi && !g_dev_nodes[DEV_COUNT + i]) {
-            char name[8];
-            ksprintf(name, sizeof(name), "sd%c", 'a' + i);
-            vfs_node_t *blk = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
-            strncpy(blk->name, name, VFS_NAME_MAX);
-            blk->flags = VFS_FILE;
-            blk->read = devblock_read;
-            blk->write = devblock_write;
-            blk->open = devblock_open;
-            blk->close = devblock_close;
-            blk->private_data = (void *)(uintptr_t)i;
-            g_dev_nodes[DEV_COUNT + i] = blk;
-            kprintf("[DEVFS]   /dev/%s (%llu sectors, %u MB)\n",
-                    name, (unsigned long long)dev->sectors, (unsigned)(dev->sectors / 2048));
+static int devfs_has_blk(const char *name) {
+    for (int i = 0; i < g_blk_node_count; i++) {
+        if (g_blk_nodes[i] && strcmp(g_blk_nodes[i]->name, name) == 0) {
+            return 1;
         }
+    }
+    return 0;
+}
+
+/* Create /dev/<name> for every present registered block_device_t (sd*, vda,
+ * ahci*, nvme*, partitions). Safe to call multiple times: skips duplicates.
+ * devfs_init runs in PHASE2 before storage probing (PHASE3), so this is
+ * called again after ahci_probe() and nvme_probe(). */
+void devfs_register_blocks(void) {
+    for (int i = 0; i < BLKDEV_MAX_DEVICES && g_blk_node_count < BLKDEV_MAX_DEVICES; i++) {
+        block_device_t *bdev = blkdev_at(i);
+        if (!bdev || !bdev->present || !bdev->name[0]) continue;
+        if (devfs_has_blk(bdev->name)) continue;
+
+        uint32_t sec_sz = bdev->sector_size ? bdev->sector_size : BLKDEV_SECTOR_SIZE;
+        vfs_node_t *blk = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+        if (!blk) break;
+        strncpy(blk->name, bdev->name, VFS_NAME_MAX - 1);
+        blk->flags = VFS_FILE;
+        blk->length = bdev->total_sectors * (uint64_t)sec_sz;
+        blk->read = devblock_read;
+        blk->write = devblock_write;
+        blk->open = devblock_open;
+        blk->close = devblock_close;
+        blk->private_data = (void *)bdev;
+        g_blk_nodes[g_blk_node_count++] = blk;
+        kprintf("[DEVFS]   /dev/%s (%llu sectors, %llu MB)\n",
+                blk->name,
+                (unsigned long long)bdev->total_sectors,
+                (unsigned long long)(blk->length / (1024ULL * 1024ULL)));
     }
 }
 
