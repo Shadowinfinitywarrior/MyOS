@@ -10,13 +10,22 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y nasm qemu-system-x86 mtools dosfstools gdisk
+          sudo apt-get install -y gcc nasm qemu-system-x86 ovmf gdb mtools dosfstools gdisk
 
       - name: Build
         run: make all -j$(nproc)
 
       - name: Unit Tests
-        run: make ktest
+        run: make test
+
+      - name: Static Analysis
+        run: make analyze
+
+      - name: Fuzzing
+        run: make fuzz
+
+      - name: GDB Breakpoint Test
+        run: bash scripts/test_gdb.sh
 
       - name: Smoke Test
         run: |
@@ -30,6 +39,3 @@ jobs:
             | tee boot.log || true
           grep -q "MyOS" boot.log || exit 1
           ! grep -q "KERNEL PANIC" boot.log
-
-      - name: Fuzz Parsers
-        run: make fuzz FUZZ_TARGETS="ext2,elf,acpi" FUZZ_TIME=5

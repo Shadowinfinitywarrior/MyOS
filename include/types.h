@@ -16,7 +16,7 @@ typedef int64_t             ptrdiff_t;
 typedef uint64_t            uintptr_t;
 typedef int64_t             intptr_t;
 typedef int32_t             pid_t;
-typedef int32_t             off_t;
+typedef int64_t             off_t;
 typedef uint32_t            mode_t;
 typedef uint32_t            ino_t;
 typedef int32_t             dev_t;
@@ -54,6 +54,29 @@ typedef enum { false = 0, true = 1 } bool;
 
 /* Signal constants (shared between process.h and signal.h to avoid circular dependency) */
 #define NSIGNALS   32
+
+/* Resource limits (D9) */
+enum {
+    RLIMIT_CPU = 0,      /* CPU seconds */
+    RLIMIT_FILES,        /* open file descriptors */
+    RLIMIT_MEMORY,       /* address-space bytes */
+    RLIMIT_TASKS,        /* concurrent processes */
+    RLIMIT_NLIMITS
+};
+
+/* Real-time scheduling policies (POSIX) */
+#define SCHED_OTHER    0   /* Traditional time-sharing (MLFQ based) */
+#define SCHED_FIFO     1   /* First In First Out (real-time, no time slicing) */
+#define SCHED_RR       2   /* Round Robin (real-time, time-sliced) */
+#define SCHED_DEADLINE 6   /* Earliest Deadline First (hard real-time) */
+
+/* RT priority range: 1-99 (0 = invalid, 100+ = SCHED_OTHER) */
+#define RT_PRIORITY_MIN   1
+#define RT_PRIORITY_MAX   99
+
+/* Futex operations for consistency */
+#define FUTEX_WAIT   0
+#define FUTEX_WAKE   1
 #define SIGHUP     1
 #define SIGINT     2
 #define SIGQUIT    3

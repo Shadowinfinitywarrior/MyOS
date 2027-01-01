@@ -38,10 +38,18 @@ char *strcat(char *dest, const char *src) {
     return dest;
 }
 
+static int lower_ascii(int c) {
+    return (c >= 'A' && c <= 'Z') ? c + 32 : c;
+}
+
 int strncasecmp(const char *s1, const char *s2, size_t n) {
-    while (n && *s1 && (*s1 == *s2 || (*s1|32) == (*s2|32))) { s1++; s2++; n--; }
+    /* The old |32 trick folded punctuation onto letters ('@'|32 == '`',
+     * digits onto control chars), so e.g. "Host" matched "h@st". */
+    while (n && *s1 && lower_ascii((unsigned char)*s1) == lower_ascii((unsigned char)*s2)) {
+        s1++; s2++; n--;
+    }
     if (n == 0) return 0;
-    return (*s1|32) - (*s2|32);
+    return lower_ascii((unsigned char)*s1) - lower_ascii((unsigned char)*s2);
 }
 
 int tolower(int c) {
@@ -151,9 +159,12 @@ int snprintf(char *str, size_t size, const char *format, ...) {
                 int n = __builtin_va_arg(args, int);
                 char buf[32];
                 int i = 0, neg = 0;
-                if (n < 0) { neg = 1; n = -n; }
-                if (n == 0) { buf[i++] = '0'; }
-                while (n > 0 && i < 30) { buf[i++] = '0' + (n % 10); n /= 10; }
+                unsigned int un;
+                if (n < 0) { neg = 1; un = (unsigned int)(-(long)n); }
+                else un = (unsigned int)n;
+                n = (int)un;
+                if (un == 0) { buf[i++] = '0'; }
+                while (un > 0 && i < 30) { buf[i++] = '0' + (un % 10); un /= 10; }
                 while (zero_pad && i < width && i < 30) { buf[i++] = '0'; }
                 if (neg && written < (int)size - 1) str[written++] = '-';
                 while (i > 0 && written < (int)size - 1) str[written++] = buf[--i];
@@ -199,8 +210,54 @@ int snprintf(char *str, size_t size, const char *format, ...) {
                 break;
         }
         if (*format) format++;
+        /* 'written' can reach size-1 here; the final NUL write below is
+         * always in bounds because the loop condition caps written at
+         * size-1 and str[written] lands on the last byte at worst. */
     }
-    if (size > 0) str[written] = '\0';
+    if (size > 0 && written < (int)size) str[written] = '\0';
     __builtin_va_end(args);
     return written;
+}
+
+int atoi(const char *s) {
+    /* Saturate on overflow instead of invoking signed overflow: HTTP
+     * Content-Length and other network-controlled strings feed straight in. */
+    unsigned int res = 0;
+    int sign = 1, neg = 0;
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\n') s++;
+    if (*s == '-' || *s == '+') {
+        neg = (*s == '-');
+        s++;
+    }
+    while (*s >= '0' && *s <= '9') {
+        unsigned int d = (unsigned int)(*s - '0');
+        if (res > (0x7FFFFFFFU - d) / 10U) {
+            return neg ? (int)0x80000000U : (int)0x7FFFFFFFU;
+        }
+        res = res * 10 + d;
+        s++;
+    }
+    (void)sign;
+    if (neg) {
+        if (res == 0x80000000U) return (int)0x80000000U;
+        return -(int)res;
+    }
+    return (int)res;
+}
+
+long atol(const char *s) {
+    long res = 0;
+    int sign = 1;
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\n') s++;
+    if (*s == '-' || *s == '+') {
+        if (*s == '-') sign = -1;
+        s++;
+    }
+    while (*s >= '0' && *s <= '9') {
+        res = res * 10 + (*s - '0');
+        s++;
+    }
+    return res * sign;
 }

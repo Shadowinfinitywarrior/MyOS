@@ -40,12 +40,12 @@ int sys_exec(const char *path,const char **argv,const char **envp){
         return -1;
     }
 
-    uint32_t entry = elf_load(paging_get_directory(), data, size);
+    uint64_t entry = elf_load(paging_get_directory(), data, size);
     kfree(data);
     if (!entry) {
         kprintf("[EXEC] ELF load failed for %s\n", path);
         return -1;
     }
-    kprintf("[EXEC] ELF entry at 0x%08X\n", entry);
+    kprintf("[EXEC] ELF entry at 0x%016llX\n", (unsigned long long)entry);
     return (int)entry;
 }

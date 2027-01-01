@@ -106,25 +106,38 @@ static void novafs_log_tx(uint16_t type, uint32_t inum, uint32_t bnum) {
 }
 
 /* Forward declarations */
-static int novafs_vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, void *buf);
-static int novafs_vfs_write(vfs_node_t *node, uint32_t offset, uint32_t size, const void *buf);
+static int novafs_vfs_read(vfs_node_t *node, uint64_t offset, uint32_t size, void *buf);
+static int novafs_vfs_write(vfs_node_t *node, uint64_t offset, uint32_t size, const void *buf);
 static vfs_node_t *novafs_vfs_finddir(vfs_node_t *node, const char *name);
 static vfs_node_t *novafs_vfs_readdir(vfs_node_t *node, uint32_t index);
 static int novafs_vfs_create(vfs_node_t *node, const char *name, uint32_t mode);
 static int novafs_vfs_mkdir(vfs_node_t *node, const char *name, uint32_t mode);
 static int novafs_vfs_unlink(vfs_node_t *node, const char *name);
 
+static vfs_node_t **node_cache;  /* one node per inode */
+
 static vfs_node_t *create_vfs_node_for(uint32_t inum, const char *name) {
     if (inum == 0 || inum >= sb->s_inodes_count) return NULL;
     novafs_inode_t *in = &inode_table[inum];
 
-    vfs_node_t *vn = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+    if (!node_cache) {
+        node_cache = (vfs_node_t **)kzalloc(sb->s_inodes_count * sizeof(*node_cache));
+        if (!node_cache) return NULL;
+    }
+    vfs_node_t *vn = node_cache[inum];
+    if (vn) {
+        strncpy(vn->name, name, VFS_NAME_MAX - 1);
+        vn->flags = (in->i_mode == VFS_DIRECTORY) ? VFS_DIRECTORY : VFS_FILE;
+        vn->length = in->i_size;
+        return vn;
+    }
+    vn = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     if (!vn) return NULL;
 
     strncpy(vn->name, name, VFS_NAME_MAX - 1);
     vn->inode = inum;
     vn->flags = (in->i_mode == VFS_DIRECTORY) ? VFS_DIRECTORY : VFS_FILE;
-    vn->length = (uint32_t)in->i_size;
+    vn->length = in->i_size;
     vn->read = novafs_vfs_read;
     vn->write = novafs_vfs_write;
     vn->finddir = novafs_vfs_finddir;
@@ -132,11 +145,12 @@ static vfs_node_t *create_vfs_node_for(uint32_t inum, const char *name) {
     vn->create = novafs_vfs_create;
     vn->mkdir = novafs_vfs_mkdir;
     vn->unlink = novafs_vfs_unlink;
+    node_cache[inum] = vn;
     return vn;
 }
 
 /* Read file */
-static int novafs_vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, void *buf) {
+static int novafs_vfs_read(vfs_node_t *node, uint64_t offset, uint32_t size, void *buf) {
     if (!node || node->inode >= sb->s_inodes_count) return -1;
     novafs_inode_t *in = &inode_table[node->inode];
 
@@ -158,13 +172,13 @@ static int novafs_vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, voi
         novafs_extent_t *ext = &in->i_data.extents[e];
         if (ext->length == 0) break;
 
-        uint32_t ext_start_byte = ext->block_offset * sb->s_block_size;
-        uint32_t ext_size_byte = (uint32_t)ext->length * sb->s_block_size;
+        uint64_t ext_start_byte = (uint64_t)ext->block_offset * sb->s_block_size;
+        uint64_t ext_size_byte = (uint64_t)ext->length * sb->s_block_size;
 
         if (offset + read_bytes >= ext_start_byte && offset + read_bytes < ext_start_byte + ext_size_byte) {
-            uint32_t in_ext_offset = (offset + read_bytes) - ext_start_byte;
-            uint32_t block_in_ext = in_ext_offset / sb->s_block_size;
-            uint32_t block_offset = in_ext_offset % sb->s_block_size;
+            uint64_t in_ext_offset = (offset + read_bytes) - ext_start_byte;
+            uint32_t block_in_ext = (uint32_t)(in_ext_offset / sb->s_block_size);
+            uint32_t block_offset = (uint32_t)(in_ext_offset % sb->s_block_size);
 
             uint32_t to_copy = sb->s_block_size - block_offset;
             if (to_copy > (size - read_bytes)) to_copy = size - read_bytes;
@@ -180,7 +194,7 @@ static int novafs_vfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, voi
 }
 
 /* Write file */
-static int novafs_vfs_write(vfs_node_t *node, uint32_t offset, uint32_t size, const void *buf) {
+static int novafs_vfs_write(vfs_node_t *node, uint64_t offset, uint32_t size, const void *buf) {
     if (!node || node->inode >= sb->s_inodes_count) return -1;
     novafs_inode_t *in = &inode_table[node->inode];
 
@@ -192,7 +206,7 @@ static int novafs_vfs_write(vfs_node_t *node, uint32_t offset, uint32_t size, co
         in->i_flags |= NOVAFS_IF_INLINE;
         memcpy(in->i_data.inline_data + offset, buf, size);
         if (offset + size > in->i_size) in->i_size = offset + size;
-        node->length = (uint32_t)in->i_size;
+        node->length = in->i_size;
         in->i_checksum = novafs_crc32(in, sizeof(novafs_inode_t) - 4);
         return (int)size;
     }
@@ -231,9 +245,9 @@ static int novafs_vfs_write(vfs_node_t *node, uint32_t offset, uint32_t size, co
     const uint8_t *src = (const uint8_t *)buf;
 
     while (written_bytes < size) {
-        uint32_t cur_off = offset + written_bytes;
-        uint32_t cur_blk_idx = cur_off / sb->s_block_size;
-        uint32_t cur_blk_off = cur_off % sb->s_block_size;
+        uint64_t cur_off = offset + written_bytes;
+        uint32_t cur_blk_idx = (uint32_t)(cur_off / sb->s_block_size);
+        uint32_t cur_blk_off = (uint32_t)(cur_off % sb->s_block_size);
 
         novafs_extent_t *ext = &in->i_data.extents[0];
         while (cur_blk_idx >= ext->length) {
@@ -256,7 +270,7 @@ static int novafs_vfs_write(vfs_node_t *node, uint32_t offset, uint32_t size, co
     if (offset + written_bytes > in->i_size) {
         in->i_size = offset + written_bytes;
     }
-    node->length = (uint32_t)in->i_size;
+    node->length = in->i_size;
     in->i_checksum = novafs_crc32(in, sizeof(novafs_inode_t) - 4);
     return (int)written_bytes;
 }
@@ -593,15 +607,19 @@ int novafs_mount_at(const char *mountpoint) {
             const char *clean_name = mountpoint;
             while (*clean_name == '/') clean_name++;
             target = ramfs_create_dir(root_vfs, clean_name);
-            if (!target) target = vfs_resolve_path(mountpoint);
         }
+        if (!target) target = vfs_resolve_path(mountpoint);
     }
 
     if (target) {
+        /* Always set the NovaFS mount pointer for /nova so daemons can
+         * create status files. This replaces any ramfs directory at /nova
+         * with the proper NovaFS mount. */
         target->mount = nova_vfs_root;
         kprintf("[NOVAFS] Mounted volume '%s' on %s\n", sb->s_volume_name, mountpoint);
         return 0;
     }
+    kprintf("[NOVAFS] mount_at: FAILED - no target\n");
     return -1;
 }
 

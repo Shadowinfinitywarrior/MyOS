@@ -1,7 +1,5 @@
 package toolkit;
 
-import java.awt.Graphics2D;
-
 /**
  * Dimension class for width/height.
  */

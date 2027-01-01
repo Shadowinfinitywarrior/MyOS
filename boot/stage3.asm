@@ -14,14 +14,15 @@ start:
     mov sp, 0xA000
     sti
 
-    ; Enable A20 line
+    ; Enable A20 line (mask bit 0 so we never trigger fast reset)
     in al, 0x92
     or al, 2
+    and al, 0xFE
     out 0x92, al
 
     ; Enter Unreal Mode to give FS a 4GB segment limit in real mode
-    lgdt [unreal_gdt_desc]
     cli
+    lgdt [unreal_gdt_desc]
     mov eax, cr0
     or al, 1
     mov cr0, eax
@@ -31,6 +32,7 @@ start:
     and al, 0xFE
     mov cr0, eax
     jmp $+2
+    xor bx, bx
     sti
 
     ; Reset the disk controller before the first read.
@@ -48,23 +50,45 @@ start:
 
     mov ebx, 66                    ; Starting LBA sector (kernel on disk)
     mov edi, 0x100000              ; Target physical memory: 1 MB
-    mov ecx, 128                   ; 128 loops * 16 KB = 2048 KB (2 MB max kernel)
+    mov ecx, 256                   ; 256 loops * 16 KB = 4096 KB (4 MB max kernel)
 .read_loop:
     mov dword [0x7e20+8], ebx
-    pusha
+    pushad
     mov dl, 0x80
     mov si, 0x7e20
     mov ah, 0x42
     int 0x13
-    popa
+    popad
     jc hang
 
-    ; Copy 16 KB chunk from low memory staging buffer (0x20000) to fs:[edi] (>= 1MB)
+    ; Ensure FS still carries the 4GB flat limit after BIOS int 13h
+    push ecx
+    push eax
+    push ebx
+    cli
+    lgdt [unreal_gdt_desc]
+    mov eax, cr0
+    or al, 1
+    mov cr0, eax
+    jmp $+2
+    mov bx, 0x08
+    mov fs, bx
+    and al, 0xFE
+    mov cr0, eax
+    jmp $+2
+    sti
+    pop ebx
+    pop eax
+    pop ecx
+
+    ; Copy 16 KB chunk from low staging buffer (0x20000) to fs:[edi] (>= 1MB).
+    ; Both source and destination MUST use FS because DS has a 64KB real-mode
+    ; limit (reading [esi] at 0x20000 causes #GP on KVM and real CPUs).
     push ecx
     mov esi, 0x20000
     mov ecx, 4096                  ; 4096 dwords = 16 KB
 .copy_chunk:
-    mov eax, [esi]
+    mov eax, [fs:esi]
     mov [fs:edi], eax
     add esi, 4
     add edi, 4
@@ -81,10 +105,10 @@ a20:
     ; --- E820 memory map ---
     xor ebx, ebx
     mov edx, 0x534D4150      ; 'SMAP'
-    mov ecx, 24
     mov edi, 0x5000
     xor esi, esi             ; entry count
 .e820_loop:
+    mov ecx, 24
     mov eax, 0x0000E820
     int 0x15
     jc .e820_done
@@ -100,7 +124,8 @@ a20:
     ; store pointer at 0x4FF8 for kernel to read
     mov dword [0x4FF8], 0x5000
 
-    ; Setup GDT for 64-bit
+    ; Disable interrupts and setup GDT for 64-bit
+    cli
     lgdt [gdt_descriptor]
 
     ; Debug after lgdt
@@ -122,12 +147,12 @@ hang:
 align 4
 unreal_gdt:
     dq 0
-    ; 32-bit flat data descriptor (base 0, limit 4GB, RW)
+    ; 16-bit flat data descriptor (base 0, limit 4GB, G=1, D/B=0, RW)
     dw 0xFFFF
     dw 0x0000
     db 0x00
     db 0x92
-    db 0xCF
+    db 0x8F
     db 0x00
 unreal_gdt_end:
 
@@ -145,6 +170,7 @@ pm_start:
     mov gs, ax
     mov ss, ax
     mov esp, 0x90000
+    cld
 
     ; Enable PAE and SSE (OSFXSR=bit9, OSXMMEXCPT=bit10)
     mov eax, cr4

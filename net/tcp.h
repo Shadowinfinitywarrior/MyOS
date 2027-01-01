@@ -29,6 +29,7 @@ int tcp_bind(int sockfd, uint32_t ip, uint16_t port);
 int tcp_listen(int sockfd, int backlog);
 int tcp_accept(int sockfd, struct sockaddr *addr, uint32_t *addrlen);
 int tcp_connect(int sockfd, uint32_t ip, uint16_t port);
+int tcp_is_established(int sockfd);
 int tcp_send(int sockfd, const void *data, uint16_t len);
 int tcp_recv(int sockfd, void *buf, uint16_t max_len);
 int tcp_close(int sockfd);

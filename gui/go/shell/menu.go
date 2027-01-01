@@ -1,41 +1,41 @@
-// Menu - Animated start menu with app list
+// Menu - Start menu with app list, animated in ticks (framerate-independent).
 
 package main
 
 import (
-	"time"
-
+	"myos/runtime"
 	"myos/shell/graphics"
 )
 
 const (
-	MenuWidth   = 260
-	MenuItemH   = 44
-	MenuPadding = 16
-	AnimDuration = 200 * time.Millisecond
+	MenuWidth    = 260
+	MenuItemH    = 44
+	MenuPadding  = 16
+	MenuDuration = 200 // animation length in ticks (ms)
 )
 
 var (
-	menuAnimStart time.Time
-	menuAnimating bool
+	menuStart     uint64
 	menuProgress  float64 // 0.0 to 1.0
+	menuAnimating bool
 )
 
 // ToggleMenu opens/closes the start menu with animation
 func ToggleMenu() {
 	shell.MenuOpen = !shell.MenuOpen
-	menuAnimStart = time.Now()
+	menuStart = runtime.Ticks()
 	menuAnimating = true
 }
 
-// UpdateMenuAnimation updates the menu animation progress
-func UpdateMenuAnimation() {
+// UpdateMenuAnimation advances the menu open/close animation. now is the
+// tick counter for this frame (runtime.Ticks).
+func UpdateMenuAnimation(now uint64) {
 	if !menuAnimating {
 		return
 	}
 
-	elapsed := time.Since(menuAnimStart)
-	progress := float64(elapsed) / float64(AnimDuration)
+	elapsed := now - menuStart
+	progress := float64(elapsed) / float64(MenuDuration)
 
 	if progress >= 1.0 {
 		progress = 1.0
@@ -43,41 +43,37 @@ func UpdateMenuAnimation() {
 	}
 
 	if shell.MenuOpen {
-		menuProgress = progress
+		menuProgress = easeOutCubic(progress)
 	} else {
-		menuProgress = 1.0 - progress
+		menuProgress = 1.0 - easeOutCubic(progress)
 	}
 }
 
-// DrawMenu renders the animated start menu
+// DrawMenu renders the start menu
 func DrawMenu(surf *graphics.DrawSurface) {
 	if !shell.MenuOpen && menuProgress == 0 {
 		return
 	}
+	if shell.ScreenW == 0 || shell.ScreenH == 0 {
+		return
+	}
 
-	UpdateMenuAnimation()
-
+	theme := graphics.CurrentTheme
 	apps := getApps()
 	menuH := len(apps)*MenuItemH + MenuPadding
 	mw := MenuWidth
 	mx := 8
 	my := shell.ScreenH - TaskbarHeight - menuH - 6
 
-	// Apply animation transform (slide up + fade)
+	// Slide up from behind the taskbar (transform only, no translucency)
 	animY := my + int(float64(menuH)*(1.0-menuProgress))
-	animAlpha := uint8(255 * menuProgress)
 
-	// Drop shadow
-	shadowColor := graphics.Color(0xFF000000 | uint32(animAlpha/4<<24))
-	surf.FillRoundedRect(mx+3, animY+5, mw, menuH, 12, shadowColor)
+	// Soft drop shadow
+	surf.FillRoundedRect(mx+2, animY+4, mw, menuH, graphics.RadiusWindow, graphics.ShadowColor)
 
-	// Menu background card
-	bgColor := graphics.Color(0xFAFFFFFF | uint32(animAlpha<<24))
-	surf.FillRoundedRect(mx, animY, mw, menuH, 12, bgColor)
-
-	// Menu border
-	borderColor := graphics.Color(0xFF444466)
-	surf.DrawRoundedRect(mx, animY, mw, menuH, 12, borderColor, 1)
+	// Menu background card: opaque surface + 1px border
+	surf.FillRoundedRect(mx, animY, mw, menuH, graphics.RadiusWindow, theme.Surface)
+	surf.DrawRoundedRect(mx, animY, mw, menuH, graphics.RadiusWindow, theme.Border, 1)
 
 	// App list
 	for i, app := range apps {
@@ -85,22 +81,20 @@ func DrawMenu(surf *graphics.DrawSurface) {
 		itemX := mx + 8
 		itemW := mw - 16
 
-		// Hover highlight
+		// Hover highlight (selection token)
 		if isMouseOver(itemX, itemY, itemW, MenuItemH-8) {
-			surf.FillRoundedRect(itemX, itemY, itemW, MenuItemH-8, 8, graphics.Color(0xFF2A2A4E))
+			surf.FillRoundedRect(itemX, itemY, itemW, MenuItemH-8, graphics.RadiusControl, theme.Selection)
 		}
 
-		// App icon background
+		// App icon plate
 		icX := itemX + 16
 		icY := itemY + 4
-		surf.FillRoundedRect(icX, icY, 32, 32, 7, graphics.Color(0xFF3A3A6E))
-		surf.DrawIcon(icX+8, icY+8, app.Icon[:], graphics.Color(0xFFFFFFFF), graphics.ColorTransparent)
+		surf.FillRoundedRect(icX, icY, 32, 32, 7, theme.SurfaceAlt)
+		surf.DrawIcon(icX+8, icY+8, app.Icon[:], graphics.ColorWhite, graphics.ColorTransparent)
 
-		// App name
-		surf.DrawText(itemX+58, itemY+4, app.Name, graphics.Color(0xFFFFFFFF))
-
-		// App description
-		surf.DrawText(itemX+58, itemY+21, app.Desc, graphics.Color(0xFF888888))
+		// App name and description
+		surf.DrawText(itemX+58, itemY+4, app.Name, theme.Text)
+		surf.DrawText(itemX+58, itemY+21, app.Desc, theme.TextMuted)
 	}
 }
 
@@ -155,16 +149,11 @@ func getApps() []*AppEntry {
 
 func isMouseOver(x, y, w, h int) bool {
 	// Check if mouse is over the given rect
-	// Would use global mouse position
 	mouseX, mouseY := getMousePos()
 	return mouseX >= x && mouseX < x+w && mouseY >= y && mouseY < y+h
 }
 
-// Animation easing functions
+// easeOutCubic gives the menu a subtle decelerating slide.
 func easeOutCubic(t float64) float64 {
 	return 1 - (1-t)*(1-t)*(1-t)
-}
-
-func easeInCubic(t float64) float64 {
-	return t * t * t
 }

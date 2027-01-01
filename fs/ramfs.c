@@ -1,40 +1,27 @@
 #include "ramfs.h"
 #include "vfs.h"
 #include "../kernel/heap.h"
+#include "../include/errno.h"
 #include "../lib/string.h"
 #include "../lib/printf.h"
 
-typedef struct ramfs_node {
-    vfs_node_t vfs;
-    uint8_t *data;
-    uint32_t size;
-    uint32_t capacity;
-    struct ramfs_node *children;
-    struct ramfs_node *next;
-    struct ramfs_node *parent;
-    uint32_t uid;
-    uint32_t gid;
-    uint32_t mode;
-    uint64_t atime;
-    uint64_t mtime;
-    uint64_t ctime;
-} ramfs_node_t;
 
-int ramfs_read(vfs_node_t *node, uint32_t offset, uint32_t size, void *buf) {
+
+int ramfs_read(vfs_node_t *node, uint64_t offset, uint32_t size, void *buf) {
     if (!node || !(node->flags & VFS_FILE)) return -1;
     ramfs_node_t *rn = (ramfs_node_t *)node;
     if (offset >= rn->size) return 0;
-    uint32_t to_read = size;
+    uint64_t to_read = size;
     if (offset + to_read > rn->size) to_read = rn->size - offset;
     memcpy(buf, rn->data + offset, to_read);
-    return to_read;
+    return (int)to_read;
 }
 
-int ramfs_write(vfs_node_t *node, uint32_t offset, uint32_t size, const void *buf) {
+int ramfs_write(vfs_node_t *node, uint64_t offset, uint32_t size, const void *buf) {
     if (!node || !(node->flags & VFS_FILE)) return -1;
     ramfs_node_t *rn = (ramfs_node_t *)node;
     if (offset + size > rn->capacity) {
-        uint32_t new_cap = rn->capacity;
+        uint64_t new_cap = rn->capacity;
         while (new_cap < offset + size) new_cap = new_cap ? new_cap * 2 : 512;
         uint8_t *new_data = (uint8_t *)kmalloc(new_cap);
         if (!new_data) return -1;
@@ -47,6 +34,9 @@ int ramfs_write(vfs_node_t *node, uint32_t offset, uint32_t size, const void *bu
     }
     memcpy(rn->data + offset, buf, size);
     if (offset + size > rn->size) rn->size = offset + size;
+    /* Keep the VFS-level length in sync: execve sizes a file from
+     * node->length, so a stale zero there makes every exec fail. */
+    rn->vfs.length = rn->size;
     return size;
 }
 
@@ -89,6 +79,8 @@ vfs_node_t *ramfs_create_dir(vfs_node_t *parent, const char *name) {
     strcpy(rn->vfs.name, name);
     rn->vfs.flags = VFS_DIRECTORY;
     rn->vfs.finddir = ramfs_finddir;
+    rn->vfs.readdir = ramfs_readdir;
+    rn->vfs.mkdir = ramfs_mkdir;
     ramfs_add_child(parent, &rn->vfs);
     return &rn->vfs;
 }
@@ -98,6 +90,7 @@ vfs_node_t *ramfs_init(void) {
     strcpy(root->vfs.name, "/");
     root->vfs.flags = VFS_DIRECTORY;
     root->vfs.finddir = ramfs_finddir;
+    root->vfs.readdir = ramfs_readdir;
     root->children = NULL;
     root->next = NULL;
     root->parent = NULL;
@@ -117,4 +110,33 @@ int ramfs_create(const char *path, uint32_t mode) {
 vfs_node_t *ramfs_find(vfs_node_t *root, const char *path) {
     (void)root;
     return vfs_resolve_path(path);
+}
+
+vfs_node_t *ramfs_readdir(vfs_node_t *node, uint32_t index) {
+    ramfs_node_t *rn = (ramfs_node_t *)node;
+    if (!rn || !(rn->vfs.flags & VFS_DIRECTORY)) return NULL;
+    
+    ramfs_node_t *child = rn->children;
+    for (uint32_t i = 0; i < index && child; i++) {
+        child = child->next;
+    }
+    if (!child) return NULL;
+    
+    /* Return a copy of the vfs_node for reading child entry.
+     * We need to return a vfs_node_t* that can be used by VFS layer.
+     * The child's vfs structure contains the name and flags needed. */
+    return &child->vfs;
+}
+
+int ramfs_mkdir(vfs_node_t *node, const char *name, uint32_t mode) {
+    (void)mode;
+    if (!node || !(node->flags & VFS_DIRECTORY)) return -ENOTDIR;
+    
+    /* Check if entry already exists */
+    if (ramfs_finddir(node, name)) return -EEXIST;
+    
+    /* Create the directory node */
+    ramfs_node_t *child = (ramfs_node_t *)ramfs_create_dir(node, name);
+    if (!child) return -ENOMEM;
+    return 0;
 }

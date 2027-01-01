@@ -117,48 +117,48 @@ void pymyos_gui_get_fb_info(int *width, int *height, int *pitch) {
 // ============================================================================
 
 void pymyos_gui_draw_rect(void *surface, int x, int y, int w, int h, uint32_t color, int width) {
-    extern void rust_gui_draw_rect(void *surface, int x, int y, int w, int h, uint32_t color, int width);
-    rust_gui_draw_rect(surface, x, y, w, h, color, width);
+    extern void c_gui_draw_rect(void *surface, int x, int y, int w, int h, uint32_t color, int width);
+    c_gui_draw_rect(surface, x, y, w, h, color, width);
 }
 
 void pymyos_gui_fill_rect(void *surface, int x, int y, int w, int h, uint32_t color) {
-    extern void rust_gui_fill_rect(void *surface, int x, int y, int w, int h, uint32_t color);
-    rust_gui_fill_rect(surface, x, y, w, h, color);
+    extern void c_gui_fill_rect(void *surface, int x, int y, int w, int h, uint32_t color);
+    c_gui_fill_rect(surface, x, y, w, h, color);
 }
 
 void pymyos_gui_draw_line(void *surface, int x1, int y1, int x2, int y2, uint32_t color, int width) {
-    extern void rust_gui_draw_line(void *surface, int x1, int y1, int x2, int y2, uint32_t color, int width);
-    rust_gui_draw_line(surface, x1, y1, x2, y2, color, width);
+    extern void c_gui_draw_line(void *surface, int x1, int y1, int x2, int y2, uint32_t color, int width);
+    c_gui_draw_line(surface, x1, y1, x2, y2, color, width);
 }
 
 void pymyos_gui_draw_text(void *surface, int x, int y, const char *text, uint32_t color, int font_size) {
-    extern void rust_gui_draw_text_on_surface(void *surface, int x, int y, const char *text, uint32_t color, int font_size);
-    rust_gui_draw_text_on_surface(surface, x, y, text, color, font_size);
+    extern void c_gui_draw_text_on_surface(void *surface, int x, int y, const char *text, uint32_t color, int font_size);
+    c_gui_draw_text_on_surface(surface, x, y, text, color, font_size);
 }
 
 void pymyos_gui_draw_ellipse(void *surface, int cx, int cy, int rx, int ry, uint32_t color, int width) {
-    extern void rust_gui_draw_ellipse(void *surface, int cx, int cy, int rx, int ry, uint32_t color, int width);
-    rust_gui_draw_ellipse(surface, cx, cy, rx, ry, color, width);
+    extern void c_gui_draw_ellipse(void *surface, int cx, int cy, int rx, int ry, uint32_t color, int width);
+    c_gui_draw_ellipse(surface, cx, cy, rx, ry, color, width);
 }
 
 int pymyos_gui_set_focus(uint64_t id) {
-    extern int rust_gui_set_focus(uint64_t id);
-    return rust_gui_set_focus(id);
+    extern int c_gui_set_focus(uint64_t id);
+    return c_gui_set_focus(id);
 }
 
 uint64_t pymyos_gui_create_window(const char *title, int x, int y, int w, int h) {
-    extern uint64_t rust_gui_create_window(const char *title, int x, int y, int w, int h);
-    return rust_gui_create_window(title, x, y, w, h);
+    extern uint64_t c_gui_create_window(const char *title, int x, int y, int w, int h);
+    return c_gui_create_window(title, x, y, w, h);
 }
 
 int pymyos_gui_render_frame(void) {
-    extern int rust_gui_render_frame(void);
-    return rust_gui_render_frame();
+    extern int c_gui_render_frame(void);
+    return c_gui_render_frame();
 }
 
 void pymyos_gui_init_desktop(int width, int height) {
-    extern void rust_gui_init_desktop(int width, int height);
-    rust_gui_init_desktop(width, height);
+    extern void c_gui_init_desktop(int width, int height);
+    c_gui_init_desktop(width, height);
 }
 
 // ============================================================================

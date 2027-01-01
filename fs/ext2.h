@@ -1,10 +1,11 @@
 #ifndef EXT2_H
 #define EXT2_H
 
+#include "vfs.h"
+#include "../include/blkdev.h"
 #include "../include/types.h"
 
-#define EXT2_BLOCK_SIZE 1024
-#define EXT2_MAGIC      0xEF53
+#define EXT2_MAGIC 0xEF53
 
 typedef struct ext2_super_block {
     uint32_t total_inodes;
@@ -30,8 +31,8 @@ typedef struct ext2_super_block {
     uint32_t checkinterval;
     uint32_t creator_os;
     uint32_t rev_level;
-    uint32_t def_resuid;
-    uint32_t def_resgid;
+    uint16_t def_resuid;
+    uint16_t def_resgid;
     uint32_t first_inode;
     uint16_t inode_size;
     uint16_t block_group_nr;
@@ -87,19 +88,27 @@ typedef struct ext2_dir_entry {
 } PACKED ext2_dir_entry_t;
 
 typedef struct ext2_fs {
-    ext2_super_block_t *sb;
-    ext2_group_desc_t  *gd;
-    uint32_t            block_size;
+    block_device_t *dev;
+    ext2_super_block_t sb;
+    ext2_group_desc_t *gd;
+    uint32_t block_size;
+    uint32_t sectors_per_block;
+    uint32_t groups;
+    uint32_t inode_size;
+    spinlock_t lock;
 } ext2_fs_t;
 
-int ext2_init(void);
-int ext2_mount(uint32_t start_sector);
-int ext2_read_file(const char *path, uint8_t *buf, uint32_t *size);
-int ext2_write_file(const char *path, const uint8_t *buf, uint32_t size);
-int ext2_create_file(const char *path);
-int ext2_delete_file(const char *path);
-int ext2_list_dir(const char *path, char *buf, uint32_t buf_size);
-int ext2_create_dir_entry(uint32_t dir_inode_num, uint32_t child_inode_num, const char *name);
-int ext2_mkdir(const char *path);
+typedef struct ext2_statfs {
+    uint64_t total_blocks;
+    uint64_t free_blocks;
+    uint64_t total_inodes;
+    uint64_t free_inodes;
+    uint32_t block_size;
+} ext2_statfs_t;
+
+vfs_node_t *ext2_mount(block_device_t *dev);
+const char *ext2_probe(block_device_t *dev);
+int ext2_statfs(vfs_node_t *node, ext2_statfs_t *out);
+int ext2_fsck(vfs_node_t *root, bool repair);
 
 #endif

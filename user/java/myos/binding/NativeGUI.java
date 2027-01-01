@@ -1,15 +1,15 @@
 package myos.binding;
 
 /**
- * JNI-like bridge to the MyOS Rust GUI system.
- * This class provides native methods that map to Rust GUI FFI functions
+ * JNI-like bridge to the MyOS GUI engine.
+ * This class provides native methods that map to GUI engine FFI functions
  * via syscalls. When compiled with GraalVM native-image, the native
  * implementations call the appropriate kernel syscalls which forward
- * to the Rust GUI.
+ * to the GUI engine.
  */
 public final class NativeGUI {
 
-    // Window flags (must match include/rust_gui.h and gui/rust/src/lib.rs)
+    // Window flags (must match include/c_gui.h)
     public static final int WF_MINIMIZED = 1 << 0;
     public static final int WF_MAXIMIZED = 1 << 1;
     public static final int WF_RESIZING  = 1 << 2;
@@ -17,7 +17,7 @@ public final class NativeGUI {
     public static final int WF_NO_DECOR  = 1 << 4;
     public static final int WF_MODAL     = 1 << 5;
 
-    // Event types (must match gui/rust/src/input.rs)
+    // Event types (must match include/c_gui.h)
     public static final byte EV_KEY_DOWN       = 1;
     public static final byte EV_KEY_UP         = 2;
     public static final byte EV_KEY_REPEAT     = 3;
@@ -32,51 +32,64 @@ public final class NativeGUI {
     public static final byte MOUSE_MIDDLE = 2;
     public static final byte MOUSE_RIGHT  = 3;
 
-    // Key modifiers
+    // Key modifiers (drivers/keyboard.h)
     public static final int KMOD_SHIFT   = 1 << 0;
     public static final int KMOD_CTRL    = 1 << 1;
     public static final int KMOD_ALT     = 1 << 2;
     public static final int KMOD_META    = 1 << 3;
+    public static final int KMOD_CAPS    = 1 << 4;
+    public static final int KMOD_NUM     = 1 << 5;
+    public static final int KMOD_SCROLL  = 1 << 6;
 
-    // Key codes (subset)
-    public static final int GUIKEY_ENTER      = 0x0D;
-    public static final int GUIKEY_BACKSPACE  = 0x08;
-    public static final int GUIKEY_TAB        = 0x09;
-    public static final int GUIKEY_ESCAPE     = 0x1B;
-    public static final int GUIKEY_UP         = 0x48;
-    public static final int GUIKEY_DOWN       = 0x50;
-    public static final int GUIKEY_LEFT       = 0x4B;
-    public static final int GUIKEY_RIGHT      = 0x4D;
-    public static final int GUIKEY_HOME       = 0x47;
-    public static final int GUIKEY_END        = 0x4F;
-    public static final int GUIKEY_PGUP       = 0x49;
-    public static final int GUIKEY_PGDN       = 0x51;
-    public static final int GUIKEY_DELETE     = 0x53;
-    public static final int GUIKEY_INSERT     = 0x52;
-    public static final int GUIKEY_F1         = 0x3B;
-    public static final int GUIKEY_F2         = 0x3C;
-    public static final int GUIKEY_F3         = 0x3D;
-    public static final int GUIKEY_F4         = 0x3E;
-    public static final int GUIKEY_F5         = 0x3F;
-    public static final int GUIKEY_F6         = 0x40;
-    public static final int GUIKEY_F7         = 0x41;
-    public static final int GUIKEY_F8         = 0x42;
-    public static final int GUIKEY_F9         = 0x43;
-    public static final int GUIKEY_F10        = 0x44;
-    public static final int GUIKEY_F11        = 0x45;
-    public static final int GUIKEY_F12        = 0x46;
-    public static final int GUIKEY_ALT        = 0x38;
-    public static final int GUIKEY_ALT_GR     = 0xE038;
-    public static final int GUIKEY_CTRL       = 0x1D;
-    public static final int GUIKEY_SHIFT      = 0x2A;
-    public static final int GUIKEY_META       = 0x5B; // Win/Super key
-    public static final int GUIKEY_1          = 0x02;
-    public static final int GUIKEY_2          = 0x03;
-    public static final int GUIKEY_3          = 0x04;
-    public static final int GUIKEY_4          = 0x05;
-    public static final int GUIKEY_D          = 0x20;
+    // Key codes (USB HID usage ids, mirrors drivers/keyboard.h and gui/input.h;
+    // the engine's gui_event_t.keycode uses this namespace, NOT PC scancodes)
+    public static final int GUIKEY_ENTER      = 0x28;
+    public static final int GUIKEY_ESCAPE     = 0x29;
+    public static final int GUIKEY_BACKSPACE  = 0x2A;
+    public static final int GUIKEY_TAB        = 0x2B;
+    public static final int GUIKEY_SPACE      = 0x2C;
+    public static final int GUIKEY_UP         = 0x52;
+    public static final int GUIKEY_DOWN       = 0x51;
+    public static final int GUIKEY_LEFT       = 0x50;
+    public static final int GUIKEY_RIGHT      = 0x4F;
+    public static final int GUIKEY_HOME       = 0x4A;
+    public static final int GUIKEY_PGUP       = 0x4B;
+    public static final int GUIKEY_DELETE     = 0x4C;
+    public static final int GUIKEY_END        = 0x4D;
+    public static final int GUIKEY_PGDN       = 0x4E;
+    public static final int GUIKEY_INSERT     = 0x49;
+    public static final int GUIKEY_F1         = 0x3A;
+    public static final int GUIKEY_F2         = 0x3B;
+    public static final int GUIKEY_F3         = 0x3C;
+    public static final int GUIKEY_F4         = 0x3D;
+    public static final int GUIKEY_F5         = 0x3E;
+    public static final int GUIKEY_F6         = 0x3F;
+    public static final int GUIKEY_F7         = 0x40;
+    public static final int GUIKEY_F8         = 0x41;
+    public static final int GUIKEY_F9         = 0x42;
+    public static final int GUIKEY_F10        = 0x43;
+    public static final int GUIKEY_F11        = 0x44;
+    public static final int GUIKEY_F12        = 0x45;
+    public static final int GUIKEY_CTRL       = 0xE0;
+    public static final int GUIKEY_SHIFT      = 0xE1;
+    public static final int GUIKEY_ALT        = 0xE2;
+    public static final int GUIKEY_META       = 0xE3; // Win/Super key
+    public static final int GUIKEY_ALT_GR     = 0xE6;
+    public static final int GUIKEY_0          = 0x27;
+    public static final int GUIKEY_1          = 0x1E;
+    public static final int GUIKEY_2          = 0x1F;
+    public static final int GUIKEY_3          = 0x20;
+    public static final int GUIKEY_4          = 0x21;
+    public static final int GUIKEY_5          = 0x22;
+    public static final int GUIKEY_6          = 0x23;
+    public static final int GUIKEY_7          = 0x24;
+    public static final int GUIKEY_8          = 0x25;
+    public static final int GUIKEY_9          = 0x26;
+    public static final int GUIKEY_D          = 0x07;
 
-    // Window structure (matches include/rust_gui.h window_t)
+    // Window structure (mirrors include/c_gui.h window_t; the native side
+    // marshals the C layout: id@0, title[64]@8, frame rect@72, client rect@88,
+    // flags@104, visible@108, focused@109, pad@110, total 120 bytes)
     public static class Window {
         public long id;
         public String title;
@@ -104,7 +117,7 @@ public final class NativeGUI {
     // ============================================================
 
     /**
-     * Initialize the Rust GUI system.
+     * Initialize the GUI engine.
      * @param width Screen width in pixels
      * @param height Screen height in pixels
      * @return 0 on success, negative on error
@@ -193,7 +206,7 @@ public final class NativeGUI {
     public static native boolean setWindowRect(long id, Rect rect);
 
     /**
-     * Push a keyboard event to the Rust GUI event queue.
+     * Push a keyboard event to the GUI event queue.
      * @param eventType Event type (EV_KEY_DOWN, EV_KEY_UP, EV_KEY_REPEAT)
      * @param scancode Hardware scancode
      * @param ascii ASCII character (0 if none)
@@ -202,7 +215,7 @@ public final class NativeGUI {
     public static native void pushKeyEvent(byte eventType, byte scancode, byte ascii, int modifiers);
 
     /**
-     * Push a mouse event to the Rust GUI event queue.
+     * Push a mouse event to the GUI event queue.
      * @param eventType Event type (EV_MOUSE_MOVE, EV_MOUSE_DOWN, EV_MOUSE_UP, EV_SCROLL_VERTICAL, EV_SCROLL_HORIZONTAL)
      * @param x Mouse X position
      * @param y Mouse Y position

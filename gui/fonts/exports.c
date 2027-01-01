@@ -1,4 +1,4 @@
-// Font symbol exports for Rust GUI
+// Font symbol exports for the GUI engine
 // This file re-exports the static font data from the baked font headers
 
 #include "fonts/ui.h"

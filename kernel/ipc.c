@@ -328,9 +328,9 @@ int ipc_mydp_handle_message(pid_t sender, const ipc_msg_t *msg, ipc_msg_t *reply
             uint32_t width = params[0];
             uint32_t height = params[1];
             
-            /* Create surface via Rust GUI */
-            extern void *rust_gui_create_surface(int width, int height);
-            void *surface = rust_gui_create_surface((int)width, (int)height);
+            /* Create surface via the GUI engine */
+            extern void *c_gui_create_surface(int width, int height);
+            void *surface = c_gui_create_surface((int)width, (int)height);
             
             reply->type = IPC_MSG_SURFACE_CREATED;
             uint64_t *surf_ptr = (uint64_t *)reply->data;
@@ -362,7 +362,7 @@ int ipc_mydp_handle_message(pid_t sender, const ipc_msg_t *msg, ipc_msg_t *reply
         case IPC_MSG_KEYBOARD_EVENT:
         case IPC_MSG_POINTER_EVENT:
         case IPC_MSG_CLOSE_SURFACE: {
-            /* Forward to Rust GUI or compositor */
+            /* Forward to the GUI engine or compositor */
             reply->type = msg->type;
             reply->len = 0;
             return 0;

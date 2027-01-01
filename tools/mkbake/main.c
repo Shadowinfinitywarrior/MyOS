@@ -1,24 +1,30 @@
-/* mkbake - bake a TrueType font into kernel-side 1bpp glyph bitmaps.
+/* mkbake - bake a TrueType font into kernel-side 8-bit alpha-coverage glyphs.
  *
  * Host tool. Rasterises a fixed codepoint range at a fixed pixel size and
- * emits a C header of packed 1bpp glyphs plus per-glyph metrics, so the kernel
- * can draw proportional text with no TrueType code and no font parsing.
+ * emits a C header of grayscale (alpha coverage) glyphs plus per-glyph
+ * metrics, so the kernel can draw anti-aliased proportional text with no
+ * TrueType code and no font parsing.
  *
- *   mkbake <font.ttf> <out.h> <name> <px> <first_cp> <last_cp>
+ *   mkbake <font.ttf> <out.h> <name> <px> <first_cp> <last_cp> [kern]
  *
- * Output layout: glyphs are stored in codepoint order, each padded up to a
- * 4-byte row stride, concatenated into one byte array. Metrics are parallel
- * arrays (w, h, xoff, yoff, xadvance) indexed by (cp - first_cp).
+ * Output layout: glyphs are stored as one coverage byte per pixel, rows are
+ * `gw` bytes wide, glyphs in codepoint order, concatenated into one byte
+ * array. Metrics are parallel arrays (w, h, xoff, yoff, xadvance) indexed by
+ * (cp - first_cp). With the optional `kern` argument a 95x95 int8 table of
+ * kerning adjustments for the ASCII printable range is also emitted.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STBTT_STATIC
 #include "stb_truetype.h"
+
+#define KERN_RANGE 95  /* cp 32..126, the kernable ASCII printable range */
 
 static unsigned char *bitmap;
 static size_t bitmap_cap, bitmap_len;
@@ -34,7 +40,7 @@ static void emit(int byte) {
 
 int main(int argc, char **argv) {
     if (argc < 7) {
-        fprintf(stderr, "usage: %s font.ttf out.h NAME px first_cp last_cp\n", argv[0]);
+        fprintf(stderr, "usage: %s font.ttf out.h NAME px first_cp last_cp [kern]\n", argv[0]);
         return 1;
     }
     const char *ttf_path = argv[1];
@@ -45,6 +51,7 @@ int main(int argc, char **argv) {
      * (U+2580..U+259F) is far past anything reachable by decimal. */
     int      first_cp    = (int)strtol(argv[5], NULL, 0);
     int      last_cp     = (int)strtol(argv[6], NULL, 0);
+    bool     with_kern   = (argc >= 8 && strcmp(argv[7], "kern") == 0);
 
     FILE *f = fopen(ttf_path, "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", ttf_path); return 1; }
@@ -92,25 +99,15 @@ int main(int argc, char **argv) {
         int cp = first_cp + i;
         int gw = 0, gh = 0, gx0 = 0, gy0 = 0, adv = 0;
         stbtt_GetCodepointHMetrics(&info, cp, &adv, NULL);
-        /* hmetrics are in font units; scale converts them to pixels. Passing the
-         * raw font units to ScaleForMappingEmToPixels yields a scale *factor*,
-         * not a distance, which truncates every advance to 0/1. */
         xa[i] = (int)((float)adv * scale + 0.5f);
         int is_block = (cp >= 0x2580 && cp <= 0x259F);
         if (cp == ' ') {
             /* space has no outline, but still needs its advance */
         } else if (is_block) {
             /* Block Elements are defined by covering the whole character cell,
-             * so snap them to the cell box instead of using the tight box. The
-             * TTF's own box does not: DejaVu's FULL BLOCK comes out 9x17 with a
-             * -1 offset, which overflows the 8x15 cell and gets clipped into an
-             * L-shape by the terminal's per-cell clipping. Snapping also makes
-             * every block element tile seamlessly, which is the whole point of
-             * using them to draw a banner. */
+             * so snap them to the cell box instead of using the tight box. */
             gx0 = 0; gy0 = 0; gw = cell_w; gh = line_height;
         } else {
-            /* This stb_truetype returns the box as (x0,y0,x1,y1) corners, with
-             * y measured upwards from the baseline (so y0 is negative). */
             int x1 = 0, y1 = 0;
             stbtt_GetCodepointBitmapBox(&info, cp, scale, scale, &gx0, &gy0, &x1, &y1);
             gw = x1 - gx0;
@@ -122,55 +119,40 @@ int main(int argc, char **argv) {
         yo[i] = is_block ? 0 : (gy0 + ascent_px);
         if (xa[i] <= 0) xa[i] = gw > 0 ? gw + 1 : 4;
 
-        int stride = (gw + 7) / 8;
+        /* 8bpp: one coverage byte per pixel, rows gw bytes wide. */
         for (int row = 0; row < gh; row++)
-            for (int s = 0; s < stride; s++) emit(0);
+            for (int col = 0; col < gw; col++) emit(0);
     }
 
     unsigned char *row8 = NULL;
     size_t row8_cap = 0;
-    /* Supersampling factor for the downsample below. Very thin horizontal
-     * strokes need it: '_' rasterises into a 2px-tall box, and at 1:1 the bar
-     * lands between the sample rows, so every pixel comes back with zero
-     * coverage and the glyph bakes as a blank hole in the ASCII art. */
+    /* Supersampling factor for the downsample below. Thin horizontal strokes
+     * need it: '_' rasterises into a 2px-tall box, and at 1:1 the bar can land
+     * between sample rows. 4x4 box filtering also produces smooth coverage. */
     const int SS = 4;
     for (int i = 0; i < n; i++) {
         int cp = first_cp + i;
         if (cp == ' ' || w[i] == 0 || h[i] == 0) continue;
-        size_t need = (size_t)w[i] * (size_t)h[i];
-        if (need > row8_cap) { row8_cap = need; row8 = realloc(row8, row8_cap); }
 
-        /* stbtt's rasteriser is 8-bits-per-pixel: its out_stride is a stride in
-         * BYTES (one byte per pixel), not a 1bpp bit stride. Rasterising
-         * straight into the packed array with a (w+7)/8 stride makes every row
-         * overwrite the tail of the previous one and yields scrambled glyphs,
-         * so rasterise wide first and pack the rows ourselves below. */
         int bw = w[i] * SS, bh = h[i] * SS;
         size_t need8 = (size_t)bw * (size_t)bh;
         if (need8 > row8_cap) { row8_cap = need8; row8 = realloc(row8, row8_cap); }
         stbtt_MakeCodepointBitmap(&info, row8, bw, bh, bw, scale * SS, scale * SS, cp);
 
         size_t off = 0;
-        for (int k = 0; k < i; k++) off += (size_t)(((w[k] + 7) / 8) * h[k]);
+        for (int k = 0; k < i; k++) off += (size_t)(w[k] * h[k]);
         unsigned char *dst = bitmap + off;
-        int stride = (w[i] + 7) / 8;
         for (int r = 0; r < h[i]; r++) {
             const unsigned char *src = row8 + (size_t)r * SS * bw;
-            unsigned char *out = dst + (size_t)r * stride;
-            for (int k = 0; k < stride; k++) {
-                unsigned char byte = 0;
-                for (int b = 0; b < 8; b++) {
-                    int px = k * 8 + b;
-                    if (px >= w[i]) continue;
-                    /* Box-filter the SSxSS block down to one target pixel. */
-                    unsigned sum = 0;
-                    for (int sy = 0; sy < SS; sy++) {
-                        const unsigned char *srow = src + (size_t)sy * bw;
-                        for (int sx = 0; sx < SS; sx++) sum += srow[px * SS + sx];
-                    }
-                    if (sum >= (unsigned)(128 * SS * SS)) byte |= (unsigned char)(1 << b);
+            unsigned char *out = dst + (size_t)r * w[i];
+            for (int col = 0; col < w[i]; col++) {
+                /* Box-filter the SSxSS block down to one coverage byte. */
+                unsigned sum = 0;
+                for (int sy = 0; sy < SS; sy++) {
+                    const unsigned char *srow = src + (size_t)sy * bw;
+                    for (int sx = 0; sx < SS; sx++) sum += srow[col * SS + sx];
                 }
-                out[k] = byte;
+                out[col] = (unsigned char)(sum / (SS * SS));
             }
         }
     }
@@ -207,29 +189,57 @@ int main(int argc, char **argv) {
     for (int i = 0; i < n; i++) fprintf(o, "%s%d", i ? "," : "", xa[i]);
     fprintf(o, "};\n\n");
 
-    /* Byte offset of each glyph within the concatenated bitmap. Baking this in
-     * removes the prefix sum the kernel would otherwise recompute per draw. */
+    /* Byte offset of each glyph within the concatenated bitmap (8bpp). */
     fprintf(o, "static const uint32_t %s_bo[] = {", name);
     {
         uint32_t off = 0;
         for (int i = 0; i < n; i++) {
             fprintf(o, "%s%u", i ? "," : "", off);
-            off += (uint32_t)(((w[i] + 7) / 8) * h[i]);
+            off += (uint32_t)(w[i] * h[i]);
         }
     }
     fprintf(o, "};\n\n");
 
-    fprintf(o, "/* 1bpp glyph bitmaps, rows padded to whole bytes, glyphs in codepoint order. */\n");
+    fprintf(o, "/* 8-bit alpha-coverage glyph bitmaps, rows gw bytes wide, glyphs in codepoint order. */\n");
     fprintf(o, "static const uint8_t %s_bitmap[%zu] = {\n", name, bitmap_len);
     for (size_t i = 0; i < bitmap_len; i++) {
         if ((i % 16) == 0) fprintf(o, "\n   ");
         fprintf(o, " 0x%02x,", bitmap[i]);
     }
     fprintf(o, "\n};\n\n");
+
+    /* Kerning: 95x95 int8 table for cp 32..126. Only emitted on request; faces
+     * that must keep a fixed advance (mono) omit it entirely. */
+    if (with_kern) {
+        int8_t *kt = calloc(KERN_RANGE * KERN_RANGE, sizeof(int8_t));
+        if (!kt) { fprintf(stderr, "oom\n"); return 1; }
+        for (int a = 0; a < KERN_RANGE; a++) {
+            for (int b = 0; b < KERN_RANGE; b++) {
+                int av = stbtt_GetGlyphKernAdvance(&info,
+                                                   stbtt_FindGlyphIndex(&info, 32 + a),
+                                                   stbtt_FindGlyphIndex(&info, 32 + b));
+                float px_av = (float)av * scale;
+                int v = (int)(px_av + (px_av >= 0 ? 0.5f : -0.5f));
+                if (v > 127) v = 127;
+                if (v < -127) v = -127;
+                kt[a * KERN_RANGE + b] = (int8_t)v;
+            }
+        }
+        fprintf(o, "/* Kerning adjustments (pixels) for cp 32..126, indexed by (cp1-32)*%d + (cp2-32). */\n", KERN_RANGE);
+        fprintf(o, "static const int8_t %s_kern[%d] = {", name, KERN_RANGE * KERN_RANGE);
+        for (int i = 0; i < KERN_RANGE * KERN_RANGE; i++) {
+            if ((i % 16) == 0) fprintf(o, "\n   ");
+            fprintf(o, " %d,", kt[i]);
+        }
+        fprintf(o, "\n};\n\n");
+        free(kt);
+    }
+
     fprintf(o, "#endif\n");
     fclose(o);
 
-    fprintf(stderr, "mkbake: %s -> %s  %d glyphs, %zu bytes of bitmap, line_height=%d\n",
-            ttf_path, out_path, n, bitmap_len, line_height);
+    fprintf(stderr, "mkbake: %s -> %s  %d glyphs, %zu bytes of coverage, line_height=%d%s\n",
+            ttf_path, out_path, n, bitmap_len, line_height,
+            with_kern ? " (+kern)" : "");
     return 0;
 }

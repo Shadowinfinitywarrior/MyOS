@@ -10,6 +10,7 @@
 extern char __kernel_end[];
 
 static uint8_t bitmap[MAX_PAGES / 8];
+static uint16_t frame_refcount[MAX_PAGES];
 static uint64_t total_pages = 0;
 static uint64_t free_pages = 0;
 static uint64_t region_start[MAX_REGIONS];
@@ -74,6 +75,7 @@ void pmm_init(uint64_t mmap_addr, uint64_t mmap_count) {
     if (total_pages > MAX_PAGES) total_pages = MAX_PAGES;
     for (uint64_t i = 0; i < total_pages; i++) {
         bitmap_clear(i);
+        frame_refcount[i] = 0;
     }
     free_pages = total_pages;
     kprintf("[PMM] init: %u region(s), total_pages=%llu, free_pages=%llu\n", region_count, (unsigned long long)total_pages, (unsigned long long)free_pages);
@@ -104,6 +106,7 @@ int pmm_reserve_range(uint64_t start, uint64_t end) {
             if (!bitmap_test(idx)) {
                 bitmap_set(idx);
                 free_pages--;
+                frame_refcount[idx] = 1;
             }
             reserved++;
         }
@@ -115,13 +118,23 @@ int pmm_reserve_range(uint64_t start, uint64_t end) {
 
 static spinlock_t pmm_lock = SPINLOCK_INIT;
 
-uint64_t pmm_alloc_page(void) {
+static uint32_t (*pmm_reclaim_hook)(void);
+static int (*pmm_oom_hook)(void);
+static uint32_t (*pmm_swap_hook)(uint32_t);
+
+void pmm_set_reclaim_hook(uint32_t (*fn)(void)) { pmm_reclaim_hook = fn; }
+void pmm_set_oom_hook(int (*fn)(void)) { pmm_oom_hook = fn; }
+void pmm_set_swap_hook(uint32_t (*fn)(uint32_t)) { pmm_swap_hook = fn; }
+
+/* Locked fast path: first-fit scan of the bitmap. */
+static uint64_t pmm_alloc_page_locked(void) {
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
     uint64_t result = 0;
     for (uint64_t i = 0; i < total_pages; i++) {
         if (!bitmap_test(i)) {
             bitmap_set(i);
             free_pages--;
+            frame_refcount[i] = 1;
             uint64_t offset = 0;
             for (uint32_t r = 0; r < region_count; r++) {
                 uint64_t rp = region_pages[r];
@@ -139,6 +152,35 @@ uint64_t pmm_alloc_page(void) {
     return result;
 }
 
+uint64_t pmm_alloc_page(void) {
+    uint64_t result = pmm_alloc_page_locked();
+    if (result) return result;
+
+    /* OOM slow path (C1): reclaim kernel caches, then terminate one victim,
+     * retrying after each step. Runs with no PMM lock held so the hooks may
+     * free pages and kill processes themselves. */
+    if (pmm_reclaim_hook) {
+        kprintf("[OOM] page alloc failed (free=%llu): reclaiming caches\n",
+                (unsigned long long)free_pages);
+        uint32_t reclaimed = pmm_reclaim_hook();
+        kprintf("[OOM] reclaim returned %u page(s)\n", reclaimed);
+        result = pmm_alloc_page_locked();
+        if (result) return result;
+    }
+    if (pmm_swap_hook) {
+        pmm_swap_hook(32);
+        result = pmm_alloc_page_locked();
+        if (result) return result;
+    }
+    if (pmm_oom_hook && pmm_oom_hook()) {
+        result = pmm_alloc_page_locked();
+        if (result) return result;
+    }
+    kprintf("[OOM] page alloc still failing after reclaim+kill (free=%llu)\n",
+            (unsigned long long)free_pages);
+    return 0;
+}
+
 uint64_t pmm_alloc_contiguous(uint32_t pages) {
     if (pages == 0) return 0;
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
@@ -148,6 +190,7 @@ uint64_t pmm_alloc_contiguous(uint32_t pages) {
         uint64_t rp = region_pages[r];
         uint64_t run = 0;
         for (uint64_t p = 0; p < rp; p++) {
+            if (offset + p >= total_pages) break;
             if (bitmap_test(offset + p)) {
                 run = 0;
                 continue;
@@ -157,6 +200,7 @@ uint64_t pmm_alloc_contiguous(uint32_t pages) {
                 uint64_t start_page = p - pages + 1;
                 for (uint64_t k = 0; k < pages; k++) {
                     bitmap_set(offset + start_page + k);
+                    frame_refcount[offset + start_page + k] = 1;
                 }
                 free_pages -= pages;
                 result = region_start[r] + start_page * PAGE_SIZE;
@@ -182,12 +226,52 @@ void pmm_free_page(uint64_t phys) {
             uint64_t idx = offset + page_in_region;
             if (idx >= total_pages) break;
             if (!bitmap_test(idx)) break;
+            /* Reference-counted release: a COW-shared frame stays allocated
+             * until the last mapping drops it. */
+            if (frame_refcount[idx] > 1) {
+                frame_refcount[idx]--;
+                break;
+            }
+            frame_refcount[idx] = 0;
             bitmap_clear(idx);
             free_pages++;
             break;
         }
     }
     spin_unlock_irqrestore(&pmm_lock, flags);
+}
+
+/* Index of a frame in the PMM bitmap/refcount tables, or (uint64_t)-1 when
+ * the address is not a PMM-managed frame. */
+static uint64_t pmm_frame_index(uint64_t phys) {
+    if (phys == 0 || (phys % PAGE_SIZE) != 0) return (uint64_t)-1;
+    uint64_t offset = 0;
+    for (uint32_t r = 0; r < region_count; r++) {
+        uint64_t start = region_start[r];
+        uint64_t end = start + region_pages[r] * PAGE_SIZE;
+        if (phys >= start && phys < end) return offset + (phys - start) / PAGE_SIZE;
+        offset += region_pages[r];
+    }
+    return (uint64_t)-1;
+}
+
+void pmm_ref_page(uint64_t phys) {
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint64_t idx = pmm_frame_index(phys);
+    if (idx < total_pages && frame_refcount[idx] < 0xFFFF) frame_refcount[idx]++;
+    spin_unlock_irqrestore(&pmm_lock, flags);
+}
+
+void pmm_unref_page(uint64_t phys) {
+    pmm_free_page(phys);
+}
+
+uint16_t pmm_page_refcount(uint64_t phys) {
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint64_t idx = pmm_frame_index(phys);
+    uint16_t rc = (idx < total_pages) ? frame_refcount[idx] : 0;
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return rc;
 }
 
 uint64_t pmm_get_free_pages(void) { return free_pages; }

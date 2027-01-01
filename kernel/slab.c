@@ -76,6 +76,30 @@ static slab_t *slab_create(uint32_t obj_size) {
     return s;
 }
 
+/* Reclaim step of the OOM strategy: release every cache's fully-free slabs.
+ * A slab only reaches free_slabs after all its objects are returned, so this
+ * never steals live objects. Returns the number of pages freed. */
+uint32_t slab_reclaim_empty(void) {
+    uint32_t freed = 0;
+    for (int i = 0; i < SLAB_NUM_CACHES; i++) {
+        kmem_cache_t *cache = &caches[i];
+        uint64_t flags = spin_lock_irqsave(&cache->lock);
+        while (cache->free_slabs) {
+            slab_t *s = cache->free_slabs;
+            slab_list_remove(&cache->free_slabs, s);
+            uint64_t page = (uint64_t)(uintptr_t)s->mem;
+            spin_unlock_irqrestore(&cache->lock, flags);
+            pmm_free_page(page);
+            kfree(s);
+            freed++;
+            flags = spin_lock_irqsave(&cache->lock);
+        }
+        spin_unlock_irqrestore(&cache->lock, flags);
+    }
+    if (freed) kprintf("[SLAB] reclaimed %u empty slab page(s)\n", freed);
+    return freed;
+}
+
 void slab_init(void) {
     for (int i = 0; i < SLAB_NUM_CACHES; i++) {
         caches[i].obj_size = 1U << (i + SLAB_MIN_ORDER);

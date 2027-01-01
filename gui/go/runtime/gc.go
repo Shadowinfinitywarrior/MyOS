@@ -1,3 +1,6 @@
+//go:build tinygo
+// +build tinygo
+
 // gc.go - Bare-metal garbage collector for MyOS Go shell
 // Implements a "leaking" allocator that never frees memory, using kernel mmap syscall.
 // This is suitable for a desktop shell that runs for the session lifetime.
@@ -7,30 +10,6 @@ package runtime
 import (
 	"unsafe"
 )
-
-// Syscall numbers (must match kernel/syscall.h)
-const (
-	SYS_MMAP     = 14
-	SYS_MUNMAP   = 15
-	SYS_MPROTECT = 16
-	SYS_EXIT     = 1
-)
-
-// mmap flags
-const (
-	PROT_READ  = 0x1
-	PROT_WRITE = 0x2
-	PROT_EXEC  = 0x4
-	MAP_SHARED = 0x01
-	MAP_PRIVATE = 0x02
-	MAP_ANONYMOUS = 0x20
-	MAP_FIXED  = 0x10
-	MAP_FAILED = ^uintptr(0)
-)
-
-//go:linkname syscall Syscall
-//go:noescape
-func syscall(num, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr)
 
 // allocm allocates memory using the kernel mmap syscall.
 // This is called by the TinyGo runtime for heap allocations.
@@ -46,13 +25,12 @@ func allocm(size uintptr) unsafe.Pointer {
 
 	// mmap(addr=0, length, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, fd=-1, offset=0)
 	r1, _ := syscall(SYS_MMAP,
-		0,                              // addr (0 = kernel chooses)
-		alignedSize,                    // length
-		PROT_READ|PROT_WRITE,           // prot
-		MAP_PRIVATE|MAP_ANONYMOUS,      // flags
-		^uintptr(0),                    // fd (-1)
-		0,                              // offset
-		0)
+		0,                         // addr (0 = kernel chooses)
+		alignedSize,               // length
+		PROT_READ|PROT_WRITE,      // prot
+		MAP_PRIVATE|MAP_ANONYMOUS, // flags
+		^uintptr(0),               // fd (-1)
+		0)                         // offset
 
 	if r1 == MAP_FAILED || r1 == 0 {
 		// Out of memory - halt
@@ -81,30 +59,57 @@ func reallocm(oldPtr unsafe.Pointer, oldSize, newSize uintptr) unsafe.Pointer {
 
 	newPtr := allocm(newSize)
 	if oldPtr != nil && oldSize > 0 {
-		// Copy old data to new allocation
-		copy((*[1 << 30]byte)(newPtr))[:newSize], (*[1 << 30]byte)(oldPtr))[:oldSize])
+		// Never read past the old allocation's end.
+		n := oldSize
+		if n > newSize {
+			n = newSize
+		}
+		copyMemory(newPtr, oldPtr, n)
 	}
 	// Old memory is leaked intentionally
 	return newPtr
 }
 
+// clearMemory zeroes n bytes at ptr.
+func clearMemory(ptr unsafe.Pointer, n uintptr) {
+	if ptr == nil || n == 0 {
+		return
+	}
+	p := (*[1 << 30]byte)(ptr)
+	for i := uintptr(0); i < n; i++ {
+		p[i] = 0
+	}
+}
+
+// copyMemory copies n bytes from src to dst.
+func copyMemory(dst, src unsafe.Pointer, n uintptr) {
+	if dst == src || n == 0 || dst == nil || src == nil {
+		return
+	}
+	d := (*[1 << 30]byte)(dst)
+	s := (*[1 << 30]byte)(src)
+	// Copy forward; safe for the allocator's use with distinct regions.
+	if uintptr(dst) < uintptr(src) {
+		for i := uintptr(0); i < n; i++ {
+			d[i] = s[i]
+		}
+	} else {
+		for i := n; i > 0; i-- {
+			d[i-1] = s[i-1]
+		}
+	}
+}
+
 // memclrNoHeapPointers clears memory without write barriers.
 //go:nosplit
 func memclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) {
-	// Use memclr for zeroing
-	memclr(ptr, n)
+	clearMemory(ptr, n)
 }
 
 // memmove copies memory.
 //go:nosplit
 func memmove(dst, src unsafe.Pointer, n uintptr) {
-	// Standard memory copy
-	if dst == src || n == 0 {
-		return
-	}
-	dstPtr := (*[1 << 30]byte)(dst)
-	srcPtr := (*[1 << 30]byte)(src)
-	copy(dstPtr[:n], srcPtr[:n])
+	copyMemory(dst, src, n)
 }
 
 // mallocgc is the main allocation entry point for TinyGo.
@@ -116,42 +121,30 @@ func mallocgc(size uintptr, typ *uint8, needzero bool) unsafe.Pointer {
 
 	ptr := allocm(size)
 	if needzero {
-		memclrNoHeapPointers(ptr, size)
+		clearMemory(ptr, size)
 	}
 	return ptr
 }
 
 // newobject allocates a new object of the given type.
-//go:nosplit
 func newobject(typ *uint8) unsafe.Pointer {
 	// For TinyGo, we don't have full type info, so use a default size
 	return mallocgc(64, typ, true)
 }
 
-// asm_hlt executes the HLT instruction
-//go:noescape
-func asm_hlt()
-
-// unreachable marks code that should never be reached
-func unreachable() {
-	for {
-		asm_hlt()
-	}
-}
-
 // MemStats returns memory statistics (stub for runtime/debug)
 type MemStats struct {
-	Alloc       uint64
-	TotalAlloc  uint64
-	Sys         uint64
-	Mallocs     uint64
-	Frees       uint64
-	HeapAlloc   uint64
-	HeapSys     uint64
-	HeapIdle    uint64
-	HeapInuse   uint64
+	Alloc        uint64
+	TotalAlloc   uint64
+	Sys          uint64
+	Mallocs      uint64
+	Frees        uint64
+	HeapAlloc    uint64
+	HeapSys      uint64
+	HeapIdle     uint64
+	HeapInuse    uint64
 	HeapReleased uint64
-	HeapObjects uint64
+	HeapObjects  uint64
 }
 
 // ReadMemStats fills in memory statistics (always zero for leaking allocator)

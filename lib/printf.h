@@ -6,7 +6,7 @@
 void kprintf(const char *fmt, ...);
 int kputchar(int c);
 int kputs(const char *s);
-int ksprintf(char *buf, const char *fmt, ...);
+int ksprintf(char *buf, size_t size, const char *fmt, ...);
 
 static inline void kprint_hex(uint32_t v){
     kprintf("0x");

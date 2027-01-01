@@ -62,4 +62,11 @@ const char *mouse_button_name(uint8_t button);
  * convention (positive = down); the driver flips it to the PS/2 convention. */
 void mouse_input(uint8_t buttons, int8_t dx, int8_t dy, int8_t scroll);
 
+/* Timer-exported diagnostics (printed by the timer, not the mouse handler). */
+uint32_t mouse_get_irq12_count(void);
+uint32_t mouse_get_cycle(void);
+uint32_t mouse_get_events_queued(void);
+uint32_t mouse_get_events_consumed(void);
+uint8_t  mouse_get_i8042_status(void);
+
 #endif

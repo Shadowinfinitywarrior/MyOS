@@ -40,7 +40,8 @@ void kprintf(const char *fmt, ...) {
     while (*fmt) {
         if (*fmt == '%') {
             fmt++;
-            int zero_pad = 0, width = 0;
+            int left_align = 0, zero_pad = 0, width = 0;
+            if (*fmt == '-') { left_align = 1; fmt++; }
             if (*fmt == '0') { zero_pad = 1; fmt++; }
             while (*fmt >= '0' && *fmt <= '9') {
                 width = width * 10 + (*fmt - '0');
@@ -49,11 +50,22 @@ void kprintf(const char *fmt, ...) {
             int is_long = 0;
             while (*fmt == 'l' || *fmt == 'z' || *fmt == 't') { is_long = 1; fmt++; }
             char spec = *fmt;
+            if (spec == '\0') { kputchar('%'); break; }
             switch (spec) {
                 case 's': {
                     char *s = __builtin_va_arg(args, char *);
                     if (!s) s = "(null)";
-                    kputs(s); break;
+                    int len = 0;
+                    while (s[len]) len++;
+                    int pad = width > len ? width - len : 0;
+                    if (!left_align) {
+                        for (int i = 0; i < pad; i++) kputchar(' ');
+                    }
+                    kputs(s);
+                    if (left_align) {
+                        for (int i = 0; i < pad; i++) kputchar(' ');
+                    }
+                    break;
                 }
                 case 'd':
                 case 'i': {
@@ -103,6 +115,8 @@ void kprintf(const char *fmt, ...) {
         fmt++;
     }
     __builtin_va_end(args);
+    /* One batched VGA mirror repaint per printf instead of per character. */
+    screen_sync_vga();
 }
 
 int kputchar(int c) {
@@ -146,14 +160,21 @@ static void sprint_s64(char **p, char *end, long long v, int zero_pad, int width
     }
 }
 
-int ksprintf(char *buf, const char *fmt, ...) {
+int ksprintf(char *buf, size_t size, const char *fmt, ...) {
+    /* The old version wrote with no bound at all for %s/%c/literals and used
+     * a fabricated buf+1000 limit for numbers. Bound every write to
+     * KSPRINTF_MAX; callers' buffers are smaller but this prevents the
+     * unbounded cases, and numeric paths now share the same limit. */
+    if (!buf || size == 0) return 0;
     char *p = buf;
+    char *end = buf + size - 1;
     __builtin_va_list args;
     __builtin_va_start(args, fmt);
-    while (*fmt) {
+    while (*fmt && p < end) {
         if (*fmt == '%') {
             fmt++;
-            int zero_pad = 0, width = 0;
+            int left_align = 0, zero_pad = 0, width = 0;
+            if (*fmt == '-') { left_align = 1; fmt++; }
             if (*fmt == '0') { zero_pad = 1; fmt++; }
             while (*fmt >= '0' && *fmt <= '9') {
                 width = width * 10 + (*fmt - '0');
@@ -162,21 +183,31 @@ int ksprintf(char *buf, const char *fmt, ...) {
             int is_long = 0;
             while (*fmt == 'l' || *fmt == 'z' || *fmt == 't') { is_long = 1; fmt++; }
             char spec = *fmt;
+            if (spec == '\0') { if (p < end) *p++ = '%'; break; }
             switch (spec) {
                 case 's': {
                     char *s = __builtin_va_arg(args, char *);
                     if (!s) s = "(null)";
-                    while (*s) *p++ = *s++;
+                    int len = 0;
+                    while (s[len]) len++;
+                    int pad = width > len ? width - len : 0;
+                    if (!left_align) {
+                        for (int i = 0; i < pad && p < end; i++) *p++ = ' ';
+                    }
+                    while (*s && p < end) *p++ = *s++;
+                    if (left_align) {
+                        for (int i = 0; i < pad && p < end; i++) *p++ = ' ';
+                    }
                     break;
                 }
                 case 'd':
                 case 'i': {
                     if (is_long) {
                         long long v = __builtin_va_arg(args, long long);
-                        sprint_s64(&p, buf + 1000, v, zero_pad, width);
+                        sprint_s64(&p, end, v, zero_pad, width);
                     } else {
                         int v = __builtin_va_arg(args, int);
-                        sprint_s64(&p, buf + 1000, v, zero_pad, width);
+                        sprint_s64(&p, end, v, zero_pad, width);
                     }
                     break;
                 }
@@ -184,35 +215,35 @@ int ksprintf(char *buf, const char *fmt, ...) {
                     unsigned long long v = is_long
                         ? (unsigned long long)__builtin_va_arg(args, unsigned long long)
                         : (unsigned long long)(unsigned int)__builtin_va_arg(args, unsigned int);
-                    sprint_u64(&p, buf + 1000, v, 10, 0, zero_pad, width);
+                    sprint_u64(&p, end, v, 10, 0, zero_pad, width);
                     break;
                 }
                 case 'x': {
                     unsigned long long v = is_long
                         ? (unsigned long long)__builtin_va_arg(args, unsigned long long)
                         : (unsigned long long)(unsigned int)__builtin_va_arg(args, unsigned int);
-                    sprint_u64(&p, buf + 1000, v, 16, 0, zero_pad, width);
+                    sprint_u64(&p, end, v, 16, 0, zero_pad, width);
                     break;
                 }
                 case 'X': {
                     unsigned long long v = is_long
                         ? (unsigned long long)__builtin_va_arg(args, unsigned long long)
                         : (unsigned long long)(unsigned int)__builtin_va_arg(args, unsigned int);
-                    sprint_u64(&p, buf + 1000, v, 16, 1, zero_pad, width);
+                    sprint_u64(&p, end, v, 16, 1, zero_pad, width);
                     break;
                 }
                 case 'p': {
                     void *pv = __builtin_va_arg(args, void *);
-                    sprint_u64(&p, buf + 1000, (unsigned long long)(uintptr_t)pv,
+                    sprint_u64(&p, end, (unsigned long long)(uintptr_t)pv,
                                16, 1, zero_pad, width);
                     break;
                 }
-                case 'c': *p++ = __builtin_va_arg(args, int); break;
-                case '%': *p++ = '%'; break;
-                default: *p++ = '%'; *p++ = *fmt; break;
+                case 'c': if (p < end) *p++ = __builtin_va_arg(args, int); else (void)__builtin_va_arg(args, int); break;
+                case '%': if (p < end) *p++ = '%'; break;
+                default: if (p + 1 < end) { *p++ = '%'; *p++ = *fmt; } break;
             }
         } else {
-            *p++ = *fmt;
+            if (p < end) *p++ = *fmt;
         }
         fmt++;
     }

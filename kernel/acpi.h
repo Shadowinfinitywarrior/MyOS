@@ -123,10 +123,19 @@ typedef struct madt_ioapic {
 } PACKED madt_ioapic_t;
 
 void acpi_init(void);
+void acpi_init_with_rsdp(uint64_t rsdp_phys);
 void acpi_shutdown(void);
 void acpi_reboot(void);
 int  acpi_get_num_cpus(void);
 uint32_t acpi_get_ioapic_addr(void);
+bool acpi_is_present(void);
+bool acpi_has_battery(void);
+bool acpi_has_ac_adapter(void);
+acpi_fadt_t *acpi_get_fadt(void);
+uint8_t acpi_get_pm_profile(void);
 
 void *acpi_find_table(const char *sig);
+int   acpi_aml_scan_dsdt(void);
+int   acpi_aml_eval_int(const char *name4, uint64_t *out);
+int   acpi_aml_eval_pkg_ints(const char *name4, uint32_t *out, int max_items, int *count_out);
 #endif

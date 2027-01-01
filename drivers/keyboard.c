@@ -4,7 +4,7 @@
 #include "../include/types.h"
 #include "../lib/printf.h"
 #include "../kernel/timer.h"
-#include "../include/rust_gui.h"
+#include "../include/c_gui.h"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
 
@@ -37,8 +37,11 @@ static volatile int keyboard_queue_tail = 0;
 /* Modifier state */
 static volatile uint8_t keyboard_modifiers = 0;
 
+/* Timer-exported diagnostics (printed by the timer, not the keyboard handler). */
+static volatile uint32_t keyboard_irq1_count = 0;
+
 /* Key state tracking for repeat */
-#define MAX_KEYS_TRACKED        128
+#define MAX_KEYS_TRACKED        256
 static volatile bool key_pressed[MAX_KEYS_TRACKED];
 static volatile uint32_t key_press_time[MAX_KEYS_TRACKED];
 static volatile bool key_repeat_sent[MAX_KEYS_TRACKED];
@@ -331,14 +334,14 @@ static void keyboard_queue_event(uint16_t keycode, char ascii, key_event_type_t 
         keyboard_queue_head = next;
     }
     
-    /* Also push to Rust GUI event queue */
-    uint8_t rust_type = 0;
+    /* Also push to the GUI event queue */
+    uint8_t gui_type = 0;
     switch (type) {
-        case KEY_EVENT_DOWN: rust_type = 1; break;
-        case KEY_EVENT_UP: rust_type = 2; break;
-        case KEY_EVENT_REPEAT: rust_type = 3; break;
+        case KEY_EVENT_DOWN: gui_type = 1; break;
+        case KEY_EVENT_UP: gui_type = 2; break;
+        case KEY_EVENT_REPEAT: gui_type = 3; break;
     }
-    rust_gui_push_key_event(rust_type, (uint8_t)(keycode & 0xFF), (uint8_t)ascii, keyboard_modifiers);
+    c_gui_push_key_event(gui_type, (uint8_t)(keycode & 0xFF), (uint8_t)ascii, keyboard_modifiers);
 }
 
 /* USB HID entry point: push a keycode into the same event queue the PS/2 path
@@ -476,10 +479,17 @@ void keyboard_process_repeat(void) {
 static void keyboard_callback(registers_t *regs) {
     (void)regs;
     /* IRQ entry hook for GUI input ring */
-    
-    
+    keyboard_irq1_count++;
+
     uint8_t status = inb(KBD_STATUS_PORT);
+    /* Accept keyboard data only if bit 0 (OBF) is set.
+     * Do NOT rely on bit 5 alone - that would accept mouse bytes as keyboard.
+     * The mouse driver now requires both bit 0 and bit 5 ((status & 0x21) == 0x21),
+     * so keyboard must guard against the reverse contamination. */
     if (!(status & KBD_STATUS_OBF)) return;
+    /* Extra guard: if bit 5 is also set, this looks like a mouse packet,
+     * not a keyboard scancode - drop it to avoid cross-contamination. */
+    if (status & 0x20) return;
     
     uint8_t scancode = inb(KBD_DATA_PORT);
     
@@ -623,6 +633,8 @@ bool keyboard_get_event(key_event_t *event) {
 uint8_t keyboard_get_modifiers(void) {
     return keyboard_modifiers;
 }
+
+uint32_t keyboard_get_irq1_count(void) { return keyboard_irq1_count; }
 
 bool keyboard_is_key_pressed(uint16_t keycode) {
     if (keycode >= MAX_KEYS_TRACKED) return false;

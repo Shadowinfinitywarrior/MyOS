@@ -52,6 +52,18 @@ static void dynlink_process_dynamic(shared_object_t *obj, void *base, elf64_phdr
                     case DT_PLTRELSZ:
                         obj->plt_rela_size = d->d_un.d_val;
                         break;
+                    case DT_INIT:
+                        obj->init_addr = (uintptr_t)base + d->d_un.d_ptr;
+                        break;
+                    case DT_FINI:
+                        obj->fini_addr = (uintptr_t)base + d->d_un.d_ptr;
+                        break;
+                    case DT_INIT_ARRAY:
+                        obj->init_array = (uint64_t *)((uintptr_t)base + d->d_un.d_ptr);
+                        break;
+                    case DT_INIT_ARRAYSZ:
+                        obj->init_array_size = d->d_un.d_val / sizeof(uint64_t);
+                        break;
                 }
             }
             break;
@@ -90,6 +102,39 @@ static void dynlink_resolve_rela(shared_object_t *obj) {
                 break;
             }
         }
+    }
+}
+
+static void dynlink_call_init(shared_object_t *obj) {
+    if (!obj) return;
+
+    /* Call DT_INIT (legacy _init) */
+    if (obj->init_addr) {
+        typedef void (*init_func_t)(void);
+        ((init_func_t)(uintptr_t)obj->init_addr)();
+        kprintf("[DYNLINK] Called _init for %s\n", obj->name);
+    }
+
+    /* Call DT_INIT_ARRAY (constructors) */
+    if (obj->init_array && obj->init_array_size > 0) {
+        for (uint64_t i = 0; i < obj->init_array_size; i++) {
+            uint64_t func_addr = obj->base_addr + obj->init_array[i];
+            typedef void (*init_func_t)(void);
+            ((init_func_t)(uintptr_t)func_addr)();
+        }
+        kprintf("[DYNLINK] Called %lu constructors for %s\n",
+                (unsigned long)obj->init_array_size, obj->name);
+    }
+}
+
+static void dynlink_call_fini(shared_object_t *obj) {
+    if (!obj) return;
+
+    /* Call DT_FINI (legacy _fini) */
+    if (obj->fini_addr) {
+        typedef void (*fini_func_t)(void);
+        ((fini_func_t)(uintptr_t)obj->fini_addr)();
+        kprintf("[DYNLINK] Called _fini for %s\n", obj->name);
     }
 }
 
@@ -150,6 +195,9 @@ int dynlink_load(const char *path, process_t *proc) {
     loaded_objects = obj;
     spin_unlock_irqrestore(&dynlink_lock, flags);
 
+    /* Call constructors */
+    dynlink_call_init(obj);
+
     kprintf("[DYNLINK] Loaded shared library %s at base 0x%lx (size %lu)\n",
             path, (unsigned long)obj->base_addr, (unsigned long)map_size);
     return 0;
@@ -184,6 +232,31 @@ void *dlsym(void *handle, const char *symbol) {
 }
 
 int dlclose(void *handle) {
-    (void)handle;
+    if (!handle || handle == (void *)1) return -1;
+
+    shared_object_t *obj = (shared_object_t *)handle;
+
+    /* Call destructors */
+    dynlink_call_fini(obj);
+
+    /* Remove from loaded objects list */
+    uint64_t flags = spin_lock_irqsave(&dynlink_lock);
+    if (loaded_objects == obj) {
+        loaded_objects = obj->next;
+    } else {
+        for (shared_object_t *curr = loaded_objects; curr; curr = curr->next) {
+            if (curr->next == obj) {
+                curr->next = obj->next;
+                break;
+            }
+        }
+    }
+    spin_unlock_irqrestore(&dynlink_lock, flags);
+
+    /* Free resources */
+    if (obj->phdr) kfree(obj->phdr);
+    kfree(obj);
+
+    kprintf("[DYNLINK] Unloaded shared library %s\n", obj->name);
     return 0;
 }

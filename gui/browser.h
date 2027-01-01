@@ -9,5 +9,6 @@
 
 void app_open_browser(void);
 void app_open_browser_url(const char *url);
+void app_browser_tick(void);
 
 #endif

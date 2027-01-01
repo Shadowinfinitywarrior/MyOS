@@ -3,8 +3,7 @@
 package main
 
 import (
-	"time"
-
+	"myos/runtime"
 	"myos/shell/graphics"
 )
 
@@ -13,16 +12,17 @@ const (
 	NotificationHeight = 80
 	NotificationMargin = 16
 	MaxNotifications   = 5
-	NotifDuration      = 5 * time.Second
-	NotifAnimDuration  = 300 * time.Millisecond
+	NotifDuration      = 5 * runtime.TicksPerSecond // 5s
+	NotifAnimTicks     = 300                        // slide length in ticks
 )
 
 type Notification struct {
 	Title       string
 	Message     string
 	Icon        []byte
-	CreatedAt   time.Time
-	Progress    float64 // Animation progress 0.0 to 1.0
+	CreatedAt   uint64  // tick when shown
+	DismissedAt uint64  // tick when the slide-out started
+	Progress    float64 // animation progress 0.0 to 1.0
 	Dismissing  bool
 }
 
@@ -34,7 +34,7 @@ func ShowNotification(title, message string, icon []byte) {
 		Title:     title,
 		Message:   message,
 		Icon:      icon,
-		CreatedAt: time.Now(),
+		CreatedAt: runtime.Ticks(),
 		Progress:  0.0,
 	}
 
@@ -44,28 +44,37 @@ func ShowNotification(title, message string, icon []byte) {
 	}
 }
 
-// UpdateNotifications updates notification animations and removes expired ones
-func UpdateNotifications() {
-	now := time.Now()
-
+// UpdateNotifications updates notification animations and removes expired ones.
+// now is the tick counter for this frame (runtime.Ticks).
+func UpdateNotifications(now uint64) {
 	for i := len(notifications) - 1; i >= 0; i-- {
 		n := notifications[i]
 
 		if n.Dismissing {
-			// Fade out
-			n.Progress -= 0.05
-			if n.Progress <= 0 {
+			// Slide back out to the right
+			step := float64(now-n.DismissedAt) / float64(NotifAnimTicks)
+			if step >= 1.0 {
 				removeNotification(i)
+				continue
 			}
-		} else if now.Sub(n.CreatedAt) > NotifDuration {
+			n.Progress = 1.0 - easeOutCubic(step)
+			continue
+		}
+
+		if now-n.CreatedAt > NotifDuration {
 			// Start dismissing
 			n.Dismissing = true
-		} else if n.Progress < 1.0 {
-			// Fade in
-			n.Progress += 0.05
-			if n.Progress > 1.0 {
-				n.Progress = 1.0
+			n.DismissedAt = now
+			continue
+		}
+
+		if n.Progress < 1.0 {
+			// Slide in from the right
+			step := float64(now-n.CreatedAt) / float64(NotifAnimTicks)
+			if step > 1.0 {
+				step = 1.0
 			}
+			n.Progress = easeOutCubic(step)
 		}
 	}
 }
@@ -76,55 +85,46 @@ func removeNotification(index int) {
 
 // DrawNotifications renders all active notifications
 func DrawNotifications(surf *graphics.DrawSurface) {
-	UpdateNotifications()
-
+	theme := graphics.CurrentTheme
 	screenW := shell.ScreenW
-	screenH := shell.ScreenH
 
 	for i, n := range notifications {
-		// Position from top-right, below taskbar
+		// Position from top-right, above the taskbar
 		x := screenW - NotificationWidth - NotificationMargin
-		y := screenH - TaskbarHeight - NotificationMargin - (i+1)*(NotificationHeight+8)
+		y := NotificationMargin + i*(NotificationHeight+8)
 
-		// Animation transform (slide in from right)
+		// Animation transform (slide in from right), no translucency
 		animX := x + int(float64(NotificationWidth)*(1.0-n.Progress))
-		alpha := uint8(255 * n.Progress)
 
-		drawNotification(surf, animX, y, n, alpha)
-	}
-}
+		// Toast: surface panel, 1px border, accent edge
+		surf.FillRoundedRect(animX, y, NotificationWidth, NotificationHeight, 10, theme.Surface)
+		surf.DrawRoundedRect(animX, y, NotificationWidth, NotificationHeight, 10, theme.Border, 1)
+		surf.FillRoundedRect(animX, y, 4, NotificationHeight, 2, theme.Accent)
 
-func drawNotification(surf *graphics.DrawSurface, x, y int, n *Notification, alpha uint8) {
-	// Background card with rounded corners
-	bgColor := graphics.Color(0xFA1A1A2E | uint32(alpha<<24))
-	surf.FillRoundedRect(x, y, NotificationWidth, NotificationHeight, 10, bgColor)
-
-	borderColor := graphics.Color(0xFF3A3A6E | uint32(alpha<<24))
-	surf.DrawRoundedRect(x, y, NotificationWidth, NotificationHeight, 10, borderColor, 1)
-
-	// Icon
-	if n.Icon != nil {
-		icX := x + 16
-		icY := y + 16
-		surf.FillRoundedRect(icX, icY, 48, 48, 8, graphics.Color(0xFF3A3A6E))
-		surf.DrawIcon(icX+16, icY+16, n.Icon, graphics.Color(0xFFFFFFFF|uint32(alpha<<24)), graphics.ColorTransparent)
-	}
-
-	// Title
-	surf.DrawText(x+80, y+16, n.Title, graphics.Color(0xFFFFFFFF|uint32(alpha<<24)))
-
-	// Message
-	surf.DrawText(x+80, y+40, n.Message, graphics.Color(0xFFCCCCCC|uint32(alpha<<24)))
-
-	// Progress bar (time remaining)
-	if !n.Dismissing {
-		elapsed := time.Since(n.CreatedAt)
-		progress := 1.0 - float64(elapsed)/float64(NotifDuration)
-		if progress < 0 {
-			progress = 0
+		// Icon
+		if n.Icon != nil {
+			icX := animX + 16
+			icY := y + 16
+			surf.FillRoundedRect(icX, icY, 48, 48, 8, theme.SurfaceAlt)
+			surf.DrawIcon(icX+16, icY+16, n.Icon, graphics.ColorWhite, graphics.ColorTransparent)
 		}
-		barW := int(float64(NotificationWidth-32) * progress)
-		surf.FillRoundedRect(x+16, y+NotificationHeight-6, barW, 4, 2, graphics.Color(0xFF3A3A6E|uint32(alpha<<24)))
+
+		// Title and message
+		surf.DrawText(animX+80, y+16, n.Title, theme.Text)
+		surf.DrawText(animX+80, y+40, n.Message, theme.TextMuted)
+
+		// Time-remaining bar
+		if !n.Dismissing {
+			elapsed := runtime.Ticks() - n.CreatedAt
+			remaining := 1.0 - float64(elapsed)/float64(NotifDuration)
+			if remaining < 0 {
+				remaining = 0
+			}
+			barW := int(float64(NotificationWidth-32) * remaining)
+			if barW > 0 {
+				surf.FillRoundedRect(animX+16, y+NotificationHeight-6, barW, 4, 2, theme.Accent)
+			}
+		}
 	}
 }
 
@@ -135,10 +135,14 @@ type SystemWidget struct {
 	W, H       int
 	Visible    bool
 	UpdateFunc func() string
-	LastUpdate time.Time
+	Content    string // last string returned by UpdateFunc
+	LastUpdate uint64 // tick of the last update
 }
 
 var widgets []*SystemWidget
+
+// WidgetUpdateTicks is how often UpdateFunc is re-evaluated.
+const WidgetUpdateTicks = runtime.TicksPerSecond
 
 // RegisterWidget adds a system widget (e.g., clock, CPU meter, weather)
 func RegisterWidget(title string, x, y, width, height int, updateFunc func() string) *SystemWidget {
@@ -155,34 +159,46 @@ func RegisterWidget(title string, x, y, width, height int, updateFunc func() str
 	return widget
 }
 
+// UpdateWidgets refreshes widget content on a tick interval so the numbers do
+// not flicker every frame. now is the tick counter for this frame.
+func UpdateWidgets(now uint64) {
+	for _, w := range widgets {
+		if w.UpdateFunc == nil {
+			continue
+		}
+		if w.LastUpdate == 0 || now-w.LastUpdate >= WidgetUpdateTicks {
+			w.LastUpdate = now
+			w.Content = w.UpdateFunc()
+		}
+	}
+}
+
 // DrawWidgets renders all registered widgets
 func DrawWidgets(surf *graphics.DrawSurface) {
+	theme := graphics.CurrentTheme
+
 	for _, w := range widgets {
 		if !w.Visible {
 			continue
 		}
 
-		// Widget background
-		surf.FillRoundedRect(w.X, w.Y, w.W, w.H, 10, graphics.Color(0xE01A1A2E))
-		surf.DrawRoundedRect(w.X, w.Y, w.W, w.H, 10, graphics.Color(0xFF3A3A6E), 1)
-
-		// Title bar
-		surf.FillRoundedRect(w.X, w.Y, w.W, 30, 10, graphics.Color(0xFF2A2A4E))
-		surf.DrawText(w.X+12, w.Y+8, w.Title, graphics.Color(0xFFFFFFFF))
+		// Widget card: surface + 1px border, flat title bar
+		surf.FillRoundedRect(w.X, w.Y, w.W, w.H, graphics.RadiusWindow, theme.Surface)
+		surf.DrawRoundedRect(w.X, w.Y, w.W, w.H, graphics.RadiusWindow, theme.Border, 1)
+		surf.FillRoundedRect(w.X, w.Y, w.W, 30, graphics.RadiusControl, theme.SurfaceAlt)
+		surf.DrawText(w.X+12, w.Y+8, w.Title, theme.Text)
 
 		// Content
-		content := ""
-		if w.UpdateFunc != nil {
-			content = w.UpdateFunc()
-		}
-		surf.DrawText(w.X+16, w.Y+40, content, graphics.Color(0xFFCCCCCC))
+		surf.DrawText(w.X+16, w.Y+40, w.Content, theme.TextMuted)
 	}
 }
 
 // Example widget update functions
 func ClockWidgetUpdate() string {
-	// Return current time
-	return "12:34:56"
+	if hour, min, sec, ok := runtime.WallClock(); ok {
+		return fmtClock(hour, min, sec)
+	}
+	return "--:--:--"
 }
 
 func CPUWidgetUpdate() string {

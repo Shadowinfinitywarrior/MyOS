@@ -18,24 +18,35 @@
 #define TRAMPOLINE_SIZE     0x1000
 #define AP_STACK_SIZE       8192
 
-#define OFF_STACK_PTR   0x38
-#define OFF_CR3         0x3C
-#define OFF_IDT_PTR     0x40
-#define OFF_ENTRY       0x48
-#define OFF_READY_FLAG  0x4C
+#define OFF_STACK_PTR   0x100
+#define OFF_CR3         0x108
+#define OFF_IDT_PTR     0x110
+#define OFF_IDT_PTR_SZ  10
+#define OFF_ENTRY       0x120
+#define OFF_READY_FLAG  0x128
+#define OFF_APIC_ID     0x130
 
 #define MSR_GS_BASE        0xC0000101
 #define MSR_KERNEL_GS_BASE 0xC0000102
+
+typedef struct {
+    uint16_t limit;
+    uint64_t base;
+} PACKED smp_idt_ptr_t;
 
 per_cpu_data_t per_cpu_data[MAX_CPUS];
 
 static cpu_info_t cpus[MAX_CPUS];
 static int cpu_count = 0;
 static volatile uint32_t ap_ready = 0;
+volatile uint32_t smp_init_complete = 0;
+static volatile uint64_t tlb_shootdown_addr = 0;
+static volatile int32_t  tlb_shootdown_pending = 0;
 static uint8_t ap_stacks[MAX_CPUS][AP_STACK_SIZE] ALIGNED(16);
 
 extern uint8_t TRAMPOLINE_START[];
 extern uint8_t TRAMPOLINE_END[];
+extern void syscall_init_64(void);
 
 static void write_msr(uint32_t msr, uint64_t val) {
     __asm__ __volatile__("wrmsr" : : "a"((uint32_t)val), "d"((uint32_t)(val >> 32)), "c"(msr));
@@ -53,7 +64,42 @@ void ipi_reschedule(uint32_t target_cpu) {
 void ipi_reschedule_handler(registers_t *regs) {
     (void)regs;
     apic_eoi();
+    kprintf("[IPI] CPU %d: reschedule IPI received\n", THIS_CPU()->cpu_id);
     scheduler_schedule();
+}
+
+static void ipi_tlb_shootdown_handler(registers_t *regs) {
+    (void)regs;
+    uint64_t addr = tlb_shootdown_addr;
+    if (addr) {
+        __asm__ volatile("invlpg (%0)" :: "r"(addr) : "memory");
+    } else {
+        __asm__ volatile("movq %%cr3, %%rax\n\tmovq %%rax, %%cr3" ::: "rax", "memory");
+    }
+    __atomic_sub_fetch(&tlb_shootdown_pending, 1, __ATOMIC_SEQ_CST);
+    apic_eoi();
+}
+
+void smp_tlb_shootdown(uint64_t vaddr) {
+    if (!smp_init_complete || cpu_count <= 1) return;
+    uint32_t self = THIS_CPU()->cpu_id;
+    tlb_shootdown_addr = vaddr;
+    int32_t targets = 0;
+    for (int i = 0; i < cpu_count; i++) {
+        if ((uint32_t)i != self && cpus[i].active) targets++;
+    }
+    if (targets == 0) return;
+
+    __atomic_store_n(&tlb_shootdown_pending, targets, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < cpu_count; i++) {
+        if ((uint32_t)i != self && cpus[i].active) {
+            apic_send_ipi(cpus[i].apic_id, IPI_VECTOR_TLB_SHOOTDOWN);
+        }
+    }
+    for (int spin = 0; spin < 50000; spin++) {
+        if (__atomic_load_n(&tlb_shootdown_pending, __ATOMIC_SEQ_CST) <= 0) break;
+        __asm__ volatile("pause");
+    }
 }
 
 void ap_main(uint32_t apic_id) {
@@ -69,17 +115,41 @@ void ap_main(uint32_t apic_id) {
     write_msr(MSR_GS_BASE, (uint64_t)&per_cpu_data[cpu_id]);
     write_msr(MSR_KERNEL_GS_BASE, 0);
 
+    /* Initialize this AP's runqueue lock */
+    spinlock_init(&per_cpu_data[cpu_id].rq.lock);
+    per_cpu_data[cpu_id].rq.ready_head = NULL;
+    per_cpu_data[cpu_id].rq.task_count = 0;
+    per_cpu_data[cpu_id].rq.idle_task = NULL;
+    per_cpu_data[cpu_id].rq.current = NULL;
+    per_cpu_data[cpu_id].rq.tick_count = 0;
+
     /* Enable APIC and security on this AP */
     apic_init();
+    /* Don't initialize LAPIC timer on AP - it causes issues with BSP */
+    // timer_init_ap();
     cpu_enable_security();
+    syscall_init_64();
 
     /* Flush TLB */
     __asm__ volatile("movq %cr3, %rax\n\tmovq %rax, %cr3");
 
-    kprintf("[SMP] CPU %d (APIC %d) online and entering scheduler\n", cpu_id, apic_id);
+    kprintf("[SMP] CPU %d (APIC %d) online, waiting for init...\n", cpu_id, apic_id);
+
+    /* Inherit the BSP's tick count so per-CPU timers don't start at 0. */
+    timer_sync_cpu(apic_id, cpus[0].apic_id);
+
+    /* Wait for BSP to complete initialization */
+    while (!smp_init_complete) {
+        __asm__ volatile("pause");
+    }
 
     sti();
+    kprintf("[SMP] CPU %d (APIC %d) entering scheduler\n", cpu_id, apic_id);
+    /* ap_main cleared this runqueue above, which can wipe the idle task link
+     * the BSP published for this CPU. Re-attach before the first pick. */
+    scheduler_cpu_idle_attach(cpu_id);
     scheduler_schedule();
+    kprintf("[SMP] CPU %d: scheduler_schedule returned, entering hlt loop\n", cpu_id);
 
     while (1) {
         hlt();
@@ -105,8 +175,9 @@ void smp_init(void) {
     write_msr(MSR_GS_BASE, (uint64_t)&per_cpu_data[0]);
     write_msr(MSR_KERNEL_GS_BASE, 0);
 
-    /* Register IPI reschedule handler */
+    /* Register IPI handlers */
     isr_register_handler(IPI_VECTOR_RESCHEDULE, ipi_reschedule_handler);
+    isr_register_handler(IPI_VECTOR_TLB_SHOOTDOWN, ipi_tlb_shootdown_handler);
 
     int acpi_cpus = acpi_get_num_cpus();
     kprintf("[SMP] ACPI reports %d CPU(s)\n", acpi_cpus);
@@ -146,22 +217,26 @@ void smp_init(void) {
                 spinlock_init(&per_cpu_data[ap_index].rq.lock);
 
                 uint8_t *tramp = (uint8_t *)TRAMPOLINE_PHYS;
-                uint32_t stack_top = (uint32_t)&ap_stacks[ap_index][AP_STACK_SIZE];
-                *(uint32_t *)(tramp + OFF_STACK_PTR) = stack_top;
-                *(uint32_t *)(tramp + OFF_CR3) = read_cr3();
-                uint16_t idt_ptr[3];
-                __asm__ __volatile__("sidt (%0)" : : "r"(idt_ptr));
-                memcpy(tramp + OFF_IDT_PTR, idt_ptr, 6);
-                *(uint32_t *)(tramp + OFF_ENTRY) = (uint32_t)ap_main;
+                uint64_t stack_top = (uint64_t)&ap_stacks[ap_index][AP_STACK_SIZE];
+                *(uint64_t *)(tramp + OFF_STACK_PTR) = stack_top;
+                *(uint64_t *)(tramp + OFF_CR3) = read_cr3();
+                smp_idt_ptr_t idt_ptr;
+                __asm__ __volatile__("sidt %0" : "=m"(idt_ptr));
+                memcpy(tramp + OFF_IDT_PTR, &idt_ptr, sizeof(idt_ptr));
+                *(uint64_t *)(tramp + OFF_ENTRY) = (uint64_t)ap_main;
                 ap_ready = 0;
-                *(uint32_t *)(tramp + OFF_READY_FLAG) = (uint32_t)&ap_ready;
+                *(uint64_t *)(tramp + OFF_READY_FLAG) = (uint64_t)&ap_ready;
+                *(uint64_t *)(tramp + OFF_APIC_ID) = (uint64_t)lapic->apic_id;
 
-                apic_send_ipi(lapic->apic_id, 0x00004500);
+                /* INIT, then the two SIPIs required to leave the AP in the
+                 * trampoline. A SIPI vector selects a 256-byte page, so
+                 * 0x8000 is vector 0x80. */
+                apic_send_ipi(lapic->apic_id, APIC_ICR_INIT);
                 timer_sleep(10);
-                uint32_t vector = TRAMPOLINE_PHYS / PAGE_SIZE;
-                apic_send_ipi(lapic->apic_id, 0x00004600 | vector);
+                uint32_t sipi = APIC_ICR_STARTUP | ((TRAMPOLINE_PHYS >> 12) & 0xFF);
+                apic_send_ipi(lapic->apic_id, sipi);
                 timer_sleep(1);
-                apic_send_ipi(lapic->apic_id, 0x00004600 | vector);
+                apic_send_ipi(lapic->apic_id, sipi);
                 timer_sleep(1);
 
                 int timeout = 1000;

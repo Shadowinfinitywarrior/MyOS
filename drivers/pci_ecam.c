@@ -19,11 +19,14 @@ int pci_ecam_init(void) {
     uint32_t bus_count = mcfg->entries[0].end_bus - mcfg->entries[0].start_bus + 1;
     uint64_t map_size = (uint64_t)bus_count * 32 * 8 * 4096;
 
-    /* Map first 16MB of ECAM space */
+    /* Map first 16MB of ECAM space into virtual address space */
     if (map_size > 16 * 1024 * 1024) map_size = 16 * 1024 * 1024;
-    for (uint64_t offset = 0; offset < map_size; offset += 4096) {
-        paging_map(ecam_base + offset, ecam_base + offset, PAGE_PRESENT | PAGE_WRITE | PAGE_NOCACHE);
+    void *mapped = paging_map_mmio(ecam_base, (size_t)map_size);
+    if (!mapped) {
+        kprintf("[PCIe] Failed to map ECAM MMIO space\n");
+        return -1;
     }
+    ecam_base = (uint64_t)(uintptr_t)mapped;
 
     ecam_available = 1;
     kprintf("[PCIe] Initialized ECAM MMIO space at 0x%lx (buses %u..%u)\n",

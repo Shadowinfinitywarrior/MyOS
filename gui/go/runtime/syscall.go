@@ -1,12 +1,13 @@
 //go:build !tinygo
 // +build !tinygo
 
-// Syscall wrappers for Go shell to communicate with MyOS kernel/Rust GUI
+// Syscall wrappers for Go shell to communicate with MyOS kernel/GUI engine
 // This file provides implementations for Linux (testing)
 
 package runtime
 
 import (
+	"time"
 	"unsafe"
 )
 
@@ -27,19 +28,27 @@ type Surface struct {
 	Pitch  int
 }
 
-// CreateSurface creates a new drawing surface via the kernel/Rust GUI.
-// Returns a surface handle (pointer) or 0 on error.
+// hostSurfaces keeps allocated surfaces alive for the host testing build.
+// A surface handle is the 1-based index into this table.
+var hostSurfaces []*Surface
+
+// CreateSurface creates a new drawing surface.
+// In the host testing build the pixel memory is a plain Go allocation; on bare
+// metal (TinyGo) this is implemented in syscall_amd64_tinygo.s and returns the
+// kernel surface pointer.
 func CreateSurface(width, height int) uintptr {
-	// For Linux testing, allocate memory directly
-	// In bare metal (TinyGo), this would be implemented in syscall_amd64.s
+	if width <= 0 || height <= 0 {
+		return 0
+	}
 	size := width * height * 4
-	pixels := unsafe.Pointer(&make([]byte, size)[0])
-	return uintptr(unsafe.Pointer(&Surface{
-		Pixels: pixels,
+	pixels := make([]byte, size)
+	hostSurfaces = append(hostSurfaces, &Surface{
+		Pixels: unsafe.Pointer(&pixels[0]),
 		Width:  width,
 		Height: height,
 		Pitch:  width * 4,
-	}))
+	})
+	return uintptr(len(hostSurfaces))
 }
 
 // BlitSurface blits a surface to the framebuffer at the given position.
@@ -85,7 +94,10 @@ func Gosched() {
 
 // GetSurface returns the surface from a handle
 func GetSurface(handle uintptr) *Surface {
-	return (*Surface)(unsafe.Pointer(handle))
+	if handle == 0 || int(handle) > len(hostSurfaces) {
+		return nil
+	}
+	return hostSurfaces[handle-1]
 }
 
 // SetSurfacePixels sets the pixel data for a surface
@@ -101,4 +113,20 @@ func SetSurfacePixels(handle uintptr, pixels []byte) {
 // For testing, returns center of screen
 func GetMousePosition() (int, int) {
 	return 512, 384
+}
+
+// TicksPerSecond is the resolution of Ticks (host: milliseconds).
+const TicksPerSecond = 1000
+
+// Ticks returns a monotonic tick counter (milliseconds since the epoch on the
+// host). Framerate-independent motion should be computed from this, never from
+// frame counts. Bare metal reads the kernel timer instead (time_tinygo.go).
+func Ticks() uint64 {
+	return uint64(time.Now().UnixMilli())
+}
+
+// WallClock returns the host wall clock as hour/minute/second.
+// Bare metal reads the RTC through SYS_OS_CONTROL (OS_CMD_GET_TIME).
+func WallClock() (hour, minute, second int, ok bool) {
+	return 0, 0, 0, false
 }

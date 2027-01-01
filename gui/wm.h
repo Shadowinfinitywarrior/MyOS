@@ -17,9 +17,10 @@
  */
 
 #define WM_MAX_WINDOWS  16
-#define WM_TITLEBAR_H    30
-#define WM_BORDER_W       1
-#define WM_SHADOW_PAD    10
+#define WM_TITLEBAR_H    36      /* Modern titlebar height (34-38px range) */
+#define WM_BORDER_W       1       /* 1px border */
+#define WM_SHADOW_PAD    22
+#define WM_RADIUS        12      /* Rounded radius 10-12px */
 #define WM_MIN_W        240
 #define WM_MIN_H        120
 #define WM_TITLE_MAX     64
@@ -46,6 +47,17 @@ typedef enum {
     EDGE_N, EDGE_S, EDGE_E, EDGE_W,
     EDGE_NE, EDGE_NW, EDGE_SE, EDGE_SW
 } wm_edge_t;
+
+/* Window animation kinds. Animations are visual-only: w->frame always holds
+ * the logical (final) geometry; the anim rects interpolate what is drawn. */
+typedef enum {
+    WM_ANIM_NONE = 0,
+    WM_ANIM_OPEN,        /* spawn: grow + fade in                      */
+    WM_ANIM_CLOSE,       /* dismiss: shrink + fade out, then destroy  */
+    WM_ANIM_MINIMIZE,    /* dock: shrink toward the dock icon         */
+    WM_ANIM_RESTORE,     /* undock: grow back from the dock icon      */
+    WM_ANIM_GEOMETRY     /* maximize/snap/tile rect morph             */
+} wm_anim_kind_t;
 
 struct wm_window;
 
@@ -80,11 +92,24 @@ typedef struct wm_window {
     /* Cached painting state so we only repaint when something changed. */
     uint32_t    last_revision;
     bool        dirty;
+    bool        decor_only;    /* redraw chrome only, skip client paint  */
+
+    /* Visual animation state (see wm_anim_kind_t). */
+    int         anim;
+    uint32_t    anim_start;
+    uint32_t    anim_dur;
+    rect_t      anim_from, anim_to;
+    int         anim_alpha_from, anim_alpha_to;
+    bool        anim_pending_destroy;
+    rect_t      last_visual;   /* last presented visual rect, for damage */
+    bool        last_visual_valid;
 
     struct wm_window *next;    /* creation order, for taskbar listing  */
 } wm_window_t;
 
 void      wm_init(int screen_w, int screen_h);
+void      wm_resize(int w, int h);
+void      wm_set_work_margins(int top_h, int bottom_h);
 void      wm_shutdown(void);
 
 wm_window_t *wm_create(const char *title, int x, int y, int w, int h);
@@ -92,6 +117,8 @@ void      wm_destroy(wm_window_t *w);
 void      wm_close(wm_window_t *w);
 void      wm_focus(wm_window_t *w);
 void      wm_invalidate(wm_window_t *w);
+void      wm_minimize(wm_window_t *w);   /* animated dock transition   */
+void      wm_restore(wm_window_t *w);    /* animated undock transition */
 void      wm_invalidate_all(void);
 void      wm_raise(wm_window_t *w);
 
@@ -101,6 +128,7 @@ wm_window_t *wm_window_at(int index);
 /* The i-th window in creation order (stable); wm_window_at() is z-order. */
 wm_window_t *wm_window_by_creation(int index);
 wm_window_t *wm_find(const char *title);
+wm_window_t *wm_find_prefix(const char *prefix);
 wm_window_t *wm_focused(void);
 
 /* True while a window is being dragged or resized, i.e. the WM is holding an
@@ -118,6 +146,9 @@ wm_window_t *wm_window_at_point(int x, int y);
 
 /* Draw the whole stack plus decorations into the back buffer and flush. */
 void      wm_compose(void);
+/* True when any visible window needs repaint or the Alt+Tab overlay is live.
+ * The desktop's frame gate uses this to skip idle composites. */
+bool      wm_any_dirty(void);
 /* Client-area sub-rect the compositor should repaint for a damaged window. */
 void      wm_window_damage(const wm_window_t *w);
 

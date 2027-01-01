@@ -1,13 +1,14 @@
 #include "libc.h"
 #include "wm.h"
-#include "../drivers/framebuffer.h"
-#include "../drivers/keyboard.h"
-#include "../drivers/mouse.h"
-#include "../kernel/timer.h"
 #include "../lib/string.h"
 #include "../lib/printf.h"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #pragma GCC diagnostic ignored "-Wpointer-to-int-cast"
+
+/* NOTE: This file includes kernel headers (framebuffer.h, keyboard.h, etc.)
+ * which cannot link in userspace. The file is not currently built
+ * (excluded from USER_PROGS in Makefile). To enable userspace builds,
+ * replace kernel driver calls with syscalls. */
 
 /* Browser Configuration */
 #define BROWSER_MAX_TABS          16
@@ -366,11 +367,27 @@ static int browser_sprintf(char *buf, const char *fmt, ...) {
     return p - buf;
 }
 
+/* Simple alpha blend helper - replaces missing wm_color_blend */
+static uint32_t alpha_blend(uint32_t fg, uint32_t bg, uint8_t alpha) {
+    uint8_t fg_r = (fg >> 16) & 0xFF;
+    uint8_t fg_g = (fg >> 8) & 0xFF;
+    uint8_t fg_b = fg & 0xFF;
+    uint8_t bg_r = (bg >> 16) & 0xFF;
+    uint8_t bg_g = (bg >> 8) & 0xFF;
+    uint8_t bg_b = bg & 0xFF;
+
+    uint8_t r = (fg_r * alpha + bg_r * (255 - alpha)) / 255;
+    uint8_t g = (fg_g * alpha + bg_g * (255 - alpha)) / 255;
+    uint8_t b = (fg_b * alpha + bg_b * (255 - alpha)) / 255;
+
+    return (r << 16) | (g << 8) | b;
+}
+
 static void draw_shadow(int x, int y, int w, int h, int r, int depth) {
     for (int d = 1; d <= depth; d++) {
         uint8_t alpha = 40 - d * 8;
         if (alpha == 0) continue;
-        uint32_t shadow = wm_color_blend(0x000000, 0x1C1C1C, alpha);
+        uint32_t shadow = alpha_blend(0x000000, 0x1C1C1C, alpha);
         draw_round_rect(x + d, y + d, w, h, r, shadow);
     }
 }

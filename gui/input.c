@@ -2,37 +2,52 @@
 #include "../drivers/mouse.h"
 #include "../drivers/keyboard.h"
 #include "../kernel/timer.h"
-#include "../include/rust_gui.h"
+#include "../include/c_gui.h"
 
 static gui_input_t in;
 static uint8_t button_state;   /* sticky, so windows can test "is held" */
 
 void input_push(const gui_event_t *e) {
+    /* Coalesce consecutive mouse move events so rapid PS/2 packets don't
+     * flood the WM with redundant intermediate hit-tests. */
+    if (e->type == EV_MOUSE_MOVE && in.head != in.tail) {
+        int last = (in.head - 1 + GUI_EVENT_QUEUE) % GUI_EVENT_QUEUE;
+        if (in.q[last].type == EV_MOUSE_MOVE) {
+            in.q[last].x = e->x;
+            in.q[last].y = e->y;
+            in.q[last].dx += e->dx;
+            in.q[last].dy += e->dy;
+            in.q[last].timestamp = e->timestamp;
+            c_gui_push_mouse_event(4, e->x, e->y, 0, 0);
+            return;
+        }
+    }
+
     int next = (in.head + 1) % GUI_EVENT_QUEUE;
     if (next == in.tail) return;         /* full: drop, never overwrite */
     in.q[in.head] = *e;
     in.head = next;
     in.dirty = true;
 
-    /* Also push to Rust GUI event queue */
+    /* Also push to the GUI event queue */
     switch (e->type) {
         case EV_MOUSE_MOVE:
-            rust_gui_push_mouse_event(4, e->x, e->y, 0, 0);
+            c_gui_push_mouse_event(4, e->x, e->y, 0, 0);
             break;
         case EV_MOUSE_DOWN:
-            rust_gui_push_mouse_event(5, e->x, e->y, e->button + 1, 0);
+            c_gui_push_mouse_event(5, e->x, e->y, e->button + 1, 0);
             break;
         case EV_MOUSE_UP:
-            rust_gui_push_mouse_event(6, e->x, e->y, e->button + 1, 0);
+            c_gui_push_mouse_event(6, e->x, e->y, e->button + 1, 0);
             break;
         case EV_MOUSE_SCROLL:
-            rust_gui_push_mouse_event(7, e->x, e->y, 0, e->scroll);
+            c_gui_push_mouse_event(7, e->x, e->y, 0, e->scroll);
             break;
         case EV_KEY_DOWN:
-            rust_gui_push_key_event(1, e->keycode, e->ascii, e->modifiers);
+            c_gui_push_key_event(1, e->keycode, e->ascii, e->modifiers);
             break;
         case EV_KEY_UP:
-            rust_gui_push_key_event(2, e->keycode, e->ascii, e->modifiers);
+            c_gui_push_key_event(2, e->keycode, e->ascii, e->modifiers);
             break;
         default:
             break;

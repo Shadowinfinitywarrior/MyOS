@@ -245,6 +245,9 @@ bool keyboard_get_event(key_event_t *event);
 /* Get current modifier state */
 uint8_t keyboard_get_modifiers(void);
 
+/* Timer-exported diagnostics (printed by the timer, not the keyboard handler). */
+uint32_t keyboard_get_irq1_count(void);
+
 /* Check if a specific key is currently pressed */
 bool keyboard_is_key_pressed(uint16_t keycode);
 

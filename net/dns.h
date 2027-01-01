@@ -6,7 +6,8 @@
 
 #define DNS_PORT 53
 
-int  dns_resolve(const char *hostname, uint32_t *out_ip);
-void dns_set_server(uint32_t ip);
+int      dns_resolve(const char *hostname, uint32_t *out_ip);
+void     dns_set_server(uint32_t ip);
+uint32_t dns_get_server(void);
 
 #endif

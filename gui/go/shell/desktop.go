@@ -2,22 +2,28 @@
 
 package main
 
-import "myos/shell/graphics"
+import (
+	"myos/runtime"
+	"myos/shell/graphics"
+)
 
 const (
-	IconSize      = 84
-	IconSpacing   = 96
-	IconLabelH    = 24
-	IconGridCols  = 8
-	IconMarginX   = 26
-	IconMarginY   = 22
+	IconSize     = 84
+	IconSpacing  = 96
+	IconLabelH   = 24
+	IconGridCols = 8
+	IconMarginX  = 26
+	IconMarginY  = 22
 )
 
 var (
-	draggedIcon   *DesktopIcon
-	dragOffsetX   int
-	dragOffsetY   int
-	dragging      bool
+	draggedIcon *DesktopIcon
+	dragOffsetX int
+	dragOffsetY int
+	dragging    bool
+	pressedIcon *DesktopIcon
+	mouseX      int
+	mouseY      int
 )
 
 // DrawDesktopIcons renders all desktop icons
@@ -29,39 +35,35 @@ func DrawDesktopIcons(surf *graphics.DrawSurface) {
 		drawIconAt(surf, icon, icon.X, icon.Y)
 	}
 
-	// Draw dragged icon on top
+	// Draw dragged icon on top, following the pointer
 	if dragging && draggedIcon != nil {
-		mouseX, mouseY := getMousePos()
 		drawIconAt(surf, draggedIcon, mouseX-dragOffsetX, mouseY-dragOffsetY)
 	}
 }
 
 func drawIconAt(surf *graphics.DrawSurface, icon *DesktopIcon, x, y int) {
+	theme := graphics.CurrentTheme
 	app := icon.App
 
-	// Icon plate (background on hover)
+	// Hover plate (selection token, opaque)
 	if icon.Hovered {
-		surf.FillRoundedRect(x, y, IconSize, IconSize+IconLabelH, 8, graphics.Color(0x8A2A2A4E))
+		surf.FillRoundedRect(x, y, IconSize, IconSize+IconLabelH, graphics.RadiusControl, theme.Selection)
 	}
 
-	// App icon (16x16 centered in 64x64 area)
-	icX := x + (IconSize - 32) / 2
+	// App icon plate
+	icX := x + (IconSize-32)/2
 	icY := y + 8
-	surf.FillRoundedRect(icX, icY, 32, 32, 7, graphics.Color(0xFF3A3A6E))
-	surf.DrawIcon(icX+8, icY+8, app.Icon[:], graphics.Color(0xFFFFFFFF), graphics.ColorTransparent)
+	surf.FillRoundedRect(icX, icY, 32, 32, 7, theme.SurfaceAlt)
+	surf.DrawIcon(icX+8, icY+8, app.Icon[:], graphics.ColorWhite, graphics.ColorTransparent)
 
-	// App name
-	name := app.Name
+	// App name and description (truncated to fit)
+	name := truncateToWidth(app.Name, IconSize)
 	nameW := graphics.TextWidth(name)
-	surf.DrawText(x+(IconSize-nameW)/2, y+IconSize+4, name, graphics.Color(0xFFFFFFFF))
+	surf.DrawText(x+(IconSize-nameW)/2, y+IconSize+4, name, theme.Text)
 
-	// App description (truncated)
-	desc := app.Desc
-	if graphics.TextWidth(desc) > IconSize {
-		desc = truncate(desc, IconSize)
-	}
+	desc := truncateToWidth(app.Desc, IconSize-8)
 	descW := graphics.TextWidth(desc)
-	surf.DrawText(x+(IconSize-descW)/2, y+IconSize+20, desc, graphics.Color(0xFF888888))
+	surf.DrawText(x+(IconSize-descW)/2, y+IconSize+20, desc, theme.TextMuted)
 }
 
 // HandleMouseDown handles mouse down on desktop icons
@@ -74,6 +76,7 @@ func HandleMouseDown(x, y int) bool {
 			dragOffsetX = x - icon.X
 			dragOffsetY = y - icon.Y
 			dragging = true
+			pressedIcon = icon
 			return true
 		}
 	}
@@ -87,21 +90,32 @@ func HandleMouseMove(x, y int) {
 		icon.Hovered = hitTestIcon(icon, x, y)
 	}
 
-	// Update drag position
-	if dragging && draggedIcon != nil {
-		// Icon follows mouse during drag
-	}
+	// Dragged icon follows the pointer while dragging (drawn on top)
 }
 
 // HandleMouseUp handles mouse up - launch app or drop icon
 func HandleMouseUp(x, y int) bool {
-	if dragging {
+	if dragging && draggedIcon != nil {
+		// Commit the drop position (clamped to the desktop)
+		newX := clampInt(x-dragOffsetX, 0, maxInt(0, shell.ScreenW-IconSize))
+		newY := clampInt(y-dragOffsetY, 0, maxInt(0, shell.ScreenH-TaskbarHeight-IconSize-IconLabelH))
+		draggedIcon.X = newX
+		draggedIcon.Y = newY
+
+		// A press and release on the same icon is a click: launch it
+		if pressedIcon == draggedIcon && hitTestIcon(pressedIcon, x, y) {
+			if pressedIcon.App.Launch != nil {
+				pressedIcon.App.Launch()
+			}
+		}
+
 		dragging = false
 		draggedIcon = nil
+		pressedIcon = nil
 		return true
 	}
 
-	// Check for double-click to launch
+	// No drag was in progress: still treat as a click on an icon
 	for _, icon := range shell.DesktopIcons {
 		if hitTestIcon(icon, x, y) {
 			if icon.App.Launch != nil {
@@ -113,22 +127,37 @@ func HandleMouseUp(x, y int) bool {
 	return false
 }
 
+// UpdateDesktopInput samples the pointer once per frame and updates hover
+// state. Called from processEvents so drawing never queries input itself.
+func UpdateDesktopInput() {
+	mouseX, mouseY = runtime.GetMousePosition()
+	HandleMouseMove(mouseX, mouseY)
+}
+
 func hitTestIcon(icon *DesktopIcon, x, y int) bool {
 	return x >= icon.X && x < icon.X+IconSize && y >= icon.Y && y < icon.Y+IconSize+IconLabelH
 }
 
+// getMousePos returns the pointer position sampled for this frame.
 func getMousePos() (int, int) {
-	// Get current mouse position from kernel
-	// This would be implemented via syscall
-	return 0, 0
+	return mouseX, mouseY
 }
 
-func truncate(s string, maxW int) string {
-	// Truncate string to fit width
-	for len(s) > 0 && graphics.TextWidth(s) > maxW {
-		s = s[:len(s)-1]
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
 	}
-	return s
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // ArrangeIcons arranges icons in a grid

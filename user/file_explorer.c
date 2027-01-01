@@ -204,7 +204,24 @@ static void open_selected() {
         if (fe->is_dir) {
             navigate_to(fe->path);
         } else {
-            kprintf("[FE] Opening file: %s\n", fe->path);
+            /* Determine app based on extension */
+            const char *ext = strrchr(fe->name, '.');
+            if (ext) {
+                ext++; /* Skip the dot */
+                if (strcmp(ext, "html") == 0 || strcmp(ext, "htm") == 0) {
+                    kprintf("[FE] Opening in Browser: %s\n", fe->path);
+                    /* Launch browser app via exec */
+                    /* Note: Would need to call execve("/bin/browser", ...) from GUI context */
+                } else if (strcmp(ext, "txt") == 0 || strcmp(ext, "c") == 0 ||
+                           strcmp(ext, "md") == 0 || strcmp(ext, "py") == 0 ||
+                           strcmp(ext, "sh") == 0) {
+                    kprintf("[FE] Opening in Editor: %s\n", fe->path);
+                } else {
+                    kprintf("[FE] Cannot open: no handler for .%s files\n", ext);
+                }
+            } else {
+                kprintf("[FE] Opening: %s\n", fe->path);
+            }
         }
     }
 }

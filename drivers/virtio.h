@@ -61,6 +61,7 @@ typedef struct virtio_device {
     volatile virtio_pci_common_cfg_t *common;
     volatile uint8_t *notify;
     volatile uint8_t *devcfg;
+    volatile uint8_t *isr;
     uint32_t notify_mult;
     uint32_t devcfg_len;
     uint8_t transitional;
@@ -77,6 +78,10 @@ int virtqueue_add_buf(virtqueue_t *vq,vring_desc_t *sg,uint16_t out,uint16_t in)
 void virtqueue_kick(virtio_device_t *dev,int q);
 int virtqueue_get_buf(virtqueue_t *vq,uint32_t *len);
 void virtqueue_release_buf(virtqueue_t *vq,uint16_t head);
+/* Rebuild the descriptor free list and mark every completion up to the
+ * device's current used->idx as consumed. Used after a request timeout so a
+ * late completion can never alias a future request's descriptors. */
+void virtqueue_reset(virtqueue_t *vq);
 void virtio_device_reset(virtio_device_t *dev);
 void virtio_device_ready(virtio_device_t *dev);
 uint64_t virtio_get_features(virtio_device_t *dev);

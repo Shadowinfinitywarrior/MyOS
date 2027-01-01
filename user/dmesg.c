@@ -1,11 +1,13 @@
 #include "libc.h"
 
 int main(void) {
-    puts("[    0.000000] Booting MyOS kernel 1.0.0");
-    puts("[    0.010000] Memory initialized");
-    puts("[    0.020000] Drivers loaded");
-    puts("[    0.030000] Filesystem mounted");
-    puts("[    0.040000] Network stack ready");
-    puts("[    0.050000] System ready");
+    char buf[8192];
+    int ret = dmesg(buf, sizeof(buf) - 1);
+    if (ret < 0) {
+        printf("dmesg: failed to read kernel log (err=%d)\n", ret);
+        return 1;
+    }
+    buf[ret] = '\0';
+    puts(buf);
     return 0;
 }

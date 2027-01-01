@@ -54,7 +54,7 @@ vtty_t *vtty_alloc(const char *name) {
             v->name[n] = 0;
         }
         for (int y = 0; y < VTTY_ROWS; y++)
-            for (int x = 0; x < VTTY_COLS; x++) {
+            for (int x = 0; x < (v->cols > 0 ? v->cols : VTTY_COLS); x++) {
                 v->cells[y][x].ch = ' ';
                 v->cells[y][x].fg = VGA_WHITE;
                 v->cells[y][x].bg = VGA_BLACK;
@@ -88,7 +88,7 @@ vtty_cell_t *vtty_row(vtty_t *v, int y) {
     return v->cells[y];
 }
 
-int vtty_cols(const vtty_t *v) { return v ? VTTY_COLS : 0; }
+int vtty_cols(const vtty_t *v) { return v ? (v->cols > 0 ? v->cols : VTTY_COLS) : 0; }
 int vtty_rows(const vtty_t *v) { return v ? VTTY_ROWS : 0; }
 
 void vtty_set_color(vtty_t *v, uint8_t fg, uint8_t bg) {
@@ -114,8 +114,9 @@ void vtty_move(vtty_t *v, int x, int y) {
 
 void vtty_clear(vtty_t *v) {
     if (!v) return;
+    int effective_cols = (v->cols > 0) ? v->cols : VTTY_COLS;
     for (int y = 0; y < VTTY_ROWS; y++)
-        for (int x = 0; x < VTTY_COLS; x++) {
+        for (int x = 0; x < effective_cols; x++) {
             v->cells[y][x].ch = ' ';
             v->cells[y][x].fg = v->fg;
             v->cells[y][x].bg = v->bg;
@@ -128,11 +129,12 @@ void vtty_clear(vtty_t *v) {
 
 void vtty_scroll(vtty_t *v) {
     if (!v) return;
+    int effective_cols = (v->cols > 0) ? v->cols : VTTY_COLS;
     int top = v->scroll_top, bot = v->scroll_bottom;
     for (int y = top; y < bot; y++) {
-        for (int x = 0; x < VTTY_COLS; x++) v->cells[y][x] = v->cells[y + 1][x];
+        for (int x = 0; x < effective_cols; x++) v->cells[y][x] = v->cells[y + 1][x];
     }
-    for (int x = 0; x < VTTY_COLS; x++) {
+    for (int x = 0; x < effective_cols; x++) {
         v->cells[bot][x].ch = ' ';
         v->cells[bot][x].fg = v->fg;
         v->cells[bot][x].bg = v->bg;
@@ -278,6 +280,8 @@ static bool utf8_feed(vtty_t *v, uint8_t b, uint32_t *cp) {
 void vtty_putc(vtty_t *v, char c) {
     if (!v || !v->used) return;
 
+    int effective_cols = (v->cols > 0) ? v->cols : VTTY_COLS;
+
     /* Escape state machine. `esc.seq` is non-NULL while a CSI is in progress.
      * Escape sequences are ASCII by definition, so this runs on the raw byte
      * ahead of the UTF-8 decoder and the two never interfere. */
@@ -308,11 +312,11 @@ void vtty_putc(vtty_t *v, char c) {
                 break;
             case '\b':
                 if (v->cx > 0) v->cx--;
-                else if (v->cy > v->scroll_top) { v->cy--; v->cx = VTTY_COLS - 1; }
+                else if (v->cy > v->scroll_top) { v->cy--; v->cx = effective_cols - 1; }
                 break;
             case '\t':
                 v->cx = (v->cx + 8) & ~7;
-                if (v->cx >= VTTY_COLS) { v->cx = 0; v->cy++; }
+                if (v->cx >= effective_cols) { v->cx = 0; v->cy++; }
                 break;
             case '\a':
                 break;
@@ -332,7 +336,7 @@ void vtty_putc(vtty_t *v, char c) {
         if (have) {
             put_cell(v, v->cx, v->cy, cp);
             v->cx++;
-            if (v->cx >= VTTY_COLS) { v->cx = 0; v->cy++; }
+            if (v->cx >= effective_cols) { v->cx = 0; v->cy++; }
         }
         if (v->cy > v->scroll_bottom) vtty_scroll(v);
         v->revision++;
@@ -427,6 +431,15 @@ void console_bind_current(vtty_t *v) {
 void console_bind_pid(int pid, vtty_t *v) {
     process_t *p = process_get_by_pid(pid);
     if (p && v) p->vtty = v;
+}
+
+/* Detach every process still pointed at `v`, sending it back to the boot
+ * console. Called when a terminal window closes: the vty slot returns to the
+ * pool and may be handed to the next window, so a stale p->vtty would route a
+ * shell's output into somebody else's terminal. */
+void console_release_vtty(vtty_t *v) {
+    if (!v) return;
+    process_rebind_vtty(v, boot_console);
 }
 
 vtty_t *console_for_current(void) {

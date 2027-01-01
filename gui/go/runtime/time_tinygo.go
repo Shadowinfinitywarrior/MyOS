@@ -6,33 +6,14 @@
 
 package runtime
 
-import (
-	"unsafe"
-)
-
-// Syscall numbers
-const (
-	SYS_TIME   = 23
-	SYS_UPTIME = 27
-	SYS_SLEEP  = 10
-	SYS_YIELD  = 11
-)
-
 // Timer frequency (kernel timer runs at 1000 Hz = 1ms ticks)
 const TimerFrequency = 1000
 
-// Ticks per second
+// Ticks per second: the resolution of Ticks.
 const TicksPerSecond = 1000
 
 // Nanoseconds per tick
 const NanosPerTick = 1_000_000 // 1ms = 1,000,000 ns
-
-//go:linkname syscall Syscall
-//go:noescape
-func syscall(num, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr)
-
-//go:noescape
-func asm_hlt()
 
 // =============================================================================
 // Time Types (compatible with time package)
@@ -84,20 +65,14 @@ func Unix(sec int64, nsec int64) Time {
 // TimeNow returns the current time in seconds since epoch
 // Uses SYS_TIME syscall
 func TimeNow() int64 {
-	r1, _ := syscall(SYS_TIME, 0, 0, 0, 0, 0, 0, 0)
-	return int64(r1)
-}
-
-// Uptime returns the system uptime in seconds
-func Uptime() int64 {
-	r1, _ := syscall(SYS_UPTIME, 0, 0, 0, 0, 0, 0, 0)
+	r1, _ := syscall(SYS_TIME, 0, 0, 0, 0, 0, 0)
 	return int64(r1)
 }
 
 // UptimeNanos returns the system uptime in nanoseconds
 func UptimeNanos() int64 {
 	// Get uptime in seconds and convert
-	sec := Uptime()
+	sec := int64(Uptime())
 	return sec * 1_000_000_000
 }
 
@@ -131,7 +106,7 @@ func Sleep(d Duration) {
 	if ms == 0 {
 		ms = 1 // Minimum 1ms
 	}
-	syscall(SYS_SLEEP, uintptr(ms), 0, 0, 0, 0, 0, 0)
+	syscall(SYS_SLEEP, uintptr(ms), 0, 0, 0, 0, 0)
 }
 
 // SleepMS sleeps for the given milliseconds
@@ -139,7 +114,7 @@ func SleepMS(ms int) {
 	if ms <= 0 {
 		return
 	}
-	syscall(SYS_SLEEP, uintptr(ms), 0, 0, 0, 0, 0, 0)
+	syscall(SYS_SLEEP, uintptr(ms), 0, 0, 0, 0, 0)
 }
 
 // SleepUS sleeps for the given microseconds (busy wait)
@@ -153,11 +128,6 @@ func SleepUS(us int) {
 	for nanotime() < target {
 		// Spin
 	}
-}
-
-// Yield yields the CPU to other processes
-func Yield() {
-	syscall(SYS_YIELD, 0, 0, 0, 0, 0, 0, 0)
 }
 
 // =============================================================================
@@ -225,40 +195,17 @@ func itoa2(n int) string {
 	return "99"
 }
 
-// itoa converts an integer to a string
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	buf := make([]byte, 20)
-	i := len(buf)
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
-}
-
 // =============================================================================
 // Timer Support (for runtime timers)
 // =============================================================================
 
 // Timer represents a single timer
 type Timer struct {
-	when     int64    // target time in nanoseconds
-	period   int64    // period in nanoseconds (0 for one-shot)
-	f        func()   // callback function
-	active   bool
-	index    int      // heap index
+	when   int64  // target time in nanoseconds
+	period int64  // period in nanoseconds (0 for one-shot)
+	f      func() // callback function
+	active bool
+	index  int // heap index
 }
 
 // Timer heap for runtime timers
@@ -369,8 +316,8 @@ func nextTimer() int64 {
 // AfterFunc runs f after duration d. Returns a Timer that can be stopped.
 func AfterFunc(d Duration, f func()) *Timer {
 	t := &Timer{
-		when:   nanotime() + int64(d),
-		f:      f,
+		when: nanotime() + int64(d),
+		f:    f,
 	}
 	startTimer(t)
 	return t
@@ -451,7 +398,7 @@ type Location struct {
 
 // zoneTrans represents a time zone transition
 type zoneTrans struct {
-	when int64
+	when  int64
 	index int
 }
 
@@ -651,11 +598,4 @@ func Parse(layout, value string) (Time, error) {
 // ParseInLocation parses a time string in the given location
 func ParseInLocation(layout, value string, loc *Location) (Time, error) {
 	return Time{}, Errno(ENOSYS)
-}
-
-// Errno represents a system call error
-type Errno uintptr
-
-func (e Errno) Error() string {
-	return "syscall error"
 }

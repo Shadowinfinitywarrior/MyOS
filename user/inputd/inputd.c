@@ -3,6 +3,13 @@
 #include <stddef.h>
 #include <mydp/protocol.h>
 
+/* libc provides the syscall wrappers this daemon needs. */
+extern int open(const char *path, int flags);
+extern int read(int fd, void *buf, unsigned long count);
+extern int close(int fd);
+extern void sleep_ms(unsigned int ms);
+extern int printf(const char *fmt, ...);
+
 typedef struct {
     uint64_t ts_us;
     uint32_t device_id;
@@ -88,7 +95,18 @@ typedef struct {
 #define INPUT_UP 1
 #define INPUT_MOTION 2
 
-static void input_pump(void) { }
+/* Drain one raw input event from the input device into *ev.
+ * /dev/input exposes the kernel input queue; when it is absent (headless
+ * builds) the daemon sleeps instead of spinning. */
+static int input_fd = -2;   /* -2 = not tried yet */
+static input_event_raw_t input_ev;   /* shared with gesture_tick */
+static void input_pump(void) {
+    memset(&input_ev, 0, sizeof(input_ev));
+    if (input_fd == -2) input_fd = open("/dev/input", 0);
+    if (input_fd < 0) { sleep_ms(10); return; }
+    int n = read(input_fd, &input_ev, sizeof(input_ev));
+    if (n != (int)sizeof(input_ev)) { sleep_ms(5); return; }
+}
 
 static void gesture_tick(gesture_ctx_t *ctx, input_event_raw_t *e) {
     if (!ctx || !e) {
@@ -159,15 +177,17 @@ static void gesture_tick(gesture_ctx_t *ctx, input_event_raw_t *e) {
     }
 }
 
-static void inputd_init(void) { }
+static void inputd_init(void) {
+    input_fd = -2;
+    printf("[inputd] started\n");
+}
 
 int main(void) {
     inputd_init();
     static gesture_ctx_t ctx;
     for (;;) {
         input_pump();
-        input_event_raw_t ev = {0};
-        gesture_tick(&ctx, &ev);
+        gesture_tick(&ctx, &input_ev);
     }
     return 0;
 }

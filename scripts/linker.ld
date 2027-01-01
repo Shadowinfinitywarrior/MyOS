@@ -9,6 +9,6 @@ SECTIONS
     .text : { *(.text*) }
     .rodata : { *(.rodata*) }
     .data : { *(.data*) }
-    .bss : { __bss_start = .; *(.bss*) __bss_end = .; }
+    .bss (NOLOAD) : { __bss_start = .; *(.bss*) __bss_end = .; }
     __kernel_end = .;
 }

@@ -71,6 +71,10 @@ typedef struct shared_object {
     uint64_t rela_size;
     Elf64_Rela *plt_rela;
     uint64_t plt_rela_size;
+    uint64_t init_addr;
+    uint64_t fini_addr;
+    uint64_t *init_array;
+    uint64_t init_array_size;
     char name[256];
     struct shared_object *next;
 } shared_object_t;

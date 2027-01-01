@@ -6,7 +6,8 @@
 #include "../include/spinlock.h"
 
 #define MAX_CPUS 256
-#define IPI_VECTOR_RESCHEDULE 0xFE
+#define IPI_VECTOR_RESCHEDULE    0xFE
+#define IPI_VECTOR_TLB_SHOOTDOWN 0xFD
 
 struct process;
 
@@ -58,6 +59,7 @@ int smp_get_cpu_count(void);
 uint8_t smp_get_current_id(void);
 bool smp_start_ap(uint8_t apic_id);
 void smp_ap_entry(void);
+void smp_tlb_shootdown(uint64_t vaddr);
 cpu_info_t *smp_get_cpu(int index);
 
 void ipi_reschedule(uint32_t target_cpu);
