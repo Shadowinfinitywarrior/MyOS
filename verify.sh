@@ -53,8 +53,12 @@ if grep -q "x2APIC initialized" /tmp/myos_v_bios.log && \
    grep -q "CAMERA" /tmp/myos_v_bios.log && \
    grep -q "HTTPD" /tmp/myos_v_bios.log && \
    grep -q "SERVER" /tmp/myos_v_bios.log && \
+   grep -q "\[DMCRYPT\] self-test OK" /tmp/myos_v_bios.log && \
+   grep -q "\[FIREWALL\] self-test OK" /tmp/myos_v_bios.log && \
+   grep -q "\[USB_MSC\] BOT self-test OK" /tmp/myos_v_bios.log && \
+   grep -q "\[TLS\] record self-test OK" /tmp/myos_v_bios.log && \
    ! grep -qE "PANIC|KERNEL PAGE FAULT|create failed:" /tmp/myos_v_bios.log; then
-    ok "BIOS KVM smoke test (zero panics, zero create errors)"
+    ok "BIOS KVM smoke test + dmcrypt/firewall/usb_msc/tls self-tests"
 else
     fail "BIOS KVM smoke test (see /tmp/myos_v_bios.log)"
 fi

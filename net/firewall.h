@@ -24,5 +24,7 @@ void fw_set_default(uint8_t dir, uint8_t action);
 int  fw_add_rule(uint8_t dir, uint8_t proto, uint32_t src_ip, uint32_t src_mask,
                  uint16_t dst_port, uint8_t action);
 int  fw_check(uint8_t dir, uint8_t proto, uint32_t src_ip, uint16_t dst_port);
+void fw_get_stats(uint64_t *rx_dropped, uint64_t *tx_dropped);
+int  fw_self_test(void);
 
 #endif

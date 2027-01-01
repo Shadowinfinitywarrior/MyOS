@@ -332,6 +332,31 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* Inspect sector 0 to warn about existing MBR/GPT/EFI/OS partitions */
+    mbr_t probe = {0};
+    if (lseek(fd, 0, SEEK_SET) == 0 && read(fd, &probe, SECTOR_SIZE) == SECTOR_SIZE &&
+        probe.signature == 0xAA55) {
+        mbr_part_t *pp = (mbr_part_t *)probe.parts;
+        for (int i = 0; i < 4; i++) {
+            if (pp[i].type == 0) continue;
+            const char *tag = (pp[i].type == 0xEE) ? "GPT Protective" :
+                              (pp[i].type == 0xEF) ? "EFI System" :
+                              (pp[i].type == 0x07) ? "Windows/NTFS" :
+                              (pp[i].type == 0x83) ? "Linux" : "Data";
+            printf("[INSTALLER] WARNING: Existing partition %d: type=0x%02x (%s) start=%u count=%u\n",
+                   i + 1, pp[i].type, tag, pp[i].lba_start, pp[i].lba_count);
+        }
+    }
+
+    printf("[INSTALLER] Type YES to confirm overwriting %s: ", device);
+    char confirm[16] = {0};
+    int rn = read(0, confirm, sizeof(confirm) - 1);
+    if (rn < 3 || confirm[0] != 'Y' || confirm[1] != 'E' || confirm[2] != 'S') {
+        printf("[INSTALLER] Aborted by user (no changes written).\n");
+        close(fd);
+        return 1;
+    }
+
     int ret = 0;
     if (do_uefi) {
         ret = install_uefi(fd);

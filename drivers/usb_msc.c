@@ -90,3 +90,24 @@ int usb_msc_attach(uint8_t slot_id, uint8_t ep_in, uint8_t ep_out, uint8_t uas_s
 int usb_msc_count(void) {
     return g_msc_count;
 }
+
+int usb_msc_self_test(void) {
+    uint8_t cdb[10];
+    if (usb_msc_build_scsi_rw10(cdb, 0, 128, 4) != 0) return -1;
+    if (cdb[0] != SCSI_CMD_READ10 || cdb[5] != 128 || cdb[8] != 4) return -1;
+
+    usb_msc_cbw_t cbw;
+    if (usb_msc_build_cbw(&cbw, 0x12345678u, 2048, 0x80, 0, cdb, 10) != 0) return -1;
+    if (cbw.dCBWSignature != USB_MSC_CBW_SIG || cbw.dCBWTag != 0x12345678u) return -1;
+
+    usb_msc_csw_t csw;
+    memset(&csw, 0, sizeof(csw));
+    csw.dCSWSignature = USB_MSC_CSW_SIG;
+    csw.dCSWTag = 0x12345678u;
+    csw.bCSWStatus = 0;
+    if (usb_msc_validate_csw(&csw, 0x12345678u) != 0) return -1;
+    if (usb_msc_validate_csw(&csw, 0xDEADBEEFu) == 0) return -1;
+    csw.bCSWStatus = 1;
+    if (usb_msc_validate_csw(&csw, 0x12345678u) == 0) return -1;
+    return 0;
+}

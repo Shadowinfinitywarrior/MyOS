@@ -754,6 +754,16 @@ static void init_phase_userspace(vfs_node_t *root) {
         httpd_init();
         httpd_seed_www();
         server_init();
+        {
+            extern int dmcrypt_self_test(void);
+            extern int fw_self_test(void);
+            extern int usb_msc_self_test(void);
+            extern int tls_self_test(void);
+            kprintf("[DMCRYPT] self-test %s\n", dmcrypt_self_test() == 0 ? "OK" : "FAIL");
+            kprintf("[FIREWALL] self-test %s\n", fw_self_test() == 0 ? "OK" : "FAIL");
+            kprintf("[USB_MSC] BOT self-test %s\n", usb_msc_self_test() == 0 ? "OK" : "FAIL");
+            kprintf("[TLS] record self-test %s\n", tls_self_test() == 0 ? "OK" : "FAIL");
+        }
     }
 
     kprintf("[PHASE4] Userspace preparation complete\n");

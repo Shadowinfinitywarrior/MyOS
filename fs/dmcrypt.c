@@ -1,5 +1,6 @@
 #include "dmcrypt.h"
 #include "../lib/crypto.h"
+#include "../lib/sha256.h"
 #include "../lib/string.h"
 
 static void dmcrypt_sector_nonce(uint64_t lba, uint8_t nonce[CHACHA20_NONCE_SIZE]) {
@@ -58,5 +59,42 @@ int dmcrypt_init_dev(dmcrypt_dev_t *ctx, block_device_t *backing, const uint8_t 
     ctx->virt.priv = ctx;
     ctx->virt.read = dmcrypt_read;
     ctx->virt.write = dmcrypt_write;
+    return 0;
+}
+
+int dmcrypt_derive_key(const char *passphrase, const uint8_t *salt, size_t salt_len,
+                       uint32_t rounds, uint8_t out_key[32]) {
+    if (!passphrase || !out_key) return -1;
+    if (rounds == 0) rounds = 1024;
+    sha256_ctx_t ctx;
+    sha256_init(&ctx);
+    if (salt && salt_len > 0) sha256_update(&ctx, salt, salt_len);
+    sha256_update(&ctx, (const uint8_t *)passphrase, strlen(passphrase));
+    sha256_final(&ctx, out_key);
+    for (uint32_t r = 1; r < rounds; r++) {
+        sha256_init(&ctx);
+        sha256_update(&ctx, out_key, 32);
+        sha256_update(&ctx, (const uint8_t *)&r, sizeof(r));
+        sha256_final(&ctx, out_key);
+    }
+    return 0;
+}
+
+int dmcrypt_self_test(void) {
+    static const uint8_t salt[8] = { 'M', 'y', 'O', 'S', 'S', 'a', 'l', 't' };
+    uint8_t k1[32], k2[32], nonce[CHACHA20_NONCE_SIZE];
+    dmcrypt_derive_key("correct-pass", salt, sizeof(salt), 64, k1);
+    dmcrypt_derive_key("wrong-pass",   salt, sizeof(salt), 64, k2);
+    dmcrypt_sector_nonce(42, nonce);
+
+    uint8_t plain[64], ct[64], pt[64], bad[64];
+    for (int i = 0; i < 64; i++) plain[i] = (uint8_t)(i ^ 0x5Au);
+    chacha20_xor(k1, 0, nonce, plain, ct, sizeof(plain));
+    chacha20_xor(k1, 0, nonce, ct, pt, sizeof(plain));
+    chacha20_xor(k2, 0, nonce, ct, bad, sizeof(plain));
+
+    if (memcmp(plain, pt, sizeof(plain)) != 0) return -1;
+    if (memcmp(plain, ct, sizeof(plain)) == 0) return -1;
+    if (memcmp(plain, bad, sizeof(plain)) == 0) return -1;
     return 0;
 }
