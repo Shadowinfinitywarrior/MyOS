@@ -754,7 +754,7 @@ run-uefi: $(BUILD)/uefi.img $(BUILD)/data.img
 	qemu-system-x86_64 -drive file=/usr/share/OVMF/OVMF_CODE.fd,if=pflash,format=raw,readonly=on \
 		-drive file=$(BUILD)/uefi.img,format=raw,if=ide \
 		-m 1G -smp 1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) \
-		-vga none -serial stdio -no-reboot
+		-vga std -display gtk,gl=off -serial stdio -no-reboot
 
 # UEFI headless
 run-uefi-headless: $(BUILD)/uefi.img $(BUILD)/data.img
@@ -794,7 +794,7 @@ run-usb-uefi: $(BUILD)/myos.usb $(BUILD)/data.img
 	qemu-system-x86_64 -drive file=/usr/share/OVMF/OVMF_CODE.fd,if=pflash,format=raw,readonly=on \
 		-drive file=$(BUILD)/myos.usb,format=raw,if=ide \
 		-m 1G -smp 1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0 $(VIRTIO_BLK) \
-		-vga none -serial stdio -no-reboot
+		-vga std -display gtk,gl=off -serial stdio -no-reboot
 
 clean:
 	rm -rf $(BUILD)

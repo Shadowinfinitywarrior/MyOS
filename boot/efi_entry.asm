@@ -14,31 +14,27 @@ section .text
 ;   Stack: 32 bytes shadow space + 16-byte alignment
 
 efi_main:
-    ; Allocate shadow space (32 bytes) and align stack to 16 bytes
-    ; On entry, RSP is 8-byte aligned (return address pushed by caller)
-    ; We need to make it 16-byte aligned before calling C function
-    sub rsp, 40              ; 32 bytes shadow space + 8 for alignment
-
-    ; Save non-volatile registers that we'll use
+    ; Save callee-saved registers & force 16-byte aligned RSP + 32B shadow space
+    push rbp
+    mov rbp, rsp
     push rbx
     push r12
     push r13
     push r14
     push r15
 
-    ; Call the C implementation
-    ; RCX and RDX already contain the arguments
+    and rsp, -16
+    sub rsp, 32
+
+    ; Call the C implementation (RCX = ImageHandle, RDX = SystemTable)
     call efi_main_c
 
-    ; Restore non-volatile registers
+    ; Restore callee-saved registers and original RSP
+    lea rsp, [rbp - 40]
     pop r15
     pop r14
     pop r13
     pop r12
     pop rbx
-
-    ; Restore stack
-    add rsp, 40
-
-    ; Return to UEFI firmware
+    pop rbp
     ret

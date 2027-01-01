@@ -74,6 +74,13 @@ vfs_node_t *ramfs_create_file(vfs_node_t *parent, const char *name) {
     return &rn->vfs;
 }
 
+static int ramfs_create_op(vfs_node_t *parent, const char *name, uint32_t mode) {
+    (void)mode;
+    if (!parent || !name || !name[0]) return -EINVAL;
+    if (ramfs_finddir(parent, name)) return 0;
+    return ramfs_create_file(parent, name) ? 0 : -ENOMEM;
+}
+
 vfs_node_t *ramfs_create_dir(vfs_node_t *parent, const char *name) {
     ramfs_node_t *rn = (ramfs_node_t *)kzalloc(sizeof(ramfs_node_t));
     strcpy(rn->vfs.name, name);
@@ -81,6 +88,7 @@ vfs_node_t *ramfs_create_dir(vfs_node_t *parent, const char *name) {
     rn->vfs.finddir = ramfs_finddir;
     rn->vfs.readdir = ramfs_readdir;
     rn->vfs.mkdir = ramfs_mkdir;
+    rn->vfs.create = ramfs_create_op;
     ramfs_add_child(parent, &rn->vfs);
     return &rn->vfs;
 }
@@ -91,6 +99,8 @@ vfs_node_t *ramfs_init(void) {
     root->vfs.flags = VFS_DIRECTORY;
     root->vfs.finddir = ramfs_finddir;
     root->vfs.readdir = ramfs_readdir;
+    root->vfs.mkdir = ramfs_mkdir;
+    root->vfs.create = ramfs_create_op;
     root->children = NULL;
     root->next = NULL;
     root->parent = NULL;

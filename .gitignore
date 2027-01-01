@@ -1,6 +1,11 @@
 *.pyc
 __pycache__/
-build/user/*.o
-build/mkbake
-build/data.img
+build/
+*.o
+*.img
+*.usb
+*.efi
+*.pe
+*.log
+*.tmp
 .claude/

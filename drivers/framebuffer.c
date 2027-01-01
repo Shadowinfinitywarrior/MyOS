@@ -315,7 +315,8 @@ void fb_init_from_bootinfo(void *fb_info) {
     uint64_t cr0 = read_cr0();
     if (cr0 & 0x80000000ULL) {
         fb.virt_addr = 0xE0000000;
-        uint32_t fb_size = fb.width * fb.height * (fb.bpp / 8);
+        uint32_t row_bytes = fb.pitch ? fb.pitch : (fb.width * (fb.bpp / 8));
+        uint32_t fb_size = row_bytes * fb.height;
         uint32_t fb_size_pages = (fb_size + PAGE_SIZE - 1) / PAGE_SIZE;
         fb_map_lfb(fb.virt_addr, fb.phys_addr, fb_size_pages * PAGE_SIZE);
         kprintf("[FB] Mapped LFB at virt=0x%X (%u bytes, 2 MiB leaves where aligned)\n",

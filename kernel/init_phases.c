@@ -644,6 +644,7 @@ static void init_phase_userspace(vfs_node_t *root) {
      * actually resolve. */
     vfs_node_t *sbin = ramfs_create_dir(root, "sbin");
     vfs_node_t *bin = ramfs_create_dir(root, "bin");
+    if (!vfs_resolve_path("/tmp")) ramfs_create_dir(root, "tmp");
 
     vfs_node_t *f;
     f = ramfs_create_file(sbin, "myinit");

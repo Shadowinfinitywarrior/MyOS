@@ -299,12 +299,14 @@ void pagefault_handler(registers_t *regs) {
             kprintf("[PAGEFAULT]   current process: '%s' (pid=%d)\n", proc->name, proc->pid);
         }
 
-        /* On-screen framebuffer panic dump for bare-metal laptops without COM1 */
+        /* Persist crash dump & render on-screen panic dump (for laptops without COM1) */
         {
+            extern void crash_dump_save(const char *msg, registers_t *regs);
             extern void fbcon_clear(void);
             extern void fbcon_set_color(uint32_t fg, uint32_t bg);
             extern void fbcon_write(const char *s);
             extern void fb_flush(void);
+            crash_dump_save("KERNEL PAGE FAULT", regs);
             char scr[320];
             snprintf(scr, sizeof(scr),
                      "\n=== MYOS KERNEL PAGE FAULT ===\n"
