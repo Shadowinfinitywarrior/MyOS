@@ -255,3 +255,30 @@ void printk_dump_serial(void) {
     }
     spin_unlock_irqrestore(&printk_lock, flags);
 }
+
+/* Copy up to the last max_lines lines of the ring buffer into out (for on-screen panic dumps). */
+size_t printk_tail(char *out, size_t max_bytes, int max_lines) {
+    if (!out || max_bytes == 0 || max_lines <= 0) return 0;
+    uint64_t flags = spin_lock_irqsave(&printk_lock);
+    size_t total = printk_len;
+    size_t start = 0;
+    int lines = 0;
+    for (size_t i = total; i > 0; i--) {
+        char c = printk_buf[(printk_head + i - 1) % PRINTK_BUF_SIZE];
+        if (c == '\n') {
+            lines++;
+            if (lines > max_lines) { start = i; break; }
+        }
+    }
+    size_t copy = total - start;
+    if (copy >= max_bytes) {
+        start = total - (max_bytes - 1);
+        copy = max_bytes - 1;
+    }
+    for (size_t i = 0; i < copy; i++) {
+        out[i] = printk_buf[(printk_head + start + i) % PRINTK_BUF_SIZE];
+    }
+    out[copy] = '\0';
+    spin_unlock_irqrestore(&printk_lock, flags);
+    return copy;
+}

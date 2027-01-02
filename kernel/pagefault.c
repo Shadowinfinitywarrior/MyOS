@@ -323,16 +323,26 @@ void pagefault_handler(registers_t *regs) {
             fbcon_set_color(0x00FFFFFFu, 0x007F1D1Du);
             fbcon_clear();
             fbcon_write(scr);
+            {
+                extern size_t printk_tail(char *out, size_t max_bytes, int max_lines);
+                static char tail_buf[2048];
+                if (printk_tail(tail_buf, sizeof(tail_buf), 20) > 0) {
+                    fbcon_write("\n--- Last 20 kernel log lines ---\n");
+                    fbcon_write(tail_buf);
+                }
+            }
             fb_flush();
         }
         
-        /* Try to disassemble the faulting instruction */
-        kprintf("[PAGEFAULT] Faulting instruction bytes: ");
-        uint8_t *insn = (uint8_t*)regs->rip;
-        for (int i = 0; i < 16; i++) {
-            kprintf("%02x ", insn[i]);
+        /* Try to disassemble the faulting instruction (only if plausible kernel text) */
+        if (regs->rip >= 0x100000ULL && regs->rip < 0x40000000ULL) {
+            kprintf("[PAGEFAULT] Faulting instruction bytes: ");
+            uint8_t *insn = (uint8_t*)regs->rip;
+            for (int i = 0; i < 16; i++) {
+                kprintf("%02x ", insn[i]);
+            }
+            kprintf("\n");
         }
-        kprintf("\n");
         
         for (;;) hlt();
     }
