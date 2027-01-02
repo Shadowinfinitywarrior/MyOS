@@ -1446,3 +1446,50 @@ void app_browser_tick(void) {
     }
     kfree(buf);
 }
+
+/* ---- DevTools Console ring buffer & tab crash isolation hooks ----------- */
+#define BR_CON_LINES 32
+#define BR_CON_LEN   128
+static char g_br_console[BR_CON_LINES][BR_CON_LEN];
+static int  g_br_con_head;
+static int  g_br_con_count;
+static bool g_br_devtools_open;
+
+void browser_console_append(const char *line) {
+    if (!line || !line[0]) return;
+    int i = 0;
+    while (line[i] && i < BR_CON_LEN - 1) {
+        g_br_console[g_br_con_head][i] = line[i];
+        i++;
+    }
+    g_br_console[g_br_con_head][i] = '\0';
+    g_br_con_head = (g_br_con_head + 1) % BR_CON_LINES;
+    if (g_br_con_count < BR_CON_LINES) g_br_con_count++;
+    if (g_br_win && br_alive(g_br_win)) wm_invalidate(g_br_win);
+}
+
+void browser_devtools_toggle(void) {
+    g_br_devtools_open = !g_br_devtools_open;
+    if (g_br_win && br_alive(g_br_win)) wm_invalidate(g_br_win);
+}
+
+void browser_mark_tab_crashed(const char *reason) {
+    if (!g_br || !g_br_win || !br_alive(g_br_win)) return;
+    br_tab_t *t = br_tab(g_br);
+    if (!t) return;
+    t->error = true;
+    t->loading = false;
+    static const char html_pre[] =
+        "<html><body><h2>Tab Crashed</h2>"
+        "<p>The Ring 3 browser worker terminated unexpectedly. "
+        "The desktop and other tabs are unaffected.</p><p>Reason: ";
+    static const char html_post[] =
+        "</p><p><a href=\"about:home\">Reload Home</a></p></body></html>";
+    char msg[512];
+    snprintf(msg, sizeof(msg), "%s%s%s", html_pre, reason ? reason : "fault", html_post);
+    if (t->page) ns_page_free(t->page);
+    t->page = ns_page_parse(msg, strlen(msg), g_br->view_w > 0 ? g_br->view_w : 640);
+    t->content_h = t->page ? ns_page_height(t->page) : 0;
+    browser_console_append(reason ? reason : "[QJS] worker crashed");
+    wm_invalidate(g_br_win);
+}

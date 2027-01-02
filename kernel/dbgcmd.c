@@ -51,11 +51,16 @@ static uint32_t last_periodic_ms;
 static void cmd_help(void) {
     kprintf("[DBG] commands: dbfb framebuffer | dbwin windows | dbtime frame time |"
             " dbgon/dbgoff periodic frame log | fbmode WxH switch display mode |"
-            " dbmem heap/pmm/proc stats | heaptest <MiB> heap growth check | procdump [/proc/file] | dbgunlock | launch <App> | closeterm |"
+            " dbmem heap/pmm/proc stats | heaptest <MiB> heap growth check | procdump [/proc/file] | launch <App> | closeterm |"
             " type <text> | menutype <text> | altf4 | hb on/off | browse /path-or-url |"
-            " netstat | fetch http://host/path | persistsave <u> <p> <t> <m> | persistverify <u> <p> <t> <m>\n");
+            " netstat | fetch http://host/path"
+#ifdef MYOS_TEST_CMDS
+            " | dbgunlock | persistsave | persistverify | hidstat | crashtest | ping"
+#endif
+            "\n");
 }
 
+#ifdef MYOS_TEST_CMDS
 static int parse_int_token(const char **pp) {
     const char *p = *pp;
     while (*p == ' ') p++;
@@ -111,6 +116,51 @@ static void cmd_crashtest(void) {
     run_user_program("stacktrip");
 }
 
+static void cmd_browsertest(void) {
+    /* Ensure /var/www/js_test.html exists for the Ring 3 worker smoke test */
+    extern vfs_node_t *ramfs_create_file(vfs_node_t *parent, const char *name);
+    vfs_node_t *dir = vfs_resolve_path("/var/www");
+    if (dir) {
+        vfs_node_t *hf = vfs_finddir(dir, "js_test.html");
+        if (!hf) hf = ramfs_create_file(dir, "js_test.html");
+        if (hf) {
+            static const char html[] =
+                "<html><head><title>MyOS JS Test</title></head>"
+                "<body style=\"display:flex;padding:12px\">"
+                "<div id=\"out\">pending</div>"
+                "<script>var x = 2 + 40; console.log('calc=' + x);"
+                "var el = document.getElementById('out');"
+                "if (el) el.textContent = 'JS OK: ' + x;"
+                "localStorage.setItem('myos_js', 'ok');"
+                "setTimeout(function(){ console.log('timer=ok ls=' + localStorage.getItem('myos_js')); }, 1);"
+                "</script>"
+                "<script>throw new Error('boom');</script>"
+                "</body></html>";
+            vfs_write(hf, 0, (uint32_t)(sizeof(html) - 1), html);
+        }
+    }
+    vfs_node_t *n = vfs_resolve_path("/initrd/browser_worker.elf");
+    if (!n || n->length == 0) {
+        kprintf("[BROWSER_TEST] /initrd/browser_worker.elf not found\n");
+        return;
+    }
+    uint32_t sz = (uint32_t)n->length;
+    uint8_t *buf = (uint8_t *)kmalloc(sz);
+    if (!buf) {
+        kprintf("[BROWSER_TEST] OOM allocating %u bytes\n", sz);
+        return;
+    }
+    int got = vfs_read(n, 0, sz, buf);
+    if (got <= 0) {
+        kfree(buf);
+        kprintf("[BROWSER_TEST] read failed (%d)\n", got);
+        return;
+    }
+    kprintf("[BROWSER_TEST] spawning browser_worker (%d bytes from /initrd/browser_worker.elf)\n", got);
+    process_create_user("browser_worker", buf, (uint64_t)got);
+    kfree(buf);
+}
+
 static void cmd_persistverify(const char *arg) {
     char user[32], pass[64];
     parse_str_token(&arg, user, sizeof(user));
@@ -132,6 +182,7 @@ static void cmd_persistverify(const char *arg) {
             ok, storage_is_available() ? 1 : 0, storage_get_backend_name(),
             urc, uok ? 1 : 0, crc, cok ? 1 : 0, got_theme, (int)got_mouse);
 }
+#endif /* MYOS_TEST_CMDS */
 
 /* procdump - read a /proc file through the VFS and print it. Verifies the
  * procfs -> ramfs -> VFS read path end to end (C2/C11). */
@@ -487,10 +538,12 @@ static void dbg_exec(const char *cmd) {
     else if (strncmp(cmd, "fbmode ", 7) == 0) cmd_fbmode(cmd + 7);
     else if (strcmp(cmd, "dbgon") == 0)  { periodic = true;  last_periodic_ms = timer_get_ms(); kprintf("[DBG] periodic frame log on\n"); }
     else if (strcmp(cmd, "dbgoff") == 0) { periodic = false; kprintf("[DBG] periodic frame log off\n"); }
+#ifdef MYOS_TEST_CMDS
     else if (strcmp(cmd, "dbgunlock") == 0) {
         login_unlock();
         kprintf("[DBG] lock screen dismissed\n");
     }
+#endif
     else if (strncmp(cmd, "browse ", 7) == 0) cmd_browse(cmd + 7);
     else if (strncmp(cmd, "launch ", 7) == 0) cmd_launch(cmd + 7);
     else if (strncmp(cmd, "type ", 5) == 0)   cmd_type(cmd + 5);
@@ -501,11 +554,14 @@ static void dbg_exec(const char *cmd) {
     else if (strcmp(cmd, "browse") == 0)      cmd_browse(NULL);
     else if (strcmp(cmd, "netstat") == 0)     cmd_netstat();
     else if (strncmp(cmd, "fetch ", 6) == 0)  cmd_fetch(cmd + 6);
+#ifdef MYOS_TEST_CMDS
     else if (strncmp(cmd, "persistsave ", 12) == 0) cmd_persistsave(cmd + 12);
     else if (strncmp(cmd, "persistverify ", 14) == 0) cmd_persistverify(cmd + 14);
     else if (strcmp(cmd, "hidstat") == 0) cmd_hidstat();
     else if (strcmp(cmd, "crashtest") == 0) cmd_crashtest();
+    else if (strcmp(cmd, "browsertest") == 0) cmd_browsertest();
     else if (strcmp(cmd, "ping") == 0) kprintf("[DBG] pong\n");
+#endif
     else if (strcmp(cmd, "help") == 0)   cmd_help();
     else if (cmd[0])                     kprintf("[DBG] unknown '%s' (try help)\n", cmd);
 }

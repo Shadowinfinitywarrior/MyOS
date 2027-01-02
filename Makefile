@@ -40,6 +40,9 @@ endif
 ifdef MYOS_DEBUG
 CFLAGS += -DMYOS_DEBUG=1
 endif
+ifdef MYOS_TEST_CMDS
+CFLAGS += -DMYOS_TEST_CMDS=1
+endif
 USER_CFLAGS = -ffreestanding -fno-builtin -fstack-protector-strong -O2 -Wall -Wextra -Werror -nostdlib -nostdinc -m64 -mno-red-zone -fcf-protection=branch -fno-pie -fno-stack-check -MMD -MP -Iinclude -Iuser
 ASFLAGS = -f elf64
 
@@ -637,6 +640,9 @@ $(BUILD)/initrd.img: $(BUILD)/user/hello.elf | $(BUILD)
 	mkdir -p $(BUILD)/initrd_root/etc $(BUILD)/initrd_root/bin
 	printf 'initrd=1\n' > $(BUILD)/initrd_root/etc/initrd.conf
 	cp $(BUILD)/user/hello.elf $(BUILD)/initrd_root/bin/hello
+	@if [ -f $(BUILD)/user/browser_worker.elf ]; then \
+		cp $(BUILD)/user/browser_worker.elf $(BUILD)/initrd_root/bin/browser_worker.elf; \
+	fi
 	tar --format=ustar -cf $@ -C $(BUILD)/initrd_root etc bin
 
 $(BUILD)/esp.img: $(BUILD)/efi/boot.pe $(BUILD)/kernel.bin $(BUILD)/kernel.elf $(BUILD)/kernel.sig $(BUILD)/initrd.img | $(BUILD)
