@@ -17,6 +17,7 @@
 #include "../drivers/serial.h"
 #include "../drivers/framebuffer.h"
 #include "../drivers/keyboard.h"
+#include "../drivers/usb_hid.h"
 #include "../gui/input.h"
 #include "../gui/wm.h"
 #include "../gui/desktop.h"
@@ -96,6 +97,18 @@ static void cmd_persistsave(const char *arg) {
     kprintf("[PERSIST] SAVE ok=%d avail=%d backend=%s user_added=%d user_rc=%d cfg_rc=%d theme=%d mouse=%d\n",
             ok, storage_is_available() ? 1 : 0, storage_get_backend_name(),
             uadded ? 1 : 0, urc, crc, theme, mouse);
+}
+
+static void cmd_hidstat(void) {
+    uint32_t kbd = 0, mouse = 0;
+    usb_hid_get_stats(&kbd, &mouse);
+    kprintf("[HID] stats kbd=%u mouse=%u\n", kbd, mouse);
+}
+
+static void cmd_crashtest(void) {
+    extern void run_user_program(const char *name);
+    kprintf("[CRASHTEST] spawning stacktrip\n");
+    run_user_program("stacktrip");
 }
 
 static void cmd_persistverify(const char *arg) {
@@ -490,6 +503,9 @@ static void dbg_exec(const char *cmd) {
     else if (strncmp(cmd, "fetch ", 6) == 0)  cmd_fetch(cmd + 6);
     else if (strncmp(cmd, "persistsave ", 12) == 0) cmd_persistsave(cmd + 12);
     else if (strncmp(cmd, "persistverify ", 14) == 0) cmd_persistverify(cmd + 14);
+    else if (strcmp(cmd, "hidstat") == 0) cmd_hidstat();
+    else if (strcmp(cmd, "crashtest") == 0) cmd_crashtest();
+    else if (strcmp(cmd, "ping") == 0) kprintf("[DBG] pong\n");
     else if (strcmp(cmd, "help") == 0)   cmd_help();
     else if (cmd[0])                     kprintf("[DBG] unknown '%s' (try help)\n", cmd);
 }

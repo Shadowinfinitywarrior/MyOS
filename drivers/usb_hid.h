@@ -29,4 +29,7 @@ void usb_hid_set_dev(uint8_t slot, const usb_hid_dev_t *dev);
  * Decodes the boot protocol report and feeds the shared mouse/keyboard paths. */
 void usb_hid_report(uint8_t slot, const uint8_t *buf, uint32_t len, uint8_t epid);
 
+/* Return counts of decoded USB HID keyboard and mouse reports. */
+void usb_hid_get_stats(uint32_t *kbd_reports, uint32_t *mouse_reports);
+
 #endif

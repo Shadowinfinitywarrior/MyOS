@@ -220,6 +220,35 @@ bool fb_detect(void) {
 
 void fb_init(void) {
     if (!fb_detect()) {
+        if (fb.phys_addr && fb.width && fb.height) {
+            uint64_t cr0 = read_cr0();
+            if (cr0 & 0x80000000ULL) {
+                fb.virt_addr = 0xE0000000;
+                uint32_t row_bytes = fb.pitch ? fb.pitch : (fb.width * (fb.bpp / 8));
+                uint32_t fb_size = row_bytes * fb.height;
+                uint32_t fb_size_pages = (fb_size + PAGE_SIZE - 1) / PAGE_SIZE;
+                fb_map_lfb(fb.virt_addr, fb.phys_addr, fb_size_pages * PAGE_SIZE);
+                kprintf("[FB] GOP LFB re-mapped at virt=0x%X (%u bytes)\n",
+                        fb.virt_addr, fb_size_pages * PAGE_SIZE);
+            }
+            if (!bb_ready) {
+                uint32_t pages = (uint32_t)(((uint64_t)FB_MAX_W * FB_MAX_H * 4 + PAGE_SIZE - 1) / PAGE_SIZE);
+                uint64_t p = pmm_alloc_contiguous(pages);
+                if (p) {
+                    uint64_t base = 0xE4000000ULL;
+                    for (uint32_t i = 0; i < pages; i++) {
+                        paging_map(base + (uint64_t)i * PAGE_SIZE, p + (uint64_t)i * PAGE_SIZE,
+                                   PAGE_PRESENT | PAGE_WRITE);
+                    }
+                    bb = (uint32_t *)(uintptr_t)base;
+                    bb_stride = (int)fb.width;
+                    bb_ready = true;
+                    kprintf("[FB] GOP back buffer allocated at 0x%lx (%u pages, %ux%u)\n",
+                            base, pages, fb.width, fb.height);
+                }
+            }
+            return;
+        }
         kprintf("[FB] BGA not found.\n");
         return;
     }

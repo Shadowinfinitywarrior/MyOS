@@ -15,6 +15,8 @@ static bool usb_hid_devset[USB_HID_MAX_SLOTS];
 /* Per-slot key tracker for press/release edge detection */
 static uint8_t usb_hid_last_keys[USB_HID_MAX_SLOTS][6];
 static uint8_t usb_hid_key_count[USB_HID_MAX_SLOTS];
+static uint32_t g_hid_kbd_reports;
+static uint32_t g_hid_mouse_reports;
 
 int usb_hid_init(void) {
     driver_register("usb-hid", "input", xhci_is_ready() ? "ready" : "standby",
@@ -150,8 +152,16 @@ void usb_hid_report(uint8_t slot, const uint8_t *buf, uint32_t len, uint8_t epid
     uint8_t eidx = 2 * (ea & 0x0Fu) + ((ea & 0x80) ? 1u : 2u);
     if (epid != eidx) return;
 
-    if (usb_hid_devs[slot].type == USB_HID_KBD)
+    if (usb_hid_devs[slot].type == USB_HID_KBD) {
+        g_hid_kbd_reports++;
         usb_hid_kbd_report(slot, buf, len);
-    else if (usb_hid_devs[slot].type == USB_HID_MOUSE)
+    } else if (usb_hid_devs[slot].type == USB_HID_MOUSE) {
+        g_hid_mouse_reports++;
         usb_hid_mouse_report(slot, buf, len);
+    }
+}
+
+void usb_hid_get_stats(uint32_t *kbd_reports, uint32_t *mouse_reports) {
+    if (kbd_reports) *kbd_reports = g_hid_kbd_reports;
+    if (mouse_reports) *mouse_reports = g_hid_mouse_reports;
 }

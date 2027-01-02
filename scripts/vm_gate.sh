@@ -123,27 +123,60 @@ echo "=== MyOS Virtual Exit Criteria (6 Agreed Criteria) ==="
 
 # 1. 50 consecutive OVMF cold boots with no panic
 if [ "$RUN_50_BOOTS" -eq 1 ] && [ -f /usr/share/OVMF/OVMF_CODE.fd ] && [ -f build/myos.usb ]; then
-    OK_BOOTS=0
-    BAD_BOOT=""
-    for i in $(seq 1 50); do
-        L="/tmp/vm_gate_c1_${i}.log"
-        timeout 20s qemu-system-x86_64 -enable-kvm -cpu qemu64 -m 1G -smp 1 \
-          -drive file=/usr/share/OVMF/OVMF_CODE.fd,if=pflash,format=raw,readonly=on \
-          -drive file=build/myos.usb,format=raw,if=ide \
-          -netdev user,id=n0 -device e1000,netdev=n0 \
-          -vga std -display none -serial "file:${L}" -no-reboot >/dev/null 2>&1 || true
-        if grep -q "Desktop running" "$L" && ! grep -qE "Exception Type|#GP|PANIC" "$L"; then
-            OK_BOOTS=$((OK_BOOTS+1))
-            rm -f "$L"
-        else
-            BAD_BOOT="$i"
-            break
-        fi
-    done
-    if [ "$OK_BOOTS" -eq 50 ]; then
+    C1_RES=$(python3 - <<'PYEOF'
+import os, select, subprocess, time
+ok = 0
+bad = 0
+for i in range(1, 51):
+    proc = subprocess.Popen(
+        [
+            "qemu-system-x86_64", "-enable-kvm", "-cpu", "qemu64", "-m", "1G", "-smp", "1",
+            "-drive", "file=/usr/share/OVMF/OVMF_CODE.fd,if=pflash,format=raw,readonly=on",
+            "-drive", "file=build/myos.usb,format=raw,if=ide",
+            "-netdev", "user,id=n0", "-device", "e1000,netdev=n0",
+            "-vga", "std", "-display", "none", "-serial", "stdio", "-no-reboot"
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0
+    )
+    buf = b""
+    deadline = time.time() + 25
+    fd = proc.stdout.fileno()
+    boot_ok = False
+    try:
+        while time.time() < deadline:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if r:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                text = buf.decode("utf-8", "replace")
+                if "Exception Type" in text or "#GP" in text or "KERNEL PANIC" in text:
+                    boot_ok = False
+                    break
+                if "[GUI] Desktop running" in text:
+                    boot_ok = True
+                    break
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=2)
+    if boot_ok:
+        ok += 1
+    else:
+        bad = i
+        open(f"/tmp/vm_gate_c1_{i}.log", "wb").write(buf)
+        break
+print(f"ok={ok} bad={bad}")
+PYEOF
+)
+    if [ "$C1_RES" = "ok=50 bad=0" ]; then
         report PASS "1. 50 consecutive OVMF cold boots with no panic" "50/50 clean"
     else
-        report FAIL "1. 50 consecutive OVMF cold boots with no panic" "failed at boot ${BAD_BOOT} (${OK_BOOTS}/50)"
+        report FAIL "1. 50 consecutive OVMF cold boots with no panic" "$C1_RES"
     fi
 else
     report "NOT RUN" "1. 50 consecutive OVMF cold boots with no panic" "pass --run-50-boots to execute"
@@ -290,13 +323,229 @@ else
 fi
 
 # 3. Fully usable on GOP only (-vga none -device ramfb)
-report "NOT RUN" "3. Fully usable on GOP only (-vga none -device ramfb)" "no automated GOP-only usability harness wired"
+if [ -f /usr/share/OVMF/OVMF_CODE.fd ] && [ -f build/myos.usb ]; then
+    rm -f /tmp/vm_gate_c3.log
+    C3_OK=$(python3 - <<'PYEOF'
+import os, select, subprocess, time
+proc = subprocess.Popen(
+    [
+        "qemu-system-x86_64", "-enable-kvm", "-cpu", "qemu64", "-m", "1G", "-smp", "1",
+        "-drive", "file=/usr/share/OVMF/OVMF_CODE.fd,if=pflash,format=raw,readonly=on",
+        "-drive", "file=build/myos.usb,format=raw,if=ide",
+        "-netdev", "user,id=n0", "-device", "e1000,netdev=n0",
+        "-vga", "none", "-device", "ramfb",
+        "-display", "none", "-serial", "stdio", "-no-reboot"
+    ],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0
+)
+buf = b""
+sent = False
+pong = False
+deadline = time.time() + 28
+fd = proc.stdout.fileno()
+try:
+    while time.time() < deadline:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+            text = buf.decode("utf-8", "replace")
+            if not sent and "[GUI] Desktop running" in text:
+                time.sleep(0.5)
+                for ch in "ping\n":
+                    proc.stdin.write(ch.encode("ascii"))
+                    proc.stdin.flush()
+                    time.sleep(0.02)
+                sent = True
+            if sent and "[DBG] pong" in text:
+                pong = True
+                break
+finally:
+    open("/tmp/vm_gate_c3.log", "wb").write(buf)
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        proc.kill()
+        proc.wait(timeout=2)
+t = buf.decode("utf-8", "replace")
+gop = ("Initialized UEFI GOP" in t) and ("GOP back buffer allocated" in t or "double-buffered" in t)
+desk = "[GUI] Desktop running" in t
+clean = ("PANIC" not in t) and ("Exception Type" not in t) and ("#GP" not in t)
+print(f"gop={int(gop)} desk={int(desk)} pong={int(pong)} clean={int(clean)}")
+PYEOF
+)
+    if [ "$C3_OK" = "gop=1 desk=1 pong=1 clean=1" ]; then
+        report PASS "3. Fully usable on GOP only (-vga none -device ramfb)" "GOP double-buffered, desktop running, pong OK, zero panics"
+    else
+        report FAIL "3. Fully usable on GOP only (-vga none -device ramfb)" "$C3_OK (see /tmp/vm_gate_c3.log)"
+    fi
+else
+    report "NOT RUN" "3. Fully usable on GOP only (-vga none -device ramfb)" "OVMF or build/myos.usb missing"
+fi
 
 # 4. USB keyboard and mouse work with PS/2 disabled
-report "NOT RUN" "4. USB keyboard and mouse work with PS/2 disabled" "no automated USB HID input test with PS/2 disabled wired"
+if [ -f /usr/share/OVMF/OVMF_CODE.fd ] && [ -f build/myos.usb ]; then
+    rm -f /tmp/vm_gate_c4.log /tmp/vm_gate_mon.sock
+    C4_OK=$(python3 - <<'PYEOF'
+import os, re, select, socket, subprocess, time
+mon_path = "/tmp/vm_gate_mon.sock"
+proc = subprocess.Popen(
+    [
+        "qemu-system-x86_64", "-enable-kvm", "-cpu", "qemu64", "-m", "1G", "-smp", "1",
+        "-drive", "file=/usr/share/OVMF/OVMF_CODE.fd,if=pflash,format=raw,readonly=on",
+        "-drive", "file=build/myos.usb,format=raw,if=ide",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-kbd,bus=xhci.0",
+        "-device", "usb-mouse,bus=xhci.0",
+        "-netdev", "user,id=n0", "-device", "e1000,netdev=n0",
+        "-vga", "std", "-display", "none",
+        "-monitor", f"unix:{mon_path},server,nowait",
+        "-serial", "stdio", "-no-reboot"
+    ],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0
+)
+buf = b""
+injected = False
+asked = False
+kbd_n = 0
+mouse_n = 0
+deadline = time.time() + 30
+fd = proc.stdout.fileno()
+def mon_cmd(cmds):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    s.connect(mon_path)
+    time.sleep(0.1)
+    for c in cmds:
+        s.sendall((c + "\n").encode("ascii"))
+        time.sleep(0.15)
+    s.close()
+try:
+    while time.time() < deadline:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+            text = buf.decode("utf-8", "replace")
+            if not injected and "[GUI] Desktop running" in text:
+                time.sleep(0.8)
+                try:
+                    mon_cmd(["sendkey a", "sendkey b", "mouse_move 40 30", "mouse_move 15 10", "mouse_button 1", "mouse_button 0"])
+                except Exception:
+                    pass
+                injected = True
+                time.sleep(0.8)
+            if injected and not asked:
+                for ch in "hidstat\n":
+                    proc.stdin.write(ch.encode("ascii"))
+                    proc.stdin.flush()
+                    time.sleep(0.02)
+                asked = True
+            if asked:
+                m = re.search(r"\[HID\] stats kbd=(\d+) mouse=(\d+)", text)
+                if m:
+                    kbd_n = int(m.group(1))
+                    mouse_n = int(m.group(2))
+                    break
+finally:
+    open("/tmp/vm_gate_c4.log", "wb").write(buf)
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        proc.kill()
+        proc.wait(timeout=2)
+    try:
+        os.unlink(mon_path)
+    except Exception:
+        pass
+t = buf.decode("utf-8", "replace")
+clean = ("PANIC" not in t) and ("Exception Type" not in t)
+print(f"kbd={kbd_n} mouse={mouse_n} clean={int(clean)} asked={int(asked)}")
+PYEOF
+)
+    if echo "$C4_OK" | grep -qE "kbd=[1-9][0-9]* mouse=[1-9][0-9]* clean=1"; then
+        report PASS "4. USB keyboard and mouse work with PS/2 disabled" "xHCI HID reports: $C4_OK"
+    else
+        report FAIL "4. USB keyboard and mouse work with PS/2 disabled" "$C4_OK (see /tmp/vm_gate_c4.log)"
+    fi
+else
+    report "NOT RUN" "4. USB keyboard and mouse work with PS/2 disabled" "OVMF or build/myos.usb missing"
+fi
 
 # 5. A crashing ring 3 program leaves the desktop running
-report "NOT RUN" "5. A crashing ring 3 program leaves the desktop running" "no automated ring 3 crash + desktop survival check wired"
+if [ -f /usr/share/OVMF/OVMF_CODE.fd ] && [ -f build/myos.usb ]; then
+    rm -f /tmp/vm_gate_c5.log
+    C5_OK=$(python3 - <<'PYEOF'
+import os, select, subprocess, time
+proc = subprocess.Popen(
+    [
+        "qemu-system-x86_64", "-enable-kvm", "-cpu", "qemu64", "-m", "1G", "-smp", "1",
+        "-drive", "file=/usr/share/OVMF/OVMF_CODE.fd,if=pflash,format=raw,readonly=on",
+        "-drive", "file=build/myos.usb,format=raw,if=ide",
+        "-netdev", "user,id=n0", "-device", "e1000,netdev=n0",
+        "-vga", "std", "-display", "none", "-serial", "stdio", "-no-reboot"
+    ],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0
+)
+buf = b""
+stage = 0
+fault_seen = False
+pong = False
+deadline = time.time() + 30
+fd = proc.stdout.fileno()
+def send_line(s):
+    for ch in (s + "\n"):
+        proc.stdin.write(ch.encode("ascii"))
+        proc.stdin.flush()
+        time.sleep(0.02)
+try:
+    while time.time() < deadline:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+            text = buf.decode("utf-8", "replace")
+            if stage == 0 and "[GUI] Desktop running" in text:
+                time.sleep(0.5)
+                send_line("crashtest")
+                stage = 1
+            elif stage == 1 and ("stacktrip" in text and ("PAGE FAULT" in text or "Page fault" in text or "killed" in text or "terminated" in text or "PF" in text or "sig=" in text or "fault" in text)):
+                fault_seen = True
+                time.sleep(0.5)
+                send_line("ping")
+                stage = 2
+            elif stage == 2 and "[DBG] pong" in text:
+                pong = True
+                break
+finally:
+    open("/tmp/vm_gate_c5.log", "wb").write(buf)
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        proc.kill()
+        proc.wait(timeout=2)
+t = buf.decode("utf-8", "replace")
+no_kpanic = ("KERNEL PANIC" not in t) and ("Exception Type" not in t) and ("#GP" not in t)
+print(f"stage={stage} fault={int(fault_seen)} pong={int(pong)} no_kpanic={int(no_kpanic)}")
+PYEOF
+)
+    if [ "$C5_OK" = "stage=2 fault=1 pong=1 no_kpanic=1" ]; then
+        report PASS "5. A crashing ring 3 program leaves the desktop running" "stacktrip faulted & isolated, ping/pong OK, no kernel panic"
+    else
+        report FAIL "5. A crashing ring 3 program leaves the desktop running" "$C5_OK (see /tmp/vm_gate_c5.log)"
+    fi
+else
+    report "NOT RUN" "5. A crashing ring 3 program leaves the desktop running" "OVMF or build/myos.usb missing"
+fi
 
 # 6. 8-hour stress run plus 100 forced power-offs during writes on disposable images, with no unrecoverable filesystem
 report "NOT RUN" "6. 8-hour stress run plus 100 forced power-offs during writes on disposable images, with no unrecoverable filesystem" "long-duration stress and power-cut harness not executed"

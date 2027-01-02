@@ -66,6 +66,11 @@ static void timer_callback(registers_t *regs) {
     timer_tick_process();
     /* Poll the debug serial console (dbgcmd commands for automated tests). */
     dbgcmd_poll();
+    {
+        extern bool xhci_is_ready(void);
+        extern int usb_hid_poll(void);
+        if (xhci_is_ready()) usb_hid_poll();
+    }
 
     /* Print input diagnostics every 5 seconds when explicitly enabled. */
     if (g_input_stats_debug) {
