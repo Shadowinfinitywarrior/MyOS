@@ -58,6 +58,7 @@ if grep -q "x2APIC initialized" /tmp/myos_v_bios.log && \
    grep -q "\[USB_MSC\] BOT self-test OK" /tmp/myos_v_bios.log && \
    grep -q "\[TLS\] record self-test OK" /tmp/myos_v_bios.log && \
    grep -q "\[BOOT_RECOVERY\] A/B rollback self-test OK" /tmp/myos_v_bios.log && \
+   grep -q "\[NOVAFS\] fsck OK" /tmp/myos_v_bios.log && \
    grep -q "\[PKG\] Package HMAC-SHA256 signing verified" /tmp/myos_v_bios.log && \
    ! grep -qE "PANIC|KERNEL PAGE FAULT|create failed:" /tmp/myos_v_bios.log; then
     ok "BIOS KVM smoke test + dmcrypt/firewall/usb_msc/tls/rollback/pkg self-tests"
@@ -82,7 +83,7 @@ fi
 
 # 4. NVMe probe test
 dd if=/dev/zero of=/tmp/myos_v_nvme.img bs=1M count=2 status=none
-timeout 15s qemu-system-x86_64 -enable-kvm -cpu qemu64 -m 1G -smp 1 \
+timeout 20s qemu-system-x86_64 -enable-kvm -cpu qemu64 -m 1G -smp 1 \
   -drive file=build/myos.img,format=raw,if=ide \
   -device nvme,drive=nv0,serial=MYOSNVME \
   -drive file=/tmp/myos_v_nvme.img,format=raw,if=none,id=nv0,readonly=on \

@@ -1919,6 +1919,27 @@ static int32_t sys_os_control(uint64_t cmd, uint64_t a1, uint64_t a2, uint64_t a
             if (rows < 0) rows = 0;
             return (int32_t)(((uint32_t)rows << 16) | (uint32_t)cols);
         }
+        case OS_CMD_FW: {
+            extern void fw_get_stats(uint64_t *rx_dropped, uint64_t *tx_dropped);
+            extern int fw_add_rule(uint8_t dir, uint8_t proto, uint32_t src_ip,
+                                   uint32_t src_mask, uint16_t dst_port, uint8_t action);
+            if (a1 == 0) {
+                uint64_t rx_d = 0, tx_d = 0;
+                fw_get_stats(&rx_d, &tx_d);
+                char buf[128];
+                int n = snprintf(buf, sizeof(buf),
+                                 "Firewall: active (rx_dropped=%llu, tx_dropped=%llu)\n",
+                                 (unsigned long long)rx_d, (unsigned long long)tx_d);
+                if (n < 0) n = 0;
+                if (a3 && copy_to_user((void *)(uintptr_t)a3, buf, (size_t)n + 1) != 0)
+                    return -EFAULT;
+                return n;
+            }
+            uint8_t proto = (uint8_t)((a2 >> 16) & 0xFFu);
+            uint16_t port = (uint16_t)(a2 & 0xFFFFu);
+            uint8_t act = (a1 == 2) ? 0 /* FW_DROP */ : 1 /* FW_ACCEPT */;
+            return fw_add_rule(0 /* FW_DIR_IN */, proto, 0, 0, port, act);
+        }
         case OS_CMD_INSTALLER_UNLOCK: {
             char name[32];
             if (copy_str_from_user(name, sizeof(name), (const char *)(uintptr_t)a1) != 0)

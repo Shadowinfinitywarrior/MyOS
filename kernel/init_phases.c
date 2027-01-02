@@ -766,6 +766,9 @@ static void init_phase_userspace(vfs_node_t *root) {
             extern int boot_recovery_self_test(void);
             kprintf("[BOOT_RECOVERY] A/B rollback self-test %s\n",
                     boot_recovery_self_test() == 0 ? "OK" : "FAIL");
+            extern int novafs_fsck(void);
+            int fsck_rc = novafs_fsck();
+            kprintf("[NOVAFS] fsck %s (rc=%d)\n", fsck_rc == 0 ? "OK" : "FAIL", fsck_rc);
             /* Ensure partitions on AHCI/NVMe/other whole disks are registered */
             {
                 extern int blkdev_scan_partitions(block_device_t *disk);

@@ -450,6 +450,8 @@ EFI_STATUS efi_main_c(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st) {
     boot_info->initrd_phys = (uint64_t)(uintptr_t)initrd_buf;
     boot_info->initrd_size = (uint64_t)initrd_sz;
     efi_memcpy(boot_info->pcr_boot_hash, pcr_hash, 32);
+    efi_memset(boot_info->boot_disk_guid, 0, 16);
+    boot_info->boot_disk_guid_valid = 0;
 
     efi_print(st, u"Booting MyOS kernel...\r\n");
 

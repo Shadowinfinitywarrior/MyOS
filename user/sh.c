@@ -1204,6 +1204,33 @@ static int cmd_3dinfo(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_fw(int argc, char **argv) {
+    if (argc < 2 || strcmp(argv[1], "status") == 0) {
+        char buf[128];
+        buf[0] = '\0';
+        if (os_control(OS_CMD_FW, 0, 0, (long)buf) < 0) {
+            puts("fw: status failed");
+            return 1;
+        }
+        puts(buf);
+        return 0;
+    }
+    if ((strcmp(argv[1], "allow") == 0 || strcmp(argv[1], "deny") == 0) && argc >= 4) {
+        int op = strcmp(argv[1], "deny") == 0 ? 2 : 1;
+        int proto = (strcmp(argv[2], "tcp") == 0) ? 6 :
+                    (strcmp(argv[2], "udp") == 0) ? 17 :
+                    (strcmp(argv[2], "icmp") == 0) ? 1 : 0;
+        int port = sh_atoi(argv[3]);
+        long r = os_control(OS_CMD_FW, op, ((long)proto << 16) | (port & 0xFFFF), 0);
+        if (r < 0) { puts("fw: rule failed"); return 1; }
+        printf("fw: added %s rule proto=%s port=%d (id=%ld)\n",
+               argv[1], argv[2], port, r);
+        return 0;
+    }
+    puts("Usage: fw status | fw allow|deny <tcp|udp|icmp> <port>");
+    return 1;
+}
+
 /* hostname - show system hostname */
 static int cmd_hostname(int argc, char **argv) {
     (void)argc; (void)argv;
@@ -1622,6 +1649,12 @@ static void init_command_table(void) {
     table[idx].aliases = aliases_no;
     table[idx].handler = cmd_history;
     table[idx].help = "Show command history";
+    idx++;
+
+    table[idx].phrase = "fw";
+    table[idx].aliases = aliases_no;
+    table[idx].handler = cmd_fw;
+    table[idx].help = "Firewall status and allow/deny rules";
     idx++;
 
     table[idx].phrase = "3dinfo";

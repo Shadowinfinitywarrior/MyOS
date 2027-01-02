@@ -121,6 +121,7 @@
 #define OS_CMD_SYS_MEMINFO_STR 70  /* a1=char* out_buf, a2=len -> free output */
 #define OS_CMD_SYS_3DINFO      71  /* a1=char* out_buf, a2=len -> 3dinfo output */
 #define OS_CMD_INSTALLER_UNLOCK 72 /* a1=const char* dev_name -> explicit YES-confirmed single-target unlock */
+#define OS_CMD_FW               73 /* a1=op(0=status,1=allow,2=deny), a2=(proto<<16)|port, a3=out_buf */
 
 typedef struct {
     char    src[128];
