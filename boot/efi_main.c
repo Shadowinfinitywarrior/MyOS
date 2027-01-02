@@ -453,6 +453,61 @@ EFI_STATUS efi_main_c(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st) {
     efi_memset(boot_info->boot_disk_guid, 0, 16);
     boot_info->boot_disk_guid_valid = 0;
 
+    /* Read real GPT disk_guid from the boot device's EFI_BLOCK_IO_PROTOCOL (LBA 1).
+     * If handle is missing, is a logical partition without whole-disk mapping,
+     * or LBA 1 is not a valid "EFI PART" header, leave valid=0 (all disks stay RO). */
+    {
+        static const EFI_GUID block_io_guid = {
+            0x964e5b21U, 0x6459U, 0x11d2U,
+            { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b }
+        };
+        typedef struct {
+            UINT32 MediaId;
+            UINT8  RemovableMedia;
+            UINT8  MediaPresent;
+            UINT8  LogicalPartition;
+            UINT8  ReadOnly;
+            UINT8  WriteCaching;
+            UINT8  Pad[3];
+            UINT32 BlockSize;
+            UINT32 IoAlign;
+            UINT64 LastBlock;
+        } EfiBlockIoMedia;
+        typedef struct {
+            UINT64 Revision;
+            EfiBlockIoMedia *Media;
+            void *Reset;
+            EFI_STATUS (EFIAPI *ReadBlocks)(void *This, UINT32 MediaId, UINT64 Lba,
+                                            UINTN BufferSize, void *Buffer);
+        } EfiBlockIo;
+
+        EfiBlockIo *blk = NULL;
+        if (loaded && loaded->DeviceHandle &&
+            bs->OpenProtocol(loaded->DeviceHandle, &block_io_guid, (void **)&blk,
+                             ImageHandle, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL) == EFI_SUCCESS &&
+            blk && blk->Media && blk->ReadBlocks &&
+            !blk->Media->LogicalPartition && blk->Media->MediaPresent &&
+            blk->Media->BlockSize >= 512 && blk->Media->BlockSize <= 4096) {
+            UINT8 lba1[4096];
+            if (blk->ReadBlocks(blk, blk->Media->MediaId, 1,
+                                blk->Media->BlockSize, lba1) == EFI_SUCCESS) {
+                static const UINT8 gpt_sig[8] = { 'E','F','I',' ','P','A','R','T' };
+                int match = 1;
+                for (int gi = 0; gi < 8; gi++) {
+                    if (lba1[gi] != gpt_sig[gi]) { match = 0; break; }
+                }
+                if (match) {
+                    efi_memcpy(boot_info->boot_disk_guid, lba1 + 56, 16);
+                    boot_info->boot_disk_guid_valid = 1;
+                    efi_print(st, u"Boot disk GPT GUID read OK\r\n");
+                }
+            }
+        }
+        if (!boot_info->boot_disk_guid_valid) {
+            efi_print(st, u"Boot disk GPT GUID unavailable (all disks stay read-only)\r\n");
+        }
+    }
+
     efi_print(st, u"Booting MyOS kernel...\r\n");
 
     EFI_STATUS exit_status = EFI_SUCCESS;
