@@ -10,3 +10,8 @@ build/
 *.tmp
 .claude/
 .signing_key*
+third_party/mbedtls/
+third_party/stb/
+third_party/dr_libs/
+third_party/quickjs/
+third_party/litehtml/
