@@ -18,6 +18,7 @@ clone_or_note() {
 }
 
 clone_or_note "mbedtls"  "https://github.com/Mbed-TLS/mbedtls.git"
+git -C "$TP/mbedtls" submodule update --init --recursive --depth 1 || true
 clone_or_note "stb"      "https://github.com/nothings/stb.git"
 clone_or_note "dr_libs"  "https://github.com/mackron/dr_libs.git"
 clone_or_note "quickjs"  "https://github.com/bellard/quickjs.git"
