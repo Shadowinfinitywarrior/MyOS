@@ -348,6 +348,12 @@ static void br_load(wm_window_t *w, br_win_t *st, br_tab_t *t, const char *url,
     br_set_status(t, t->url);
     br_refresh_title(w, st);
     wm_invalidate(w);
+
+    /* Live Ring 3 IPC: if page contains <script> or <img>, spawn browser_worker.elf */
+    {
+        extern void br_worker_maybe_spawn(const char *url);
+        br_worker_maybe_spawn(t->url);
+    }
 }
 
 static void br_resolve_url(const char *base, const char *href, char *out, int cap) {
@@ -1425,6 +1431,8 @@ void app_open_browser_url(const char *url) {
 
 void app_browser_tick(void) {
     if (!br_alive(g_br_win) || !g_br) return;
+    extern void br_worker_poll(void);
+    br_worker_poll();
     br_tab_t *t = br_tab(g_br);
     if (!t || t->loading || strncasecmp(t->url, "about:", 6) != 0) return;
     if (t->page && ns_page_form_active(t->page)) return;
@@ -1492,4 +1500,136 @@ void browser_mark_tab_crashed(const char *reason) {
     t->content_h = t->page ? ns_page_height(t->page) : 0;
     browser_console_append(reason ? reason : "[QJS] worker crashed");
     wm_invalidate(g_br_win);
+}
+
+/* ---- Live Ring 3 browser_worker.elf IPC bridge (temp-file channel) ------ */
+#include "../kernel/process.h"
+#include "../fs/vfs.h"
+#include "../fs/ramfs.h"
+#include "../lib/printf.h"
+
+static pid_t g_br_worker_pid = -1;
+static int   g_br_worker_ticks = 0;
+
+void br_worker_maybe_spawn(const char *url) {
+    if (!url || !url[0] || strncasecmp(url, "about:", 6) == 0) return;
+    if (g_br_worker_pid > 0) return; /* one worker per active load */
+
+    /* Load HTML from path or via nsfetch into /tmp/br_page.html */
+    char *html = (char *)kmalloc(BR_FETCH_CAP);
+    if (!html) return;
+    int hlen = 0;
+    const char *path = url;
+    if (strncasecmp(path, "file://", 7) == 0) path += 7;
+    vfs_node_t *src = (path[0] == '/') ? vfs_resolve_path(path) : NULL;
+    if (src && src->length > 0) {
+        uint32_t want = (uint32_t)(src->length < (BR_FETCH_CAP - 1) ? src->length : (BR_FETCH_CAP - 1));
+        hlen = vfs_read(src, 0, want, html);
+    } else {
+        nsfetch_load(url, html, BR_FETCH_CAP, &hlen);
+    }
+    if (hlen <= 0) { kfree(html); return; }
+    html[hlen] = '\0';
+
+    /* Only spawn worker if page actually contains <script or <img */
+    if (!strstr(html, "<script") && !strstr(html, "<img")) {
+        kfree(html);
+        return;
+    }
+
+    vfs_node_t *tmp = vfs_resolve_path("/tmp");
+    if (!tmp) { kfree(html); return; }
+    vfs_node_t *pf = vfs_finddir(tmp, "br_page.html");
+    if (!pf) pf = ramfs_create_file(tmp, "br_page.html");
+    if (pf) vfs_write(pf, 0, (uint32_t)hlen, html);
+    kfree(html);
+
+    /* Clear stale /tmp/br_out.txt */
+    vfs_node_t *of = vfs_finddir(tmp, "br_out.txt");
+    if (of) {
+        char empty = 0;
+        vfs_write(of, 0, 1, &empty);
+    }
+
+    vfs_node_t *wf = vfs_resolve_path("/initrd/browser_worker.elf");
+    if (!wf || wf->length == 0) return;
+    uint32_t wsz = (uint32_t)wf->length;
+    uint8_t *wbuf = (uint8_t *)kmalloc(wsz);
+    if (!wbuf) return;
+    int got = vfs_read(wf, 0, wsz, wbuf);
+    if (got <= 0) { kfree(wbuf); return; }
+
+    process_t *wp = process_create_user("browser_worker", wbuf, (uint64_t)got);
+    kfree(wbuf);
+    if (wp && wp->pid > 0) {
+        g_br_worker_pid = wp->pid;
+        g_br_worker_ticks = 0;
+        kprintf("[BROWSER_IPC] spawned worker pid=%d for %s\n", (int)wp->pid, url);
+    }
+}
+
+void br_worker_poll(void) {
+    if (g_br_worker_pid <= 0) return;
+    g_br_worker_ticks++;
+    process_t *p = process_get_by_pid(g_br_worker_pid);
+    bool finished = (!p || p->state == PROC_ZOMBIE || p->state == PROC_DEAD);
+    if (!finished && g_br_worker_ticks < 200) return;
+
+    pid_t pid = g_br_worker_pid;
+    g_br_worker_pid = -1;
+
+    vfs_node_t *of = vfs_resolve_path("/tmp/br_out.txt");
+    char *obuf = (char *)kmalloc(4096);
+    if (!of || !obuf || of->length == 0) {
+        if (obuf) kfree(obuf);
+        kprintf("[BROWSER_IPC] worker pid=%d crashed (no IPC output) -> tab isolated\n", (int)pid);
+        browser_mark_tab_crashed("worker faulted or exited without IPC output");
+        return;
+    }
+
+    uint32_t want = (uint32_t)(of->length < 4095 ? of->length : 4095);
+    int n = vfs_read(of, 0, want, obuf);
+    if (n <= 0) {
+        kfree(obuf);
+        kprintf("[BROWSER_IPC] worker pid=%d crashed (empty read) -> tab isolated\n", (int)pid);
+        browser_mark_tab_crashed("worker IPC output unreadable");
+        return;
+    }
+    obuf[n] = '\0';
+
+    int logs = 0, errs = 0, doms = 0, imgs = 0;
+    bool saw_done = false;
+    char *line = obuf;
+    while (*line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (strncmp(line, "LOG ", 4) == 0) {
+            logs++;
+            browser_console_append(line);
+        } else if (strncmp(line, "ERR ", 4) == 0) {
+            errs++;
+            browser_console_append(line);
+        } else if (strncmp(line, "DOM ", 4) == 0) {
+            doms++;
+            browser_console_append(line);
+        } else if (strncmp(line, "IMG ", 4) == 0) {
+            imgs++;
+            browser_console_append(line);
+        } else if (strncmp(line, "DONE ", 5) == 0) {
+            saw_done = true;
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    kfree(obuf);
+
+    if (!saw_done) {
+        kprintf("[BROWSER_IPC] worker pid=%d crashed (missing DONE) -> tab isolated\n", (int)pid);
+        browser_mark_tab_crashed("worker exited abnormally");
+        return;
+    }
+
+    kprintf("[BROWSER_IPC] worker pid=%d done logs=%d errs=%d dom=%d img=%d\n",
+            (int)pid, logs, errs, doms, imgs);
+    if (g_br_win && br_alive(g_br_win)) wm_invalidate(g_br_win);
 }

@@ -54,6 +54,14 @@ static ls_entry_t g_ls[DOM_MAX_LS];
 static timer_entry_t g_timers[DOM_MAX_TIMERS];
 static int g_console_logs = 0;
 static int g_console_errs = 0;
+static int g_ipc_fd = -1;
+
+static void ipc_write_line(const char *prefix, const char *msg) {
+    if (g_ipc_fd < 0 || !msg) return;
+    char line[320];
+    int n = snprintf(line, sizeof(line), "%s %s\n", prefix, msg);
+    if (n > 0) write(g_ipc_fd, line, (size_t)n);
+}
 
 /* Tiny valid 2x2 24-bit BMP (70 bytes) to verify stb_image in Ring 3 */
 static const unsigned char g_tiny_bmp[70] = {
@@ -111,6 +119,11 @@ static JSValue js_el_set_text(JSContext *ctx, JSValueConst this_val, int argc, J
         strncpy(n->text, txt, sizeof(n->text) - 1);
         n->text[sizeof(n->text) - 1] = '\0';
         printf("[QJS] [DOM] #%s textContent=\"%s\"\n", n->id, n->text);
+        if (g_ipc_fd >= 0) {
+            char dline[320];
+            int dn = snprintf(dline, sizeof(dline), "DOM #%s %s\n", n->id, n->text);
+            if (dn > 0) write(g_ipc_fd, dline, (size_t)dn);
+        }
     }
     if (txt) JS_FreeCString(ctx, txt);
     if (id) JS_FreeCString(ctx, id);
@@ -219,24 +232,46 @@ static JSValue js_doc_create_element(JSContext *ctx, JSValueConst this_val, int 
 static JSValue js_console_log(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     g_console_logs++;
+    char buf[256];
+    int pos = 0;
     printf("[QJS] [CONSOLE]");
     for (int i = 0; i < argc; i++) {
         const char *s = JS_ToCString(ctx, argv[i]);
-        if (s) { printf(" %s", s); JS_FreeCString(ctx, s); }
+        if (s) {
+            printf(" %s", s);
+            if (pos + 1 < (int)sizeof(buf)) {
+                int k = snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%s%s", pos ? " " : "", s);
+                if (k > 0) pos += k;
+            }
+            JS_FreeCString(ctx, s);
+        }
     }
     printf("\n");
+    buf[(pos < (int)sizeof(buf)) ? pos : ((int)sizeof(buf) - 1)] = '\0';
+    ipc_write_line("LOG", buf);
     return JS_UNDEFINED;
 }
 
 static JSValue js_console_error(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     g_console_errs++;
+    char buf[256];
+    int pos = 0;
     printf("[QJS] [ERROR]");
     for (int i = 0; i < argc; i++) {
         const char *s = JS_ToCString(ctx, argv[i]);
-        if (s) { printf(" %s", s); JS_FreeCString(ctx, s); }
+        if (s) {
+            printf(" %s", s);
+            if (pos + 1 < (int)sizeof(buf)) {
+                int k = snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%s%s", pos ? " " : "", s);
+                if (k > 0) pos += k;
+            }
+            JS_FreeCString(ctx, s);
+        }
     }
     printf("\n");
+    buf[(pos < (int)sizeof(buf)) ? pos : ((int)sizeof(buf) - 1)] = '\0';
+    ipc_write_line("ERR", buf);
     return JS_UNDEFINED;
 }
 
@@ -385,6 +420,7 @@ static int eval_script_caught(JSContext *ctx, const char *code, size_t len, cons
         const char *msg = JS_ToCString(ctx, ex);
         g_console_errs++;
         printf("[QJS] [ERROR] %s\n", msg ? msg : "(unknown exception)");
+        ipc_write_line("ERR", msg ? msg : "(unknown exception)");
         if (msg) JS_FreeCString(ctx, msg);
         JS_FreeValue(ctx, ex);
         caught = 1;
@@ -428,15 +464,26 @@ static void parse_dom_ids(JSContext *ctx, const char *html) {
 }
 
 int main(int argc, char **argv) {
-    const char *path = (argc >= 2 && argv[1] && argv[1][0]) ? argv[1] : "/var/www/js_test.html";
+    const char *path = (argc >= 2 && argv[1] && argv[1][0]) ? argv[1] : "/tmp/br_page.html";
+    g_ipc_fd = open("/tmp/br_out.txt", O_WRONLY | O_CREAT | O_TRUNC);
     printf("[QJS] [INIT] QuickJS Ring 3 worker started (pid=%d, target=%s)\n", (int)getpid(), path);
 
-    /* Verify stb_image BMP/PNG/JPEG decoding in Ring 3 */
+    /* Verify stb_image BMP/PNG/JPEG decoding in Ring 3 & share RGBA buffer via /tmp/br_img.rgba */
     int iw = 0, ih = 0, ich = 0;
     unsigned char *px = stbi_load_from_memory(g_tiny_bmp, (int)sizeof(g_tiny_bmp), &iw, &ih, &ich, 4);
     if (px) {
         printf("[STB] Ring 3 decoded BMP %dx%d ch=%d px0=0x%02x%02x%02x\n",
                iw, ih, ich, px[0], px[1], px[2]);
+        int ifd = open("/tmp/br_img.rgba", O_WRONLY | O_CREAT | O_TRUNC);
+        if (ifd >= 0) {
+            write(ifd, px, (size_t)(iw * ih * 4));
+            close(ifd);
+        }
+        if (g_ipc_fd >= 0) {
+            char iline[96];
+            int in = snprintf(iline, sizeof(iline), "IMG %d %d /tmp/br_img.rgba\n", iw, ih);
+            if (in > 0) write(g_ipc_fd, iline, (size_t)in);
+        }
         stbi_image_free(px);
     } else {
         printf("[STB] decode failed\n");
@@ -465,6 +512,7 @@ int main(int argc, char **argv) {
     const char *src = builtin_html;
     if (html) {
         int fd = open(path, O_RDONLY);
+        if (fd < 0) fd = open("/var/www/js_test.html", O_RDONLY);
         if (fd >= 0) {
             int n = read(fd, html, 16383);
             close(fd);
@@ -497,6 +545,14 @@ int main(int argc, char **argv) {
     int js_ok = (out && strcmp(out->text, "JS OK: 42") == 0) ? 1 : 0;
     printf("[QJS] [DONE] scripts=%d logs=%d errors_caught=%d js_ok=%d\n",
            scripts, g_console_logs, errors_caught, js_ok);
+    if (g_ipc_fd >= 0) {
+        char dline[96];
+        int dn = snprintf(dline, sizeof(dline), "DONE scripts=%d logs=%d errs=%d js_ok=%d\n",
+                          scripts, g_console_logs, errors_caught, js_ok);
+        if (dn > 0) write(g_ipc_fd, dline, (size_t)dn);
+        close(g_ipc_fd);
+        g_ipc_fd = -1;
+    }
 
     if (html) free(html);
     for (int i = 0; i < DOM_MAX_NODES; i++) {

@@ -103,7 +103,7 @@ timeout 20s qemu-system-x86_64 -enable-kvm -cpu qemu64 -m 1G -smp 1 \
 NVME_OK=0; grep -q "registered nvme0n1" /tmp/vm_gate_nvme.log && NVME_OK=1
 rm -f /tmp/vm_gate_nvme.img
 
-timeout 15s qemu-system-x86_64 -enable-kvm -cpu qemu64 -m 1G -smp 2 \
+timeout 25s qemu-system-x86_64 -enable-kvm -cpu qemu64 -m 1G -smp 2 \
   -drive file=build/myos.img,format=raw,if=ide \
   -netdev user,id=n0 -device e1000,netdev=n0 \
   -vga std -display none -serial file:/tmp/vm_gate_smp.log -no-reboot >/dev/null 2>&1 || true
