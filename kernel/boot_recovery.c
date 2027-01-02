@@ -62,3 +62,13 @@ void uefi_get_quirk_flags(const char *vendor, uefi_quirk_flags_t *out) {
         out->gop_bitmask_fallback = 1;
     }
 }
+
+int boot_recovery_self_test(void) {
+    ab_boot_meta_t ab;
+    memset(&ab, 0, sizeof(ab));
+    ab.active_slot = 0;
+    ab.successful[0] = 0;
+    ab.successful[1] = 1;
+    if (boot_recovery_repair(&ab, 1, 0) != 0) return -1;
+    return (ab.active_slot == 1 && ab.successful[1] == 1) ? 0 : -1;
+}

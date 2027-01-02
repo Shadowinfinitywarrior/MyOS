@@ -1,5 +1,6 @@
 #include "ip.h"
 #include "eth.h"
+#include "firewall.h"
 #include "byteorder.h"
 #include "../lib/string.h"
 #include "../net/socket.h"
@@ -49,6 +50,13 @@ uint16_t ip_checksum(void *buf, uint16_t len) {
 }
 
 int ip_send(uint32_t dst, uint8_t proto, uint8_t *payload, uint16_t len) {
+    uint16_t dst_port = 0;
+    if ((proto == 6 || proto == 17) && payload && len >= 4) {
+        dst_port = (uint16_t)(((uint16_t)payload[2] << 8) | payload[3]);
+    }
+    if (fw_check(FW_DIR_OUT, proto, dst, dst_port) == FW_DROP) {
+        return -1;
+    }
     static uint16_t ip_id = 0;
     uint8_t pkt[1500];
     ip_hdr_t *hdr = (ip_hdr_t *)pkt;
@@ -72,7 +80,17 @@ int ip_recv(uint8_t *buf, uint16_t max_len, uint32_t *src) {
     int len = eth_recv(pkt, max_len);
     if ((size_t)len < sizeof(ip_hdr_t)) return 0;
     ip_hdr_t *hdr = (ip_hdr_t *)pkt;
-    if (src) *src = ntohl(hdr->src_addr);
+    uint32_t sip = ntohl(hdr->src_addr);
+    uint16_t dst_port = 0;
+    if ((hdr->protocol == 6 || hdr->protocol == 17) &&
+        (size_t)len >= sizeof(ip_hdr_t) + 4) {
+        const uint8_t *pl = pkt + sizeof(ip_hdr_t);
+        dst_port = (uint16_t)(((uint16_t)pl[2] << 8) | pl[3]);
+    }
+    if (fw_check(FW_DIR_IN, hdr->protocol, sip, dst_port) == FW_DROP) {
+        return 0;
+    }
+    if (src) *src = sip;
     memcpy(buf, pkt + sizeof(ip_hdr_t), len - sizeof(ip_hdr_t));
     return len - sizeof(ip_hdr_t);
 }

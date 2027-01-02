@@ -763,6 +763,9 @@ static void init_phase_userspace(vfs_node_t *root) {
             kprintf("[FIREWALL] self-test %s\n", fw_self_test() == 0 ? "OK" : "FAIL");
             kprintf("[USB_MSC] BOT self-test %s\n", usb_msc_self_test() == 0 ? "OK" : "FAIL");
             kprintf("[TLS] record self-test %s\n", tls_self_test() == 0 ? "OK" : "FAIL");
+            extern int boot_recovery_self_test(void);
+            kprintf("[BOOT_RECOVERY] A/B rollback self-test %s\n",
+                    boot_recovery_self_test() == 0 ? "OK" : "FAIL");
             /* Ensure partitions on AHCI/NVMe/other whole disks are registered */
             {
                 extern int blkdev_scan_partitions(block_device_t *disk);
