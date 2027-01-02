@@ -453,12 +453,19 @@ EFI_STATUS efi_main_c(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st) {
     efi_memset(boot_info->boot_disk_guid, 0, 16);
     boot_info->boot_disk_guid_valid = 0;
 
-    /* Read real GPT disk_guid from the boot device's EFI_BLOCK_IO_PROTOCOL (LBA 1).
-     * If handle is missing, is a logical partition without whole-disk mapping,
-     * or LBA 1 is not a valid "EFI PART" header, leave valid=0 (all disks stay RO). */
+    /* Read real GPT disk_guid from the boot device's parent whole-disk handle.
+     * Matches the boot partition's UEFI device path prefix (everything before
+     * its HD() media node, Type=0x04 SubType=0x01) byte-for-byte against every
+     * non-partition BlockIo handle. Never picks by handle order: if 0 or >1
+     * parents match, or LBA 1 is not a valid "EFI PART" header, valid stays 0
+     * and all disks remain read-only. */
     {
         static const EFI_GUID block_io_guid = {
             0x964e5b21U, 0x6459U, 0x11d2U,
+            { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b }
+        };
+        static const EFI_GUID dev_path_guid = {
+            0x09576e91U, 0x6d3fU, 0x11d2U,
             { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b }
         };
         typedef struct {
@@ -480,17 +487,103 @@ EFI_STATUS efi_main_c(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st) {
             EFI_STATUS (EFIAPI *ReadBlocks)(void *This, UINT32 MediaId, UINT64 Lba,
                                             UINTN BufferSize, void *Buffer);
         } EfiBlockIo;
+        typedef struct {
+            UINT8 Type;
+            UINT8 SubType;
+            UINT8 Length[2];
+        } EfiDpNode;
 
-        EfiBlockIo *blk = NULL;
+        EfiBlockIo *disk_blk = NULL;
+        EfiBlockIo *boot_blk = NULL;
         if (loaded && loaded->DeviceHandle &&
-            bs->OpenProtocol(loaded->DeviceHandle, &block_io_guid, (void **)&blk,
+            bs->OpenProtocol(loaded->DeviceHandle, &block_io_guid, (void **)&boot_blk,
                              ImageHandle, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL) == EFI_SUCCESS &&
-            blk && blk->Media && blk->ReadBlocks &&
-            !blk->Media->LogicalPartition && blk->Media->MediaPresent &&
-            blk->Media->BlockSize >= 512 && blk->Media->BlockSize <= 4096) {
+            boot_blk && boot_blk->Media && boot_blk->ReadBlocks) {
+            if (!boot_blk->Media->LogicalPartition) {
+                disk_blk = boot_blk;
+            } else {
+                const UINT8 *part_dp = NULL;
+                if (bs->OpenProtocol(loaded->DeviceHandle, &dev_path_guid, (void **)&part_dp,
+                                     ImageHandle, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL) == EFI_SUCCESS &&
+                    part_dp) {
+                    /* Locate the HD() node (Type 4, SubType 1) and record prefix length. */
+                    UINTN prefix_len = 0;
+                    UINTN off = 0;
+                    while (off + 4 <= 4096) {
+                        const EfiDpNode *n = (const EfiDpNode *)(part_dp + off);
+                        UINTN nlen = (UINTN)n->Length[0] | ((UINTN)n->Length[1] << 8);
+                        if (nlen < 4 || off + nlen > 4096) break;
+                        if (n->Type == 0x7F && n->SubType == 0xFF) break;
+                        if (n->Type == 0x04 && n->SubType == 0x01) {
+                            prefix_len = off;
+                            break;
+                        }
+                        off += nlen;
+                    }
+                    if (prefix_len > 0) {
+                        UINTN hcount = 0;
+                        EFI_HANDLE *handles = NULL;
+                        if (bs->LocateHandleBuffer(2 /* ByProtocol */, &block_io_guid,
+                                                   NULL, &hcount, &handles) == EFI_SUCCESS &&
+                            handles) {
+                            UINTN match_count = 0;
+                            EfiBlockIo *matched = NULL;
+                            for (UINTN hi = 0; hi < hcount; hi++) {
+                                EfiBlockIo *cb = NULL;
+                                if (bs->OpenProtocol(handles[hi], &block_io_guid, (void **)&cb,
+                                                     ImageHandle, NULL,
+                                                     EFI_OPEN_PROTOCOL_GET_PROTOCOL) != EFI_SUCCESS)
+                                    continue;
+                                if (!cb || !cb->Media || !cb->ReadBlocks ||
+                                    cb->Media->LogicalPartition || !cb->Media->MediaPresent)
+                                    continue;
+                                const UINT8 *cdp = NULL;
+                                if (bs->OpenProtocol(handles[hi], &dev_path_guid, (void **)&cdp,
+                                                     ImageHandle, NULL,
+                                                     EFI_OPEN_PROTOCOL_GET_PROTOCOL) != EFI_SUCCESS ||
+                                    !cdp)
+                                    continue;
+                                UINTN clen = 0;
+                                int valid_dp = 0;
+                                while (clen + 4 <= 4096) {
+                                    const EfiDpNode *cn = (const EfiDpNode *)(cdp + clen);
+                                    UINTN nlen = (UINTN)cn->Length[0] | ((UINTN)cn->Length[1] << 8);
+                                    if (nlen < 4 || clen + nlen > 4096) break;
+                                    if (cn->Type == 0x7F && cn->SubType == 0xFF) {
+                                        valid_dp = 1;
+                                        break;
+                                    }
+                                    clen += nlen;
+                                }
+                                if (valid_dp && clen == prefix_len) {
+                                    int same = 1;
+                                    for (UINTN bi = 0; bi < prefix_len; bi++) {
+                                        if (cdp[bi] != part_dp[bi]) { same = 0; break; }
+                                    }
+                                    if (same) {
+                                        match_count++;
+                                        matched = cb;
+                                    }
+                                }
+                            }
+                            bs->FreePool(handles);
+                            if (match_count == 1) {
+                                disk_blk = matched;
+                            } else if (match_count > 1) {
+                                efi_print(st, u"Boot disk parent path ambiguous (staying read-only)\r\n");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (disk_blk && disk_blk->Media && disk_blk->ReadBlocks &&
+            disk_blk->Media->MediaPresent && !disk_blk->Media->LogicalPartition &&
+            disk_blk->Media->BlockSize >= 512 && disk_blk->Media->BlockSize <= 4096) {
             UINT8 lba1[4096];
-            if (blk->ReadBlocks(blk, blk->Media->MediaId, 1,
-                                blk->Media->BlockSize, lba1) == EFI_SUCCESS) {
+            if (disk_blk->ReadBlocks(disk_blk, disk_blk->Media->MediaId, 1,
+                                     disk_blk->Media->BlockSize, lba1) == EFI_SUCCESS) {
                 static const UINT8 gpt_sig[8] = { 'E','F','I',' ','P','A','R','T' };
                 int match = 1;
                 for (int gi = 0; gi < 8; gi++) {

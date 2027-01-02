@@ -179,7 +179,9 @@ int storage_load_users(void) {
     return 0;
 }
 
-/* System Configuration Record */
+/* System Configuration Record — sector 7 (sectors 0..3 hold user records,
+ * 4 holds ext cfg, 5 holds server cfg, 6 holds shell cfg). */
+#define STORAGE_CFG_SECTOR 7
 typedef struct {
     uint64_t magic;
     int theme_id;
@@ -199,14 +201,14 @@ int storage_save_config(int theme_id, uint8_t mouse_sens) {
     uint8_t buf[512];
     memset(buf, 0, sizeof(buf));
     memcpy(buf, &cfg, sizeof(cfg));
-    return storage_write_sectors(2, 1, buf);
+    return storage_write_sectors(STORAGE_CFG_SECTOR, 1, buf);
 }
 
 int storage_load_config(int *theme_id, uint8_t *mouse_sens) {
     if (!storage_is_available()) return -1;
 
     uint8_t buf[512];
-    if (storage_read_sectors(2, 1, buf) != 0) return -1;
+    if (storage_read_sectors(STORAGE_CFG_SECTOR, 1, buf) != 0) return -1;
 
     storage_config_t *cfg = (storage_config_t *)buf;
     if (cfg->magic != STORAGE_MAGIC) return -1;

@@ -154,6 +154,10 @@ void kernel_main_64(boot_info_t *boot_info){
         *bss++ = 0;
     }
 
+    if (boot_info) {
+        g_boot_info = boot_info;
+    }
+
     serial_init(COM1);
     serial_write('K');
     serial_write('\n');

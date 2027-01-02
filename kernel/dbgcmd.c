@@ -25,6 +25,7 @@
 #include "../kernel/heap.h"
 #include "../kernel/pmm.h"
 #include "../kernel/process.h"
+#include "../kernel/storage.h"
 #include "../kernel/vtty.h"
 #include "../lib/printf.h"
 
@@ -51,7 +52,72 @@ static void cmd_help(void) {
             " dbgon/dbgoff periodic frame log | fbmode WxH switch display mode |"
             " dbmem heap/pmm/proc stats | heaptest <MiB> heap growth check | procdump [/proc/file] | dbgunlock | launch <App> | closeterm |"
             " type <text> | menutype <text> | altf4 | hb on/off | browse /path-or-url |"
-            " netstat | fetch http://host/path\n");
+            " netstat | fetch http://host/path | persistsave <u> <p> <t> <m> | persistverify <u> <p> <t> <m>\n");
+}
+
+static int parse_int_token(const char **pp) {
+    const char *p = *pp;
+    while (*p == ' ') p++;
+    int neg = 0;
+    if (*p == '-') { neg = 1; p++; }
+    int v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10 + (*p - '0');
+        p++;
+    }
+    *pp = p;
+    return neg ? -v : v;
+}
+
+static int parse_str_token(const char **pp, char *out, int out_sz) {
+    const char *p = *pp;
+    while (*p == ' ') p++;
+    int n = 0;
+    while (*p && *p != ' ' && n < out_sz - 1) out[n++] = *p++;
+    out[n] = '\0';
+    *pp = p;
+    return n;
+}
+
+static void cmd_persistsave(const char *arg) {
+    char user[32], pass[64];
+    parse_str_token(&arg, user, sizeof(user));
+    parse_str_token(&arg, pass, sizeof(pass));
+    int theme = parse_int_token(&arg);
+    int mouse = parse_int_token(&arg);
+    if (!user[0] || !pass[0]) {
+        kprintf("[PERSIST] SAVE usage: persistsave <user> <pass> <theme> <mouse>\n");
+        return;
+    }
+    bool uadded = auth_add_user(user, pass);
+    int urc = storage_save_users();
+    int crc = storage_save_config(theme, (uint8_t)mouse);
+    int ok = (storage_is_available() && uadded && urc == 0 && crc == 0) ? 1 : 0;
+    kprintf("[PERSIST] SAVE ok=%d avail=%d backend=%s user_added=%d user_rc=%d cfg_rc=%d theme=%d mouse=%d\n",
+            ok, storage_is_available() ? 1 : 0, storage_get_backend_name(),
+            uadded ? 1 : 0, urc, crc, theme, mouse);
+}
+
+static void cmd_persistverify(const char *arg) {
+    char user[32], pass[64];
+    parse_str_token(&arg, user, sizeof(user));
+    parse_str_token(&arg, pass, sizeof(pass));
+    int exp_theme = parse_int_token(&arg);
+    int exp_mouse = parse_int_token(&arg);
+    if (!user[0] || !pass[0]) {
+        kprintf("[PERSIST] VERIFY usage: persistverify <user> <pass> <theme> <mouse>\n");
+        return;
+    }
+    int urc = storage_load_users();
+    int got_theme = -999;
+    uint8_t got_mouse = 255;
+    int crc = storage_load_config(&got_theme, &got_mouse);
+    bool uok = auth_validate(user, pass);
+    bool cok = (crc == 0 && got_theme == exp_theme && (int)got_mouse == exp_mouse);
+    int ok = (storage_is_available() && urc > 0 && uok && cok) ? 1 : 0;
+    kprintf("[PERSIST] VERIFY ok=%d avail=%d backend=%s user_rc=%d user_ok=%d cfg_rc=%d cfg_ok=%d theme=%d mouse=%d\n",
+            ok, storage_is_available() ? 1 : 0, storage_get_backend_name(),
+            urc, uok ? 1 : 0, crc, cok ? 1 : 0, got_theme, (int)got_mouse);
 }
 
 /* procdump - read a /proc file through the VFS and print it. Verifies the
@@ -422,6 +488,8 @@ static void dbg_exec(const char *cmd) {
     else if (strcmp(cmd, "browse") == 0)      cmd_browse(NULL);
     else if (strcmp(cmd, "netstat") == 0)     cmd_netstat();
     else if (strncmp(cmd, "fetch ", 6) == 0)  cmd_fetch(cmd + 6);
+    else if (strncmp(cmd, "persistsave ", 12) == 0) cmd_persistsave(cmd + 12);
+    else if (strncmp(cmd, "persistverify ", 14) == 0) cmd_persistverify(cmd + 14);
     else if (strcmp(cmd, "help") == 0)   cmd_help();
     else if (cmd[0])                     kprintf("[DBG] unknown '%s' (try help)\n", cmd);
 }

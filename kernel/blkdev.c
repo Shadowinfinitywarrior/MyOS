@@ -69,7 +69,10 @@ static int part_read(block_device_t *dev, uint64_t lba, uint32_t count, void *bu
 }
 
 static int part_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buf) {
-    return blkdev_write(dev->whole, dev->part_offset + lba, count, buf);
+    if (!dev || !dev->whole || !dev->whole->write || dev->read_only) return -1;
+    if (lba + count > dev->total_sectors) return -1;
+    if (dev->part_offset + lba + count > dev->whole->total_sectors) return -1;
+    return dev->whole->write(dev->whole, dev->part_offset + lba, count, buf);
 }
 
 static int part_flush(block_device_t *dev) {
